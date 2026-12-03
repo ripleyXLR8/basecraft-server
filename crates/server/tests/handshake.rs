@@ -1,0 +1,266 @@
+//! A Rust test client runs the FileMaker Pro handshake (NET-01 §2.8, NET-02,
+//! NET-04) against the server on 127.0.0.1 with an ephemeral port.
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::Arc;
+use std::time::Duration;
+
+use basecraft_server::{Accounts, Config, fm, serve};
+use basecraft_wire::giop::{self, Message, MsgType, RequestHeader};
+use basecraft_wire::{Decoder, Encoder};
+
+/// Test policy: the opaque payload `good` opens, `old` needs a password change.
+struct TestAccounts;
+
+impl Accounts for TestAccounts {
+    fn open_file(&self, payload: &[u8]) -> u16 {
+        match payload {
+            b"good" => 0,
+            b"old" => 211,
+            _ => 212,
+        }
+    }
+}
+
+fn start(idle: Duration) -> std::net::SocketAddr {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap_or_else(|e| panic!("{e}"));
+    let addr = l.local_addr().unwrap_or_else(|e| panic!("{e}"));
+    let mut c = Config::new("test-host".into(), Arc::new(TestAccounts));
+    c.idle_timeout = idle;
+    let c = Arc::new(c);
+    std::thread::spawn(move || serve(l, c));
+    addr
+}
+
+fn hex(s: &str) -> Vec<u8> {
+    let s: String = s.split_whitespace().collect();
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap_or_else(|e| panic!("{e}")))
+        .collect()
+}
+
+fn v1_connect_body() -> Vec<u8> {
+    let s: String = include_str!("vectors/net02_v1_connect_body.hex")
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .flat_map(|l| l.split_whitespace().skip(1))
+        .collect();
+    hex(&s)
+}
+
+struct Client {
+    s: TcpStream,
+    next_id: u32,
+}
+
+impl Client {
+    fn connect(addr: std::net::SocketAddr) -> Self {
+        let s = TcpStream::connect(addr).unwrap_or_else(|e| panic!("{e}"));
+        s.set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap_or_else(|e| panic!("{e}"));
+        // NET-01 B-21: even ids from 2.
+        Client { s, next_id: 2 }
+    }
+
+    fn send(&mut self, b: &[u8]) {
+        self.s.write_all(b).unwrap_or_else(|e| panic!("{e}"));
+    }
+
+    fn recv(&mut self) -> Message {
+        giop::read_message(&mut self.s, 1 << 20)
+            .unwrap_or_else(|e| panic!("{e}"))
+            .unwrap_or_else(|| panic!("server closed"))
+    }
+
+    fn request_raw(&mut self, key: &[u8], op: &str, body: &[u8], oneway: bool) -> Vec<u8> {
+        let h = RequestHeader {
+            request_id: self.next_id,
+            response_expected: !oneway,
+            object_key: key.to_vec(),
+            operation: op.into(),
+            service_contexts: vec![],
+        };
+        self.next_id += 2;
+        giop::encode_request(2, true, &h, body)
+    }
+
+    /// Sends a request, returns (reply status, reply message).
+    fn call(&mut self, key: &[u8], op: &str, body: &[u8]) -> (u32, Message) {
+        let req = self.request_raw(key, op, body, false);
+        self.send(&req);
+        let m = self.recv();
+        assert_eq!(m.header.msg_type, MsgType::Reply);
+        assert_eq!(m.header.minor, 2);
+        let (h, _) = giop::parse_reply(&m).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(h.request_id, self.next_id - 2);
+        (h.reply_status, m)
+    }
+
+    fn call_ok(&mut self, op: &str, body: &[u8]) -> Message {
+        let (status, m) = self.call(fm::OBJECT_KEY, op, body);
+        assert_eq!(status, 0, "{op}");
+        m
+    }
+
+    fn exception_id(&mut self, key: &[u8], op: &str, body: &[u8]) -> String {
+        let (status, m) = self.call(key, op, body);
+        assert_eq!(status, giop::REPLY_SYSTEM_EXCEPTION);
+        let (_, mut d) = giop::parse_reply(&m).unwrap_or_else(|e| panic!("{e}"));
+        d.string().unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    fn is_a(&mut self) -> Message {
+        let mut e = Encoder::new(true);
+        e.string(fm::REPO_ID);
+        self.call_ok("_is_a", &e.into_bytes())
+    }
+
+    fn command(conn: u32, code: [u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut e = Encoder::new(true);
+        e.ulong(conn);
+        e.ulong(1);
+        e.raw(fm::CFM);
+        e.raw(&code);
+        e.raw(payload);
+        e.into_bytes()
+    }
+
+    /// Returns the `seq<octet>` result of a reply.
+    fn octets(m: &Message) -> Vec<u8> {
+        let (_, mut d) = giop::parse_reply(m).unwrap_or_else(|e| panic!("{e}"));
+        d.octets().unwrap_or_else(|e| panic!("{e}")).to_vec()
+    }
+}
+
+fn connect_id(m: &Message) -> (u32, String) {
+    let (_, mut d) = giop::parse_reply(m).unwrap_or_else(|e| panic!("{e}"));
+    let id = d.ulong().unwrap_or_else(|e| panic!("{e}"));
+    let block = d.octets().unwrap_or_else(|e| panic!("{e}"));
+    // Server name: after the 18-byte header, one length byte then XS text.
+    let n = usize::from(block[18]);
+    let name = fm::xs_decode(&block[19..19 + n]);
+    let mut tail = Decoder::new(&m.data, d.position(), true);
+    assert_eq!(tail.ulong(), Ok(1));
+    assert_eq!(tail.octet(), Ok(0));
+    assert_eq!(tail.remaining(), 0);
+    (id, name)
+}
+
+#[test]
+fn filemaker_session_handshake() {
+    let addr = start(Duration::from_secs(150));
+
+    // NET-01 B-18 / V-20: a TLS ClientHello is closed with nothing sent.
+    let mut tls = Client::connect(addr);
+    tls.send(&hex("16030101 74010001 70030300 00000000"));
+    let mut buf = Vec::new();
+    assert_eq!(tls.s.read_to_end(&mut buf).map(|_| buf.len()).ok(), Some(0));
+
+    let mut c = Client::connect(addr);
+
+    // V-21: `_is_a` -> TRUE, exact bytes.
+    let m = c.is_a();
+    assert_eq!(
+        m.data,
+        hex("47494f50 01020101 0d000000 02000000 00000000 00000000 01")
+    );
+
+    // NET-02 B-1 phase 1: Connect, then Disconnect.
+    let connect = v1_connect_body();
+    let (c1, name) = connect_id(&c.call_ok("Connect", &connect));
+    assert_eq!(name, "test-host");
+    let mut e = Encoder::new(true);
+    e.ulong(c1);
+    e.ulong(1);
+    e.octet(0);
+    let m = c.call_ok("Disconnect", &e.into_bytes());
+    // V-23, byte for byte (request_id 6).
+    assert_eq!(
+        m.data,
+        hex("47494f50 01020101 0c000000 06000000 00000000 00000000")
+    );
+
+    // Phase 2 on the same TCP connection: `_is_a`, a byte-identical Connect.
+    c.is_a();
+    let (c2, _) = connect_id(&c.call_ok("Connect", &connect));
+    assert_ne!(c1, c2);
+
+    // NET-02 B-7/B-8: Tickle.
+    let tickle = Client::command(c2, [10, 0, 0, 0], &hex("00000001 0000003d 0000"));
+    let m = c.call_ok("Tickle", &tickle);
+    assert_eq!(Client::octets(&m), [0xFE, 0x01]);
+
+    // NET-04 B-3: file opens.
+    let m = c.call_ok("Perform", &Client::command(c2, fm::CMD_OPEN, b"bad"));
+    assert_eq!(Client::octets(&m), [0x00, 0x09, 0x00, 0x00, 0xD4]);
+    let m = c.call_ok("Perform", &Client::command(c2, fm::CMD_OPEN, b"old"));
+    assert_eq!(Client::octets(&m), [0x00, 0x09, 0x01, 1, 0x02, 0x00, 0xD3]);
+    let m = c.call_ok("Perform", &Client::command(c2, fm::CMD_OPEN, b"good"));
+    assert_eq!(Client::octets(&m), [0x00, 0x09, 0x01, 2, 0x02, 0x00, 0x00]);
+
+    // Unknown command and unknown operation: BAD_OPERATION, connection stays open.
+    let listing = Client::command(c2, fm::CMD_LIST, b"x");
+    assert_eq!(
+        c.exception_id(fm::OBJECT_KEY, "Perform", &listing),
+        "IDL:omg.org/CORBA/BAD_OPERATION:1.0"
+    );
+    assert_eq!(
+        c.exception_id(fm::OBJECT_KEY, "Frobnicate", &[]),
+        "IDL:omg.org/CORBA/BAD_OPERATION:1.0"
+    );
+    // Malformed arguments: MARSHAL.
+    assert_eq!(
+        c.exception_id(fm::OBJECT_KEY, "Connect", &[1, 2, 3]),
+        "IDL:omg.org/CORBA/MARSHAL:1.0"
+    );
+    // NET-01 B-11: unknown key.
+    assert_eq!(
+        c.exception_id(b"BCPROBE-nonexistent-key", "_is_a", &[]),
+        "IDL:omg.org/CORBA/OBJECT_NOT_EXIST:1.0"
+    );
+
+    // NET-01 B-12: a oneway request gets no reply; the next reply is for `_is_a`.
+    let oneway = c.request_raw(fm::OBJECT_KEY, "Frobnicate", &[], true);
+    c.send(&oneway);
+    c.is_a();
+
+    // NET-01 B-11b / V-26 layout: LocateRequest for W-1.
+    c.send(&giop::encode_locate_request(2, 99, fm::OBJECT_KEY));
+    let m = c.recv();
+    assert_eq!(m.data, hex("47494f50 01020104 08000000 63000000 01000000"));
+
+    // NET-01 B-6 / V-9 / V-10: two requests in one write, one header split.
+    let a = c.request_raw(fm::OBJECT_KEY, "Frobnicate", &[], false);
+    let b = c.request_raw(fm::OBJECT_KEY, "Frobnicate", &[], false);
+    let both = [a, b].concat();
+    c.send(&both[..5]);
+    std::thread::sleep(Duration::from_millis(50));
+    c.send(&both[5..]);
+    let first = giop::parse_reply(&c.recv()).map(|r| r.0.request_id);
+    let second = giop::parse_reply(&c.recv()).map(|r| r.0.request_id);
+    assert_eq!((first, second), (Ok(c.next_id - 4), Ok(c.next_id - 2)));
+
+    // NET-01 B-8: CloseConnection -> the server closes with nothing sent.
+    c.send(&giop::encode_close_connection(2));
+    let mut buf = Vec::new();
+    assert_eq!(c.s.read_to_end(&mut buf).map(|_| buf.len()).ok(), Some(0));
+}
+
+#[test]
+fn idle_connection_gets_close_connection() {
+    // NET-01 B-17 / V-17: GIOP 1.0 CloseConnection when no request was seen.
+    let addr = start(Duration::from_millis(300));
+    let mut c = Client::connect(addr);
+    let mut buf = Vec::new();
+    c.s.read_to_end(&mut buf).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(buf, hex("47494f50 01000105 00000000"));
+
+    // V-18: 1.2 after a 1.2 request.
+    let mut c = Client::connect(addr);
+    c.is_a();
+    let mut buf = Vec::new();
+    c.s.read_to_end(&mut buf).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(buf, hex("47494f50 01020105 00000000"));
+}

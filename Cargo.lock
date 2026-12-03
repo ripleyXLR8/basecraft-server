@@ -5,3 +5,10 @@ version = 4
 [[package]]
 name = "basecraft-server"
 version = "0.1.0"
+dependencies = [
+ "basecraft-wire",
+]
+
+[[package]]
+name = "basecraft-wire"
+version = "0.1.0"
