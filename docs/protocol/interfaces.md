@@ -87,15 +87,15 @@ All alignment is relative to the start of the GIOP message (GIOP 1.2: the reques
 - The second output is the back-channel block (§3.4). The host uses it to piggy-back pending messages for this client on every reply. (confirmed)
 - The value of `reply_capacity` changes per command. 9 001 and 1 053 538 have been seen. (confirmed)
 
-**`Notify`** carries a command plus a back-channel exchange in the direction opposite to `Perform`. It is implemented by both peers. (to verify: which side calls it in practice. No capture has shown it yet.)
+**`Notify`** is called by the **host**, on the client's own TCP connection, to deliver change notifications. `connection` is the client's connection id; `data` is a back-channel block with messages (§3.4). The client answers with its own back-channel block (`FE 00` …). (confirmed, [notifications.md](notifications.md) §2)
 
-**`Reconnect`** re-attaches an existing connection id after a network loss, with a new callback reference. It returns TRUE on success. (to verify: when the client uses it)
+**`Reconnect`** re-attaches an existing connection id after a network loss, with a new callback reference. It returns TRUE on success. (to verify: it was not used. After a lost TCP connection, FileMaker Pro 26 simply sent its next `Perform` with its old connection id on a new TCP connection, and the host accepted it; notifications.md §5)
 
 ### 1.5 Server-to-client calls
 
-- The host opens its own TCP connection to the address in the client's callback IOR. It sends a `LocateRequest`, then `Perform` calls carrying the command frames of §2. (confirmed, NET-01 B-24)
-- These calls carry host-initiated commands, such as lock-conflict notifications and change notifications (§2.4, opcodes `0xC0` and `0xBD`). (to verify: exact trigger)
-- In a live single-client session with the host behind NAT, the host never opened this connection, and the client did not need it. (confirmed)
+- The client's first request on a TCP connection carries the `BI_DIR_IIOP` service context (id 5). The host then sends its own requests on that connection: a `LocateRequest` the first time, then `Notify` calls. Its request ids are odd (3, 5, 7 …). (confirmed, [notifications.md](notifications.md) §2.2)
+- With FileMaker Server 26 and two clients, the host never opened a TCP connection of its own towards a client. (confirmed) NET-01 B-24 describes such a connection carrying `Perform` calls; when a host uses it is (to verify).
+- The host-to-client opcodes `0xC0` and `0xBD` of §2.4 were not seen; change notifications are the `Notify` operation. (confirmed for these sessions)
 
 ## 2. Command layer (inside `Perform`)
 
@@ -267,7 +267,8 @@ See NET-02 B-4. Its first 16 octets are the **connection salt** used to protect 
 **Messages pending.**
 - `FF 00`, then for each message: BE u32 message code, BE u16 data length, the data. (confirmed)
 - The block is capped at about 32 KiB. (confirmed)
-- The message codes are engine messages: alerts, file closing, server shutdown and similar. Their list is (to verify).
+- Change notifications use this layout inside `Notify`: codes `0x101` record created, `0x201` record modified, `0x401` record deleted, `2` structure item replaced, `3` structure edit finished; the data layout is in [notifications.md](notifications.md) §3. (confirmed)
+- Other codes (alerts, file closing, server shutdown) are (to verify).
 
 ### 3.5 Timing constants
 These are host-side constants:

@@ -7,6 +7,7 @@ These pages describe the protocol that FileMaker Pro 26 uses to work with a file
 | [interfaces.md](interfaces.md) | the remote interface, the marshalling of each operation, the command frame inside `Perform`, the opcode table |
 | [architecture.md](architecture.md) | server processes and ports, what data travels, sessions, locking, notifications |
 | [commands.md](commands.md) | per-opcode argument stacks and replies seen in a live session, and the order of commands for open → edit → commit |
+| [notifications.md](notifications.md) | two clients: record in use, change notifications, resumption after a lost connection |
 | [authentication.md](authentication.md) | how account names and passwords are protected on the wire, recovered by the host and checked against the file, with test vectors |
 | this page | the layers and the session sequence, step by step |
 
@@ -25,7 +26,7 @@ The transport is **plain CORBA**: GIOP 1.2 over TCP port 5003, CDR-encoded, opti
 - Almost all of the work goes through `Perform`. It carries an opaque octet sequence: a 20-octet big-endian header (opcode, task, transaction, session, file, idle time) followed by a **last-in-first-out argument stack**.
 - The opcodes are commands of the shared database engine: open a file, log in, download or upload entries of the file's internal B-tree, lock, commit, find, and so on.
 - Each `Perform` reply also returns a small **back channel** block, which the host uses to push pending messages.
-- Change and lock-conflict notifications travel on a separate connection that the host opens back to the client.
+- Change notifications are `Notify` calls that the host makes on the client's own TCP connection, used in both directions ([notifications.md](notifications.md)).
 
 (confirmed)
 
@@ -49,11 +50,10 @@ Each step lists the operations involved, then what is known about the payload.
    - an empty string.
    (confirmed)
 4. **First `Connect` undone.** Without TLS, the client immediately sends `Disconnect(id)`, warns the user that the link is unencrypted, then sends a second, identical `Connect` on the same TCP connection. The host must accept this. (confirmed)
-5. **Callback connection.**
-   - About half a second later, the host opens its own TCP connection to the client, at the address given in the IOR.
-   - It sends a `LocateRequest`, then `Perform` calls carrying host→client commands. Those calls carry the CodeSets and BiDir service contexts (NET-01 B-24).
-   - (confirmed)
-   - In a live session against a host behind NAT, the host never opened the callback connection, and the client worked normally: open, find, sort, edit, commit, new record, delete, script, keep-alive. So a host may skip the callback; only notifications are lost. (confirmed)
+5. **Calls from the host.**
+   - The client's first request carries the `BI_DIR_IIOP` service context: the host may send its own requests back on the same TCP connection. (confirmed)
+   - With two clients on FileMaker Server 26, the host called each client this way (`LocateRequest`, then `Notify`) and never opened a TCP connection of its own, even though the IOR lists the client's addresses. (confirmed, [notifications.md](notifications.md) §2.2)
+   - An earlier capture spec (NET-01 B-24) describes the host opening a separate connection; this was not seen with FileMaker Server 26. (to verify)
 
 ### 2.2 Authentication
 
@@ -118,8 +118,8 @@ It uses the download commands: `DOWNLOAD_FROM_HOST` `0x0F`, `DOWNLOAD_LIST` `0x5
 
 1. **Edit an existing record.**
    - The client takes a **write lock** on the record's key path, with `LOCK` `0x3C` or `DOWNLOAD_WITH_LOCK` `0x5A`.
-   - If another session holds the lock, the reply carries a lock error, and FileMaker Pro shows "record in use". (to verify: exact code)
-   - The holder receives `NOTIFY_CONFLICT` `0xBD` on its callback connection. (confirmed)
+   - If another session holds the lock, the reply is error 8003 with the holder's name, and FileMaker Pro shows "record in use" with that name ([notifications.md](notifications.md) §1). (confirmed)
+   - Nothing is sent to the holder. (confirmed)
 2. **New record.** `CREATE_RECORD` `0x47` returns a new record id. Auto-enter serial numbers come from `NEXT_SERIAL` `0x48`. (confirmed)
 3. **Changes.** The changed entries are uploaded with `UPLOAD_TO_HOST` `0x0D` or `UPLOAD_WITH_LOCK` `0x5B`. (confirmed)
 4. **Commit.**
@@ -130,12 +130,9 @@ It uses the download commands: `DOWNLOAD_FROM_HOST` `0x0F`, `DOWNLOAD_LIST` `0x5
 
 ### 2.6 Change notifications to other clients
 
-- A client that displays data registers interest in it with `REQUEST_NOTIFICATION` `0x3F`, which takes a "notify" lock on a key path. (confirmed)
-- When another session commits under that path:
-  - the host sends `NOTIFY` `0xC0` to every interested client over its callback connection, after a coalescing delay of about 250 ms;
-  - the client then re-reads the entries.
-  - (confirmed for the mechanism; to verify for the client-side reaction)
-- Other host→client messages are piggy-backed on every `Perform`/`Tickle` reply, in the back-channel block (interfaces.md §3.4). Examples: alerts and "the file is closing". (confirmed)
+- Each client subscribes once per file with `REQUEST_NOTIFICATION` `0x3F`. (confirmed)
+- When another session commits, the host calls `Notify` on each subscribed client's own TCP connection, within a second; the data lists the changed records or structure items. The client re-reads what it shows, or only updates its record count. (confirmed, [notifications.md](notifications.md) §2–3)
+- Other host→client messages can be piggy-backed on `Perform`/`Tickle` replies, in the back-channel block (interfaces.md §3.4). None were seen. (to verify)
 
 ### 2.7 Idle, close and disconnect
 
@@ -155,7 +152,7 @@ To let FileMaker Pro open a hosted file and edit one record:
 - `_is_a`.
 - `OBJECT_NOT_EXIST` for unknown keys.
 
-**Interface.** `Connect`, `Disconnect`, `Tickle`, `Perform`. `Reconnect` can answer FALSE at first. (to verify)
+**Interface.** `Connect`, `Disconnect`, `Tickle`, `Perform`; `Notify` as a call from the host. A request quoting a known connection id on a new TCP connection resumes that connection ([notifications.md](notifications.md) §5).
 
 **Back channel.** Always `FE 00` until notifications are implemented.
 
@@ -179,7 +176,7 @@ To let FileMaker Pro open a hosted file and edit one record:
 **Store.** A key/value view of the `.fmp12` file, with the engine's own key encoding, that can be read by key range and written transactionally.
 
 **Optional for a first milestone:**
-- the callback connection and notifications (`0xC0`, `0xBD`);
+- change notifications (`Notify` on the client's connection, [notifications.md](notifications.md));
 - finds on the host (`0x56`);
 - containers (`0x58`, `0x60`–`0x63`);
 - scripts on the server;
@@ -193,10 +190,10 @@ Answered by the live session of December 2026 (details in commands.md and authen
 3. **Key encoding.** Answered: per path component, a u8 length and the path integer, then a u8 total length on top. The paths are the ones BaseCraft's reader already uses. (confirmed)
 4. **Callback.** Answered: the client works without it. The host did not open it from behind NAT. (confirmed)
 5. **Unfragmented large replies.** Still open: no reply exceeded 4 667 octets.
-6. **Back-channel message codes.** Still open: only the idle form (`FE`) was seen.
-7. **`Notify` and `Reconnect`.** Still open: neither was used.
+6. **Back-channel message codes.** Answered for notifications: codes `0x101`, `0x201`, `0x401`, `2`, `3` inside `Notify` ([notifications.md](notifications.md) §3). `Perform` and `Tickle` replies never carried messages; their codes (alerts, file closing) are still open.
+7. **`Notify` and `Reconnect`.** `Notify` answered: the host calls it on the client's own connection (notifications.md §2.2). `Reconnect` still open: after a lost TCP connection the client resumed by quoting its connection id on a new connection, without `Reconnect` (§5).
 8. **Opcodes of PERFORM_SCRIPT_ON_HOST and SEND_PASSCODE_EMAIL.** Still open.
-9. **Lock refusal ("record in use").** Still open: it needs two concurrent clients.
+9. **Lock refusal ("record in use").** Answered: error 8003 with the holder's `user (account)` (notifications.md §1).
 
 New open questions:
 

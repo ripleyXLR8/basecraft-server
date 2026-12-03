@@ -5,18 +5,21 @@ pub mod auth;
 pub mod find;
 pub mod fm;
 pub mod hosting;
+pub mod notify;
 pub mod perform;
 pub mod stack;
 pub mod store;
 
+use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
-use std::io::{self, BufReader, Write};
+use std::io::{self, BufReader};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use basecraft_wire::Decoder;
 use basecraft_wire::giop::{self, Message, MsgType, RequestHeader};
+use basecraft_wire::ior::read_ior;
 
 /// Largest message body accepted. NET-01 U2: FileMaker Server's own limit is
 /// unknown; this one only stops a peer from making us buffer without bound.
@@ -30,6 +33,10 @@ pub struct Config {
     /// 32 upper-case hex digits (NET-02 B-4).
     pub server_id: String,
     pub host: Arc<hosting::Host>,
+    /// Sessions whose TCP connection was lost, by connection id, kept for
+    /// `idle_timeout`: FileMaker Pro resumes them on a new TCP connection
+    /// (notifications.md §5).
+    pub parked: Mutex<HashMap<u32, (Instant, perform::Session)>>,
 }
 
 impl Config {
@@ -41,6 +48,7 @@ impl Config {
             server_name,
             server_id,
             host,
+            parked: Mutex::default(),
         }
     }
 }
@@ -69,15 +77,25 @@ pub fn serve(listener: TcpListener, config: Arc<Config>) -> io::Result<()> {
                 .peer_addr()
                 .unwrap_or(SocketAddr::from(([0, 0, 0, 0], 0)));
             eprintln!("{peer} connected");
+            let writer = match stream.try_clone() {
+                Ok(w) => w,
+                Err(e) => {
+                    eprintln!("{peer}: {e}");
+                    return;
+                }
+            };
+            let session = perform::Session::new([0; 16]);
+            session.outbox.attach(writer, 0);
             let mut c = Connection {
                 peer,
                 config,
+                stream: stream.try_clone().ok(),
                 active: None,
                 connected_at: Instant::now(),
-                session: perform::Session::new([0; 16]),
+                session,
             };
             let end = c.run(&stream);
-            c.session.close(&c.config.host);
+            c.end();
             eprintln!(
                 "{peer} closed: {}",
                 end.map_or_else(|e| e.to_string(), |r| r.into())
@@ -91,6 +109,8 @@ pub fn serve(listener: TcpListener, config: Arc<Config>) -> io::Result<()> {
 struct Connection {
     peer: SocketAddr,
     config: Arc<Config>,
+    /// Handed to the session's outbox at `Connect` or on a resumption.
+    stream: Option<TcpStream>,
     /// Connection id of the current `Connect` (NET-02 B-1).
     active: Option<u32>,
     connected_at: Instant,
@@ -108,10 +128,38 @@ fn exception(name: &str, minor: u32) -> Reply {
 }
 
 impl Connection {
+    /// The TCP connection ended: a connected session is parked for a
+    /// resumption, sessions parked too long are closed.
+    fn end(&mut self) {
+        let host = &self.config.host;
+        let Ok(mut parked) = self.config.parked.lock() else {
+            return;
+        };
+        let timeout = self.config.idle_timeout;
+        parked.retain(|_, (since, s)| {
+            let keep = since.elapsed() < timeout;
+            if !keep {
+                s.close(host);
+            }
+            keep
+        });
+        let mut s = std::mem::replace(&mut self.session, perform::Session::new([0; 16]));
+        match self.active {
+            Some(id) => {
+                s.park(host);
+                parked.insert(id, (Instant::now(), s));
+            }
+            None => s.close(host),
+        }
+    }
+
+    fn write(&self, b: &[u8]) -> io::Result<()> {
+        self.session.outbox.send(b)
+    }
+
     fn run(&mut self, stream: &TcpStream) -> io::Result<&'static str> {
         stream.set_read_timeout(Some(self.config.idle_timeout))?;
         let mut r = BufReader::new(stream);
-        let mut w = stream;
         // NET-01 B-17: CloseConnection uses the last request's version, 1.0 if none.
         let mut last_minor = 0;
         loop {
@@ -124,7 +172,7 @@ impl Connection {
                         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                     ) =>
                 {
-                    w.write_all(&giop::encode_close_connection(last_minor))?;
+                    self.write(&giop::encode_close_connection(last_minor))?;
                     return Ok("idle");
                 }
                 // NET-01 B-5: not GIOP -> close, send nothing.
@@ -135,7 +183,7 @@ impl Connection {
                 MsgType::Request => {
                     last_minor = minor;
                     if let Some(out) = self.request(&msg)? {
-                        w.write_all(&out)?;
+                        self.write(&out)?;
                     }
                 }
                 MsgType::LocateRequest => {
@@ -151,11 +199,13 @@ impl Connection {
                         self.peer,
                         key.escape_ascii()
                     );
-                    w.write_all(&giop::encode_locate_reply(minor, id, status))?;
+                    self.write(&giop::encode_locate_reply(minor, id, status))?;
                 }
                 // NET-01 B-8: both close with nothing sent.
                 MsgType::CloseConnection => return Ok("CloseConnection"),
                 MsgType::MessageError => return Ok("MessageError"),
+                // Answers to our `Notify` calls (notifications.md §2): nothing to do.
+                MsgType::Reply | MsgType::LocateReply => {}
                 // Not tested on FileMaker Server (B-8 🔸); a client has no reason to
                 // send them, and a cancel can be ignored since replies are immediate.
                 t => eprintln!("{} ignored {t:?}", self.peer),
@@ -229,12 +279,22 @@ impl Connection {
                 salt.copy_from_slice(&header[..16]);
                 self.session.close(&self.config.host);
                 self.session = perform::Session::new(salt);
+                if let Some(w) = self.stream.as_ref().and_then(|s| s.try_clone().ok()) {
+                    self.session.outbox.attach(w, id);
+                }
                 let block =
                     fm::server_block(&header, &self.config.server_name, &self.config.server_id);
                 eprintln!("{} -> connection id {id:08x}", self.peer);
                 ok(fm::connect_reply(id, &block))
             }
             // NET-02 B-6.
+            // notifications.md §5: re-attach a parked session.
+            "Reconnect" => {
+                let id = d.ulong()?;
+                read_ior(d)?;
+                self.check_id(id);
+                ok(vec![u8::from(self.active == Some(id))])
+            }
             "Disconnect" => {
                 let id = d.ulong()?;
                 self.check_id(id);
@@ -289,15 +349,40 @@ impl Connection {
         }
     }
 
-    /// NET-02 U5: what FileMaker Server answers for a stale id is unknown, so
-    /// the request is served and the mismatch only logged.
-    fn check_id(&self, id: u32) {
-        if self.active != Some(id) {
-            eprintln!(
-                "{} warning: connection id {id:08x} is not the active one",
-                self.peer
-            );
+    /// A request quoting a parked connection id resumes that session on this
+    /// TCP connection (notifications.md §5). Otherwise (NET-02 U5: what
+    /// FileMaker Server answers for a stale id is unknown) the request is
+    /// served and the mismatch only logged.
+    fn check_id(&mut self, id: u32) {
+        if self.active == Some(id) {
+            return;
         }
+        let parked = self
+            .config
+            .parked
+            .lock()
+            .ok()
+            .and_then(|mut p| p.remove(&id));
+        match parked {
+            Some((since, mut s)) if since.elapsed() >= self.config.idle_timeout => {
+                s.close(&self.config.host)
+            }
+            Some((_, s)) => {
+                eprintln!("{} resumes connection id {id:08x}", self.peer);
+                self.session.close(&self.config.host);
+                self.session = s;
+                if let Some(w) = self.stream.as_ref().and_then(|s| s.try_clone().ok()) {
+                    self.session.outbox.attach(w, id);
+                }
+                self.active = Some(id);
+                return;
+            }
+            None => {}
+        }
+        eprintln!(
+            "{} warning: connection id {id:08x} is not the active one",
+            self.peer
+        );
     }
 }
 

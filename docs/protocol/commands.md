@@ -112,9 +112,11 @@ The u64 is identical across connections. (to verify: what it identifies, for exa
 
 ### `0x50` LOGIN
 See authentication.md §3.2. (confirmed)
+Below the u32 and u8 at the top come five texts: the client's user name (shown to other users in "record in use"), the file's `fmnet:` path, the language, the default printer and a version (`10.0`). (confirmed)
 
 ### `0x3F` REQUEST_NOTIFICATION
-- Request, from the top (observed): `ff ff ff fd`, `06`, `00 00 00 00`, `00 00 00 01`, `ff ff ff ff`. (to verify: meaning of each field)
+- Request, from the top (observed): `ff ff ff fd`, `06`, `00 00 00 00`, `00 00 00 01`, `ff ff ff ff`. The first is the subscription id echoed in each notification; the u8 followed the file id (6, then 7 in another session). (confirmed for the id; to verify for the others)
+- Sent once per file, right after `OPEN_FILE`. What follows is in [notifications.md](notifications.md). (confirmed)
 - Reply: `00 00`. (confirmed)
 
 ### `0x5A` DOWNLOAD_WITH_LOCK
@@ -151,7 +153,7 @@ See authentication.md §3.2. (confirmed)
 | 8 | u64 owner tag | |
 
 - Reply: `00 00` (granted), or a short status such as `01 00 02 00 00`. (to verify: the meaning of the five-octet form)
-- The refusal code when another session holds the lock was not captured: one client only.
+- Refused because another session holds the lock, from the top (confirmed, two clients, [notifications.md](notifications.md) §1): u16 **8003**; `text` the holder as `<user name> (<account>)`; u8 `00`. Example ` (Admin)` for a client with an empty user name: `00 7a721b3e37333473 00000008 1f43`.
 
 ### `0x3D` LOCK_UPGRADE
 Same shape as LOCK, with lock type `00 09` and a u16 `00 0a` below it. Reply `00 00`. (confirmed for the shape)
@@ -190,9 +192,9 @@ Writes structure entries. Seen when a script was created: the script's catalogue
 ## 4. Not seen in this session
 
 - `0x51` LOGOUT, `0x41` KILL_ALL_LOCKS, `0x59` COMPARE_MOD_COUNTS, `0x54`, `0x53`, `0x66`.
-- `Notify`, `Reconnect`.
-- Any host→client call. The host never opened the callback connection, even though the client advertised its address in `Connect`. (confirmed for a host behind NAT)
-- Back-channel messages: the back channel was always `FE` + CPU + filler.
+- `Reconnect`.
+- Host→client calls: with one client there was nothing to notify. With two clients the host calls `Notify` on the client's own connection ([notifications.md](notifications.md)). (confirmed)
+- Back-channel messages in `Perform` and `Tickle` replies: always `FE` + CPU + filler, also with two clients.
 
 ## 5. Confirmed by a session hosted by basecraft-server
 
