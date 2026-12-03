@@ -20,7 +20,7 @@ Verified     ░░░░░░░░░░░░░░░░░░░░  0/35
 
 | Column | Values |
 |---|---|
-| **Documented** | ⬜ not yet · 🟡 partial · 🚧 in progress · ✅ documented. The source is in brackets. **Capture:** observed on the wire or on a running FileMaker Server. **Decompiled:** from analysis of the binaries. **Public doc:** from Claris's published references. |
+| **Documented** | ⬜ not yet · 🟡 partial · 🚧 in progress · ✅ documented. The source is in brackets. **Capture:** observed on the wire or on a running FileMaker Server. **Public doc:** from Claris's published references. |
 | **Code** | ⬜ not started · 🚧 in progress · ✅ done (unit and integration tests pass). |
 | **FileMaker Pro** | ⬜ not checked · ✅ checked against a real FileMaker Pro 26 client. |
 | **Prio** | 1 = needed for the first goal, 4 = last. |
@@ -31,14 +31,14 @@ Protocol documentation, in our own words: [docs/protocol/](protocol/).
 
 | Milestone | Prio | Documented | Code | Tests | FileMaker Pro |
 |---|---|---|---|---|---|
-| NET-01 Transport and framing (GIOP/CDR) | 1 | ✅ capture · 🚧 decompiled | 🚧 | — | ⬜ |
-| NET-02 Handshake and version | 1 | ✅ capture · 🚧 decompiled | 🚧 | — | ⬜ |
-| NET-03 List of hosted files | 1 | 🚧 decompiled | ⬜ | — | ⬜ |
-| NET-04 Authentication | 1 | ✅ capture · 🚧 decompiled | 🚧 | — | ⬜ |
-| NET-05 Open and close a file | 1 | 🚧 decompiled | ⬜ | — | ⬜ |
-| NET-06 Schema (tables, fields, layouts, scripts) | 1 | 🚧 decompiled | ⬜ | — | ⬜ |
-| NET-07 Read records, found sets | 1 | 🚧 decompiled | ⬜ | — | ⬜ |
-| NET-08 Edit and record locking | 1 | 🚧 decompiled | ⬜ | — | ⬜ |
+| NET-01 Transport and framing (GIOP/CDR) | 1 | ✅ capture | 🚧 | — | ⬜ |
+| NET-02 Handshake and version | 1 | ✅ capture | 🚧 | — | ⬜ |
+| NET-03 List of hosted files | 1 | 🚧 | ⬜ | — | ⬜ |
+| NET-04 Authentication | 1 | ✅ capture | 🚧 | — | ⬜ |
+| NET-05 Open and close a file | 1 | 🚧 | ⬜ | — | ⬜ |
+| NET-06 Schema (tables, fields, layouts, scripts) | 1 | 🚧 | ⬜ | — | ⬜ |
+| NET-07 Read records, found sets | 1 | 🚧 | ⬜ | — | ⬜ |
+| NET-08 Edit and record locking | 1 | 🚧 | ⬜ | — | ⬜ |
 | NET-09 Create, delete, transactions | 2 | ⬜ | ⬜ | — | ⬜ |
 | NET-10 Change notifications to other clients | 2 | ⬜ | ⬜ | — | ⬜ |
 | NET-11 End of session, reconnection | 1 | ⬜ | ⬜ | — | ⬜ |
@@ -96,4 +96,4 @@ Protocol documentation, in our own words: [docs/protocol/](protocol/).
 
 | Date | Change |
 |---|---|
-| 2026-12-03 | Repository created. Started the decompilation of the server and the network layer (NET-01, 02, 04, HOST-01). |
+| 2026-12-03 | Repository created. Started the protocol documentation and the network layer (NET-01, 02, 04, HOST-01). |

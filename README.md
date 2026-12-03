@@ -31,7 +31,6 @@ The two projects are separate and share no code.
 **Its behaviour comes from these sources:**
 - protocol captures;
 - the public Claris documentation;
-- analysis of FileMaker Server binaries, done for interoperability (EU Directive 2009/24/EC, art. 6).
 
 **What the repository contains:**
 - Rust code written for this project;
@@ -39,7 +38,6 @@ The two projects are separate and share no code.
 
 **What it never contains:**
 - Claris binaries;
-- decompiled code;
 - copied code, assets or texts;
 - licence keys.
 
