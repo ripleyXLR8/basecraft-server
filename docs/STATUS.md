@@ -36,7 +36,7 @@ Protocol documentation, in our own words: [docs/protocol/](protocol/).
 | NET-03 List of hosted files | 1 | 🟡 commands known, arguments to capture | ⬜ | — | ⬜ |
 | NET-04 Authentication | 1 | ✅ capture | 🚧 reply framing; account check against the file to do | 2 | ⬜ |
 | NET-05 Open and close a file | 1 | 🟡 commands known, arguments to capture | ⬜ | — | ⬜ |
-| NET-06 Schema (tables, fields, layouts, scripts) | 1 | 🚧 | ⬜ | — | ⬜ |
+| NET-06 Schema (tables, fields, layouts, scripts) | 1 | 🟡 commands known, arguments to capture | ⬜ | — | ⬜ |
 | NET-07 Read records, found sets | 1 | 🟡 commands known, arguments to capture | ⬜ | — | ⬜ |
 | NET-08 Edit and record locking | 1 | 🟡 commands known, arguments to capture | ⬜ | — | ⬜ |
 | NET-09 Create, delete, transactions | 2 | 🟡 commands known | ⬜ | — | ⬜ |
