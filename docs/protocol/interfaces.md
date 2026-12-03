@@ -95,6 +95,7 @@ All alignment is relative to the start of the GIOP message (GIOP 1.2: the reques
 
 - The host opens its own TCP connection to the address in the client's callback IOR. It sends a `LocateRequest`, then `Perform` calls carrying the command frames of §2. (confirmed, NET-01 B-24)
 - These calls carry host-initiated commands, such as lock-conflict notifications and change notifications (§2.4, opcodes `0xC0` and `0xBD`). (to verify: exact trigger)
+- In a live single-client session with the host behind NAT, the host never opened this connection, and the client did not need it. (confirmed)
 
 ## 2. Command layer (inside `Perform`)
 
@@ -153,7 +154,10 @@ The reply is written into the same frame.
 3. It returns the frame, trimmed to the top of the stack.
 4. The 20-octet header stays in front.
 
-This description is (confirmed). The status/error value pushed by each handler (a FileMaker error code, 0 = OK) is (to verify) per opcode. NET-04 already shows codes 0, 211 and 212 in the replies to file open.
+This description is (confirmed). In detail:
+- The reply octet sequence is the host buffer **from offset 0** up to the top of the stack. No separate reply header is sent. A handler that pushes nothing returns the unchanged 20-octet request header. A handler that pushes results overwrites the buffer from offset 0. (confirmed)
+- For most commands the top of the reply stack is a u16 FileMaker error code, 0 = OK. Seen for `0x4D`, `0x4E`, `0x50`, `0x3F`, `0x5A`, `0x5C`, `0x56`. (confirmed)
+- Per-opcode layouts are in [commands.md](commands.md).
 
 ### 2.4 Opcode table
 
@@ -219,7 +223,7 @@ An unknown opcode is refused with an error reply. (confirmed)
 
 `CONNECT_TO_SERVER`, `GET_FILE_LIST` and `LOGIN` carry an account name and a password.
 - These credentials are protected inside the frame with a per-connection key, so they never appear in clear. (confirmed)
-- The protection scheme is deliberately **not** described in this project's documentation (project security limit).
+- The protection scheme, how the host recovers the credentials and how it checks them against the file are in [authentication.md](authentication.md). (confirmed)
 
 What the host does with the credentials is (confirmed):
 - it looks the account up in the opened file's account catalogue;
@@ -241,7 +245,7 @@ The login type is one of:
 See NET-02 B-2b. It holds the machine name, licence data, the client product/version (`Pro 26.0.1`), the MAC list and a machine id, as XOR-`0x5A` strings. A server only needs to accept it. (confirmed)
 
 ### 3.2 Server identification block (`Connect` output)
-See NET-02 B-4. It holds an opaque 18-octet header, the server name, the product string (`Server 26.0.3`), a server id and `key=value;` properties (`port`, `ssl`, `clientPort`, `clientSSL`, `authID`), as XOR-`0x5A` strings. (confirmed)
+See NET-02 B-4. Its first 16 octets are the **connection salt** used to protect credentials ([authentication.md](authentication.md)). They are random per `Connect`, and the connection id is close to their first u32 read little-endian. Two more opaque octets follow. Then come the server name, the product string (`Server 26.0.3`), a server id and `key=value;` properties (`port`, `ssl`, `clientPort`, `clientSSL`, `authID`), as XOR-`0x5A` strings. (confirmed)
 
 ### 3.3 Idle block (`Tickle` input), 10 octets, big-endian
 

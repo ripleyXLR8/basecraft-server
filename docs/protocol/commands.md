@@ -1,0 +1,193 @@
+# FileMaker hosting protocol: commands observed in a live session
+
+This page gives, per opcode, the argument stack and the reply as seen in a live session between FileMaker Pro 26.0.1 and FileMaker Server 26.0.3: open a hosted test file, browse, switch layout, find, sort, edit and commit, create and delete a record, run a script, close. It complements the frame description of [interfaces.md](interfaces.md) §2.
+
+Tags:
+- **(confirmed)**: seen in the capture, and consistent across every instance.
+- **(to verify)**: an interpretation that fits the bytes but still needs a targeted capture.
+
+Conventions:
+- Stacks are listed **from the top**, the first item popped by the receiver. On the wire this item sits at the **end** of the octet sequence.
+- Texts are SCSU, XOR-ed with `0x5A`, under a big-endian u32 octet count (`text`). Protected texts are described in [authentication.md](authentication.md).
+- `key` is a tree key, §1.2. `err-info` is the 22-octet block of §1.3.
+- All examples come from a test file (tables Contacts and Orders) and test accounts.
+
+## 1. Common elements
+
+### 1.1 Replies
+
+- The reply octet sequence is the host's command buffer **from offset 0** up to the top of its stack. There is no separate reply header. (confirmed)
+  - A handler that pops its arguments and pushes nothing leaves the 20-octet request header in place, so the reply equals that header. `UNLOCK` behaves this way. (confirmed)
+  - A handler that pushes results writes them from offset 0, over the request header. (confirmed)
+- For most commands the **top** of the reply stack is a u16 FileMaker error code, 0 = OK. Seen for `0x4D`, `0x4E`, `0x50`, `0x3F`, `0x5A`, `0x5C`, `0x56`. (confirmed for these; to verify for the others)
+- `reply_capacity` was 1 048 876 for downloads and queries, and 72 to 9 001 for small commands. (confirmed)
+- The largest reply was 4 667 octets. No GIOP fragment appeared. (confirmed)
+
+### 1.2 Tree keys on the stack
+
+A key names a node of the file's internal tree, the same paths BaseCraft's file reader uses (`docs/FORMAT.md`, "Path integers").
+
+```
+for each path component:  u8 length | the component as a path integer (1 to 3 octets)
+then, on top:             u8 total octet count of the above
+```
+
+Examples (confirmed):
+
+| Octets on the wire (bottom → top) | Path |
+|---|---|
+| `01 02` `02` | `[2]` (file information) |
+| `01 17 01 01 01 01` `06` | `[23].[1].[1]` (accounts) |
+| `01 11 01 01` `04` | `[17].[1]` (scripts) |
+| `02 80 01 01 0d` `05` | `[129].[13]` (first table's data area) |
+| `02 80 01 01 05 01 05` `07` | `[129].[5].[5]` (record 5 of the first table) |
+
+The path-integer spelling matches BaseCraft's reader: one octet below 128, `80 xx` for 128 to 383. (confirmed)
+
+### 1.3 Error-information block
+
+Many requests carry 20 zero octets followed by `ff ff`, deep in the stack. Replies to upload and commit commands are exactly this block plus one octet (`00`). (confirmed)
+- Its role, probably an error or progress record that the handler fills in, is (to verify).
+
+## 2. Session sequence (open → edit → commit)
+
+What the client sent, in order. "→ n" gives the reply size in octets.
+
+| Step | Commands |
+|---|---|
+| Connect | `_is_a`, `Connect`, `Disconnect`, (user accepts the unencrypted link), `_is_a`, `Connect` |
+| List files | `0x4D` ×3: no credentials → error 18; operating-system identity → 9; again → 9. Then typed account → 0 + list |
+| Open | `0x4E` OPEN_FILE → file id 6 |
+| | `0x5A` DOWNLOAD_WITH_LOCK `[2]` → 1 268 (file information, holds the login `file_value`) |
+| | `0x3F` REQUEST_NOTIFICATION → `00 00` |
+| | `0x5A` `[23].[1].[1]` → 182 |
+| Login | `0x50` LOGIN, automatic attempt with the OS user → 212; user typed a wrong password → 212; correct password → 0 |
+| Structure | `0x5A` on, in order: `[23].[1].[5].[2]` (the logged-in account's own entry, verifier included), `[3]`, `[33]`, `[64]`, `[17].[1]`, `[6].[1]`, `[23].[3].[1]`, `[23].[3].[5].[1]`, `[23].[3].[5].[10]`, `[65]`, `[4].[1]`, `[4].[5].[1]` (first layout), `[6].[5].[1]`, `[25]`, `[129].[13]`, `[129].[3]`, `[129].[5].[1]` (first record), `[130].[3]`. Replies of 36 to 4 667 octets |
+| First found set | `0x56` QUERY → record ids; `0x5C` DOWNLOAD_LIST of the records; `0x5A` of the portal's related records |
+| Next record | per record: `0x5A` `[129].[5].[R]`, `0x56` (portal's related ids), `0x5C` (related records) |
+| Other layout | `0x5A` `[4].[5].[2]` → 2 076 (the layout), `0x5A` `[130].[13]` |
+| Find | `0x56` QUERY (the find request) → ids; `0x5A` of the found record; `0x56`, `0x5A` for its portal |
+| Sort | one `0x5A`; the sort itself happens on the client (confirmed) |
+| Edit | the first keystroke sends `0x3C` LOCK on `[129].[5].[5]` |
+| Commit | `0x0E` UPLOAD_LIST_TO_TEMP (the changed fields), `0x46` COMMIT_RECORDS, `0x67` TRANSACTION_INFO. No UNLOCK: the commit releases the record lock (confirmed) |
+| New record | `0x47` CREATE_RECORD → record id; `0x48` NEXT_SERIAL; `0x56`; on commit `0x0E`, `0x46` |
+| Delete | `0x3C` LOCK on the record, then `0x46` COMMIT_RECORDS; `0x56` refreshes the found set |
+| Script workspace | `0x5A` `[23].[4]`, then `[17].[5].[1]` (the script) when it is run |
+| Run a script | no command beyond the downloads its steps need. Client-side steps run on the client (confirmed for Go to Layout, Show All Records, Go to Record) |
+| Schema change (a new script) | `0x56`, `0x3C` ×2, `0x52` HOST_TIMESTAMP, `0x3D` LOCK_UPGRADE, `0x0D` UPLOAD_TO_HOST, `0x3E` UNLOCK, then the same for the second entry |
+| Idle | `Tickle` after about 60 s |
+| Close the file | one `0x3E` UNLOCK, then the client resets the TCP connection. No `0x51` LOGOUT, no `Disconnect` (confirmed for "close the last window", which also quits) |
+
+## 3. Opcodes
+
+### `0x4D` GET_FILE_LIST
+- Request: see authentication.md §3.1. (confirmed)
+- Reply, from the top (confirmed):
+  - u16 error: 18, 9 or 0;
+  - `text` the host name;
+  - then, when the error is 0, the file list. Per file: the file name as text, then flags and the file id. (to verify: exact layout. The test list held one file.)
+
+### `0x4E` OPEN_FILE
+- Request, from the top (confirmed):
+  - u16 `0x0008` (options);
+  - `text` the host address as typed;
+  - `text` the file name with extension (`BCTest.fmp12`);
+  - 12 zero octets.
+- Reply, from the top (confirmed):
+
+| # | Item | Example |
+|---|---|---|
+| 1 | u16 error | 0 |
+| 2 | `text` host name | |
+| 3 | u32 `open_value`, used by the LOGIN key | `87 86 5d 2f` |
+| 4 | u8 | `00` |
+| 5 | u32 **file id**, quoted in every later header | `00 00 00 06` |
+| 6 | u16 | `00 09` |
+| 7 | u8 | `00` |
+| 8 | `text`, observed empty | |
+| 9 | u32 account-feature flags (guest, OAuth, …) | `00 a1 00 00` |
+| 10 | u64 (bottom) | `99 e2 b6 51 45 42 d8 45` |
+
+The u64 is identical across connections. (to verify: what it identifies, for example the file's identity)
+
+### `0x50` LOGIN
+See authentication.md §3.2. (confirmed)
+
+### `0x3F` REQUEST_NOTIFICATION
+- Request, from the top (observed): `ff ff ff fd`, `06`, `00 00 00 00`, `00 00 00 01`, `ff ff ff ff`. (to verify: meaning of each field)
+- Reply: `00 00`. (confirmed)
+
+### `0x5A` DOWNLOAD_WITH_LOCK
+- Request, from the top (confirmed):
+  - `key`;
+  - u8 `00`;
+  - `ff ff` and 20 zero octets (§1.3).
+- Reply:
+  - the entries under the key, in the engine's own entry encoding. It starts with octet `80` followed by entry headers. (to verify: entry layout; it matches the key/value records of the file's leaf blocks)
+  - The reply ends with `00 00 00 02 00 00`: u16 error 0 on top. (confirmed)
+
+### `0x5C` DOWNLOAD_LIST
+- Request, from the top (observed): `00`, a `key` such as `[129].[5]`, `ff ff`, 20 zero octets, then a list of record ids. (to verify: list encoding)
+- Reply: the records' entries, then the u16 error 0. (confirmed)
+
+### `0x56` QUERY
+- Request: a compiled query program (119 octets for "all records of the table", 134 with a find criterion). It holds the key of the table area, the field ids, and a 16-octet identifier constant over the session. (to verify: program encoding)
+- Reply: a small record-id set, for example 31 octets for 5 records, then u16 error 0. (confirmed)
+
+### `0x3C` LOCK
+- Request, from the top (confirmed for the shape):
+
+| # | Item | Example |
+|---|---|---|
+| 1 | u16 lock type | `00 09` |
+| 2 | u32 lock sequence number, incremented per request | `00 00 00 03` |
+| 3 | u32 file id | 6 |
+| 4 | u32 file id again (to verify) | 6 |
+| 5 | `key` of the record | `[129].[5].[5]` |
+| 6 | u8 (`01` for a record lock, `00` for a schema lock) | |
+| 7 | u32 `ff ff ff ff` or 0 | |
+| 8 | u64 owner tag | |
+
+- Reply: `00 00` (granted), or a short status such as `01 00 02 00 00`. (to verify: the meaning of the five-octet form)
+- The refusal code when another session holds the lock was not captured: one client only.
+
+### `0x3D` LOCK_UPGRADE
+Same shape as LOCK, with lock type `00 09` and a u16 `00 0a` below it. Reply `00 00`. (confirmed for the shape)
+
+### `0x3E` UNLOCK
+- Request, from the top: u16 lock type, u32 sequence, u32 file id, `key`, u64 (zero). On close, a short form with no key. (confirmed for the shape)
+- Reply: the unchanged 20-octet header (§1.1). (confirmed)
+
+### `0x0E` UPLOAD_LIST_TO_TEMP
+- Request, from the top: the `key` of the table's record area (`[129].[5]`), `00 00 82`, the error-information block, a u32 length, then the changed entries. The entries include the old and the new field text (here `Barbara`, `Cambridge`). (confirmed for the shape)
+- Reply: the error-information block + `00`. (confirmed)
+
+### `0x46` COMMIT_RECORDS
+- Request, from the top: u32 commit sequence (1, 3, 4, 5 …), u16 `00 01`, the error-information block, u32 length, then a short list of the affected record ids. (to verify: the list encoding)
+- Reply: the error-information block + `00`. (confirmed)
+
+### `0x67` TRANSACTION_INFO
+- Request: three u32: commit sequence, `1`, file id. (to verify: order)
+- Reply: u32 (observed `0x15` = 21). (to verify: meaning)
+
+### `0x47` CREATE_RECORD
+- Request: u32 `4`, u32 `1`, `key` of the table (`[129]`). (confirmed for the shape)
+- Reply, from the top: `key` of the new record id (`[6]`), then u32 0. (confirmed)
+
+### `0x48` NEXT_SERIAL
+- Request: the table `key`, the new record `key`, zero padding, two u32. (to verify)
+- Reply: 9 octets, `00 00 00 00 6c 00 00 00 01`. (to verify)
+
+### `0x0D` UPLOAD_TO_HOST
+Writes structure entries. Seen when a script was created: the script's catalogue entries and its name. Same block shape as `0x0E`. Reply: the error-information block + `00`. (confirmed for the shape)
+
+### `0x52` HOST_TIMESTAMP
+- Request: an empty stack.
+- Reply: 10 octets, a u64 time followed by u16 error 0. (to verify: time unit)
+
+## 4. Not seen in this session
+
+- `0x51` LOGOUT, `0x41` KILL_ALL_LOCKS, `0x59` COMPARE_MOD_COUNTS, `0x54`, `0x53`, `0x66`.
+- `Notify`, `Reconnect`.
+- Any host→client call. The host never opened the callback connection, even though the client advertised its address in `Connect`. (confirmed for a host behind NAT)
+- Back-channel messages: the back channel was always `FE` + CPU + filler.

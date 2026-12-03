@@ -10,7 +10,7 @@ A server, written in Rust, that hosts FileMaker `.fmp12` files for several users
 
 | Measure | Count |
 |---|---|
-| Documented | 9 of 35 milestones |
+| Documented | 14 of 35 milestones |
 | Implemented | 0 of 35 |
 | Verified with FileMaker Pro 26 | 0 of 35 |
 

@@ -6,6 +6,8 @@ These pages describe the protocol that FileMaker Pro 26 uses to work with a file
 |---|---|
 | [interfaces.md](interfaces.md) | the remote interface, the marshalling of each operation, the command frame inside `Perform`, the opcode table |
 | [architecture.md](architecture.md) | server processes and ports, what data travels, sessions, locking, notifications |
+| [commands.md](commands.md) | per-opcode argument stacks and replies seen in a live session, and the order of commands for open → edit → commit |
+| [authentication.md](authentication.md) | how account names and passwords are protected on the wire, recovered by the host and checked against the file, with test vectors |
 | this page | the layers and the session sequence, step by step |
 
 Tags used everywhere:
@@ -51,7 +53,7 @@ Each step lists the operations involved, then what is known about the payload.
    - About half a second later, the host opens its own TCP connection to the client, at the address given in the IOR.
    - It sends a `LocateRequest`, then `Perform` calls carrying host→client commands. Those calls carry the CodeSets and BiDir service contexts (NET-01 B-24).
    - (confirmed)
-   - Whether a server may skip the callback entirely is (to verify). Notifications would then be lost.
+   - In a live session against a host behind NAT, the host never opened the callback connection, and the client worked normally: open, find, sort, edit, commit, new record, delete, script, keep-alive. So a host may skip the callback; only notifications are lost. (confirmed)
 
 ### 2.2 Authentication
 
@@ -80,7 +82,7 @@ All of these are `Perform` commands. Each one is answered with a FileMaker error
 - 212 means an invalid account or password.
 - (confirmed)
 
-**On the wire.** The credentials are carried in protected form. This project does not document how they are protected.
+**On the wire.** The credentials are XOR-ed with a keystream derived from a per-connection salt (sent in clear in the `Connect` reply) and a per-command key. [authentication.md](authentication.md) gives the scheme, the host-side check against the file's stored verifiers, and test vectors. (confirmed)
 
 ### 2.3 Open the database and fetch its structure
 
@@ -110,7 +112,7 @@ It uses the download commands: `DOWNLOAD_FROM_HOST` `0x0F`, `DOWNLOAD_LIST` `0x5
   - `CANCEL_QUERY` `0x9B` aborts the query.
   - (confirmed)
   - The host builds any index the query needs, or the client asks for one with `BUILD_INDEX` `0x55`. (confirmed)
-- **Sort.** There is no sort command, so sorting appears to happen on the client, over downloaded data. (to verify)
+- **Sort.** There is no sort command. Sorting happens on the client, over downloaded data: a sort sent no command beyond one download. (confirmed)
 
 ### 2.5 Create, edit and commit records
 
@@ -124,7 +126,7 @@ It uses the download commands: `DOWNLOAD_FROM_HOST` `0x0F`, `DOWNLOAD_LIST` `0x5
    - `COMMIT_RECORDS` `0x46` makes the changes durable.
    - `UNLOCK` `0x3E` or `KILL_ALL_LOCKS` `0x41` release the locks.
    - (confirmed)
-   - The exact order of upload, commit and unlock is (to verify).
+   - Observed order for an edit: `LOCK` at the first keystroke; on commit `UPLOAD_LIST_TO_TEMP` `0x0E`, `COMMIT_RECORDS` `0x46`, `TRANSACTION_INFO` `0x67`. No `UNLOCK` follows: the commit releases the record lock. (confirmed, see commands.md §2)
 
 ### 2.6 Change notifications to other clients
 
@@ -138,7 +140,7 @@ It uses the download commands: `DOWNLOAD_FROM_HOST` `0x0F`, `DOWNLOAD_LIST` `0x5
 ### 2.7 Idle, close and disconnect
 
 - **Idle.** After 60 s without traffic the client sends `Tickle`. The host answers with a back-channel block, for example `FE 00`. (confirmed)
-- **Closing a file.** `LOGOUT` `0x51` closes the file for this session. On quit, the client sends two final `Perform` calls (NET-01 B-25), then resets the TCP connection without a GIOP CloseConnection. The host must treat the reset as a normal end. (confirmed)
+- **Closing a file.** `LOGOUT` `0x51` closes the file for this session. (to verify: when it is sent. When the user closed the last window, the client sent one `UNLOCK` and then reset the TCP connection, with no `LOGOUT` and no `Disconnect`. (confirmed)) On quit, the client sends two final `Perform` calls (NET-01 B-25), then resets the TCP connection without a GIOP CloseConnection. The host must treat the reset as a normal end. (confirmed)
 - **Disconnect.** `Disconnect(id)` drops a connection id and keeps the TCP connection. (confirmed)
 - **Transport time-out.** The host closes a connection that has been idle for at least about 140 s (NET-01 B-17). (confirmed)
 
@@ -183,14 +185,22 @@ To let FileMaker Pro open a hosted file and edit one record:
 - scripts on the server;
 - TLS.
 
-## 4. Open questions (need a live capture)
+## 4. Open questions
 
-1. Which opcodes a real open + edit session uses, in which order, and the argument stack of each one. This is the single most important capture: decode every `Perform` with the LIFO rule of interfaces.md §2.2.
-2. The status value layout in each reply (where the FileMaker error code sits on the stack), and whether the 20-octet header in the reply is changed.
-3. The key encoding used in download/upload arguments, and how it maps onto the `.fmp12` block structure that BaseCraft already reads.
-4. Whether the client needs the callback connection to proceed, and its behaviour when 5003 on the client is unreachable (NET-01 U11).
-5. Whether the client accepts unfragmented large replies (NET-01 U9).
-6. The back-channel message codes (file closing, server shutdown, alerts).
-7. When `Notify` and `Reconnect` are used.
-8. The opcodes of PERFORM_SCRIPT_ON_HOST and SEND_PASSCODE_EMAIL.
-9. The exact lock-refusal error code ("record in use"), and the pause behaviour seen from the client.
+Answered by the live session of December 2026 (details in commands.md and authentication.md):
+1. **Opcodes of an open + edit session, and their stacks.** Answered: commands.md §2 and §3. Several stacks are still only partly interpreted; each field carries its own tag.
+2. **Status layout in replies.** Answered: the reply is the host buffer from offset 0, with no separate header. For most commands the top of the stack is a u16 FileMaker error code. (confirmed)
+3. **Key encoding.** Answered: per path component, a u8 length and the path integer, then a u8 total length on top. The paths are the ones BaseCraft's reader already uses. (confirmed)
+4. **Callback.** Answered: the client works without it. The host did not open it from behind NAT. (confirmed)
+5. **Unfragmented large replies.** Still open: no reply exceeded 4 667 octets.
+6. **Back-channel message codes.** Still open: only the idle form (`FE`) was seen.
+7. **`Notify` and `Reconnect`.** Still open: neither was used.
+8. **Opcodes of PERFORM_SCRIPT_ON_HOST and SEND_PASSCODE_EMAIL.** Still open.
+9. **Lock refusal ("record in use").** Still open: it needs two concurrent clients.
+
+New open questions:
+
+10. The field of the file's block 2 that holds the LOGIN `file_value` (authentication.md §3.2).
+11. The meaning of the `OPEN_FILE` reply's u64 and flags, and of the extra LOGIN reply octets.
+12. The entry encoding inside download replies, compared with the leaf records BaseCraft reads.
+13. The encoding of `QUERY` programs and of the `DOWNLOAD_LIST` id lists.
