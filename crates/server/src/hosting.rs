@@ -80,6 +80,11 @@ pub struct Hosted {
 #[derive(Default)]
 pub struct Host {
     pub files: Vec<Hosted>,
+    /// Sessions to notify of changes (`REQUEST_NOTIFICATION`).
+    pub subs: Mutex<Vec<crate::notify::Sub>>,
+    /// Per lock owner, the name other users see in "record in use":
+    /// the client's user name and the account (commands.md `0x3C`).
+    pub users: Mutex<std::collections::HashMap<u64, String>>,
 }
 
 impl Host {
@@ -109,11 +114,23 @@ impl Host {
                 Err(e) => eprintln!("database {name:?}: not hosted: {e}"),
             }
         }
-        Ok(Host { files })
+        Ok(Host {
+            files,
+            ..Host::default()
+        })
     }
 
     pub fn by_id(&self, id: u32) -> Option<&Hosted> {
         self.files.iter().find(|f| f.id == id)
+    }
+
+    /// Posts a message built per subscriber to every other session that
+    /// watches `file`.
+    pub fn notify(&self, file: u32, owner: u64, msg: impl Fn(&crate::notify::Sub) -> Vec<u8>) {
+        let Ok(subs) = self.subs.lock() else { return };
+        for s in subs.iter().filter(|s| s.file == file && s.owner != owner) {
+            s.outbox.post(&msg(s));
+        }
     }
 
     /// By name, with or without the extension, ignoring case.

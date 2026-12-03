@@ -29,7 +29,7 @@ TCP 5003 (optionally TLS, NET-14)
          └─ Perform octet sequence          20-octet header + LIFO argument stack (big-endian)
              └─ engine command (opcode)     open, login, download/upload tree entries, lock, commit, query ...
          └─ back-channel octet sequence     pending host→client messages piggy-backed on replies
- + callback: host → client TCP 5003, same interface, host-initiated commands (notifications)
+ + host → client calls (Notify) on the same TCP connection, GIOP used in both directions
 ```
 
 (confirmed)
@@ -106,15 +106,14 @@ Lock request outcomes: waiting, granted, notify-only, time-out, rejected, cancel
 **Lock commands.**
 - `0x3C` LOCK, `0x3D` LOCK_UPGRADE, `0x3E` UNLOCK, `0x41` KILL_ALL_LOCKS, `0x42` LOCK_FINISHED.
 - `0x5A` and `0x5B` combine a read or a write with a lock.
-- A refused lock comes back as a FileMaker error code in the reply. FileMaker Pro shows "record in use" (error 301) when it gets a refused write lock. (to verify: exact code path)
+- A refused lock comes back as error 8003 with the holder's `user (account)`; FileMaker Pro shows its "record in use" alert naming that user. (confirmed, [notifications.md](notifications.md) §1)
 
-**Conflicts.** When a session asks for a lock that another session holds, the host sends **NOTIFY_CONFLICT (`0xBD`)** to the holder over the callback connection, so that the holder can release it or warn its user. (confirmed)
+**Conflicts.** The holder is not told when another session is refused: no host→client call was seen. A `NOTIFY_CONFLICT` (`0xBD`) frame exists in the opcode table; when it is used is (to verify).
 
 **Change notification.**
-- Sessions that hold notify locks (`0x3F`) on a key path receive **NOTIFY (`0xC0`)** over the callback connection when another session commits under that path.
-- The host coalesces notifications for about 250 ms.
-- (confirmed)
-- What FileMaker Pro does on receipt is (to verify): it most likely re-downloads the entries and refreshes the window.
+- Each client subscribes to a file once with `0x3F`. When another session commits, the host calls `Notify` on the client's own TCP connection with one message per changed record or structure item. (confirmed)
+- The host coalesces notifications for about 250 ms; they arrived 0.08 to 0.9 s after the commit. (confirmed)
+- On receipt FileMaker Pro re-downloads the records it shows and updates its found set, or only its record count for created and deleted records. (confirmed)
 
 **Transactions.** Record changes are staged by the client and committed atomically by `0x46`. `0x67` queries transaction state. (confirmed)
 - The host keeps the uncommitted state per session. It discards that state when the session ends or is killed. (to verify)

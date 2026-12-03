@@ -2,6 +2,7 @@
 //! each popping its arguments and returning the reply stack.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fmp12::Chunk;
@@ -10,6 +11,7 @@ use fmp12::write::{Entry, Item};
 
 use crate::auth;
 use crate::hosting::{FileState, Host, Hosted};
+use crate::notify::{self, Outbox};
 use crate::stack::{self, Header, Key, Pop, Push, show};
 use crate::store::{self, Change, Found};
 
@@ -19,7 +21,8 @@ pub mod err {
     pub const NO_PRIVILEGE: u16 = 9;
     pub const NEEDS_CREDENTIALS: u16 = 18;
     pub const INVALID_LOGIN: u16 = 212;
-    pub const RECORD_IN_USE: u16 = 301;
+    /// A lock held by another session ("record in use").
+    pub const LOCK_CONFLICT: u16 = 8003;
     pub const FILE_LOCKED: u16 = 300;
     pub const NO_FILE: u16 = 802;
 }
@@ -30,6 +33,8 @@ pub struct Session {
     pub owner: u64,
     /// The connection salt sent in `Connect` (authentication.md §1).
     pub salt: [u8; 16],
+    /// The TCP connection this session currently writes to.
+    pub outbox: Arc<Outbox>,
     open: BTreeMap<u32, Open>,
 }
 
@@ -38,6 +43,10 @@ struct Open {
     login: Option<fmp12::security::Session>,
     /// `UPLOAD_LIST_TO_TEMP` entries (absolute paths) until the commit.
     uploads: Vec<Entry>,
+    /// Keys replaced by `UPLOAD_TO_HOST` since their lock: notified at UNLOCK.
+    uploaded: Vec<Key>,
+    /// A structure item was notified; `[8]` is notified when it is unlocked.
+    schema: bool,
 }
 
 static OWNERS: AtomicU64 = AtomicU64::new(1);
@@ -47,16 +56,34 @@ impl Session {
         Session {
             owner: OWNERS.fetch_add(1, Ordering::Relaxed),
             salt,
+            outbox: Arc::default(),
             open: BTreeMap::new(),
         }
     }
 
-    /// Ends the connection: its locks go, uploads not committed are dropped.
-    pub fn close(&mut self, host: &Host) {
+    /// The TCP connection is lost: its locks go and uploads not committed
+    /// are dropped; logins and subscriptions stay for a reconnection.
+    pub fn park(&mut self, host: &Host) {
         for f in &host.files {
             if let Ok(mut s) = f.store.lock() {
                 s.locks.retain(|_, (o, _)| *o != self.owner);
             }
+        }
+        for o in self.open.values_mut() {
+            o.uploads.clear();
+            o.uploaded.clear();
+        }
+        self.outbox.detach();
+    }
+
+    /// Ends the session.
+    pub fn close(&mut self, host: &Host) {
+        self.park(host);
+        if let Ok(mut subs) = host.subs.lock() {
+            subs.retain(|s| s.owner != self.owner);
+        }
+        if let Ok(mut u) = host.users.lock() {
+            u.remove(&self.owner);
         }
         self.open.clear();
     }
@@ -93,8 +120,8 @@ pub fn perform(host: &Host, s: &mut Session, server: &str, peer: &str, cmd: &[u8
     let out = match (h.opcode, file) {
         (0x4D, _) => Some(file_list(host, s, server, &mut p)),
         (0x4E, _) => open_file(host, s, server, &mut p),
-        (0x50, Some(f)) => login(f, s, &mut p),
-        (0x3F, Some(_)) => Some(code(0)),
+        (0x50, Some(f)) => login(host, f, s, &mut p),
+        (0x3F, Some(f)) => request_notification(host, f, s, &h, &mut p),
         (0x5A | 0x0F, Some(f)) => download(f, s, &h, &mut p),
         (0x52, _) => Some(timestamp()),
         // Not seen in a capture: the layouts are guesses (logged).
@@ -105,11 +132,11 @@ pub fn perform(host: &Host, s: &mut Session, server: &str, peer: &str, cmd: &[u8
         (0x54, _) => Some(Push::default().u32(0).u16(0).done()),
         (0x66, _) => Some(code(0)),
         (0x3E | 0x41 | 0x42, Some(f)) => {
-            unlock(f, s, h.opcode, &mut p);
+            unlock(host, f, s, h.opcode, &mut p);
             Some(cmd[..stack::HEADER_LEN].to_vec())
         }
         (0x51, Some(f)) => {
-            unlock(f, s, 0x41, &mut p);
+            unlock(host, f, s, 0x41, &mut p);
             s.open.remove(&f.id);
             Some(code(0))
         }
@@ -123,10 +150,10 @@ pub fn perform(host: &Host, s: &mut Session, server: &str, peer: &str, cmd: &[u8
                     .raw(&[0; 19])
                     .done(),
             ),
-            0x3C | 0x3D => lock(f, s, op, &mut p),
+            0x3C | 0x3D => lock(host, f, s, op, &mut p),
             0x0E => upload_temp(s, &h, &mut p),
             0x0D | 0x5B => upload(f, s, &h, &mut p),
-            0x46 => commit(f, s, &h, &mut p),
+            0x46 => commit(host, f, s, &h, &mut p),
             0x67 => Some(Push::default().u32(0x15).done()),
             0x47 => create_record(f, &mut p),
             0x48 => next_serial(f, &mut p),
@@ -265,7 +292,7 @@ fn open_file(host: &Host, s: &mut Session, server: &str, p: &mut Pop) -> Option<
 }
 
 /// `0x50` (authentication.md §3.2).
-fn login(f: &Hosted, s: &mut Session, p: &mut Pop) -> Option<Vec<u8>> {
+fn login(host: &Host, f: &Hosted, s: &mut Session, p: &mut Pop) -> Option<Vec<u8>> {
     let refuse = |e: u16| Some(Push::default().u16(9).u8(0).u16(e).done());
     if !s.open.contains_key(&f.id) {
         return refuse(err::INVALID_LOGIN);
@@ -275,15 +302,18 @@ fn login(f: &Hosted, s: &mut Session, p: &mut Pop) -> Option<Vec<u8>> {
     let creds = (|| {
         p.u32()?;
         p.u8()?;
-        for _ in 0..5 {
+        // The client's user name, then its file path, language, printer
+        // and version (commands.md `0x50`).
+        let user = p.text()?;
+        for _ in 0..4 {
             p.text_raw()?;
         }
         let a = p.text_raw()?;
         let pw = p.text_raw()?;
         let r = |b| auth::recover(b, &key, &s.salt);
-        Some((r(a), r(pw)))
+        Some((user, r(a), r(pw)))
     })();
-    let Some((account, password)) = creds else {
+    let Some((user, account, password)) = creds else {
         return refuse(err::INVALID_LOGIN);
     };
     // ponytail: no lock-out after repeated failures (authentication.md §4.3 step 5).
@@ -295,6 +325,9 @@ fn login(f: &Hosted, s: &mut Session, p: &mut Pop) -> Option<Vec<u8>> {
             let set = sess.privileges().id;
             eprintln!("  login to {:?} ok, privilege set {set}", f.name);
             open.login = Some(sess);
+            if let Ok(mut u) = host.users.lock() {
+                u.insert(s.owner, format!("{user} ({account})"));
+            }
             // Observed: 2 for set 1 ([Full Access]), 3 for set 2.
             let tag = set.wrapping_add(1) as u8;
             Some(Push::default().u16(9).u8(1).u8(tag).u8(2).u16(0).done())
@@ -385,7 +418,7 @@ fn timestamp() -> Vec<u8> {
 /// `0x3C` LOCK and `0x3D` LOCK_UPGRADE on one key.
 // ponytail: locks conflict on the exact key only (no intent locks on
 // ancestors); the refusal's layout beyond its error code is unverified.
-fn lock(f: &Hosted, s: &Session, op: u8, p: &mut Pop) -> Option<Vec<u8>> {
+fn lock(host: &Host, f: &Hosted, s: &Session, op: u8, p: &mut Pop) -> Option<Vec<u8>> {
     let mut ty = p.u16()?;
     if op == 0x3D {
         ty = p.u16()?;
@@ -405,8 +438,17 @@ fn lock(f: &Hosted, s: &Session, op: u8, p: &mut Pop) -> Option<Vec<u8>> {
         && *o != s.owner
         && (ty >= 9 || *t >= 9)
     {
-        eprintln!("  lock {} type {ty}: held by another session", show(&key));
-        return Some(code(err::RECORD_IN_USE));
+        let holder = host.users.lock().ok().and_then(|u| u.get(o).cloned());
+        let holder = holder.unwrap_or_default();
+        eprintln!("  lock {} type {ty}: held by {holder:?}", show(&key));
+        // commands.md `0x3C`: FileMaker Pro names the holder in its message.
+        return Some(
+            Push::default()
+                .u8(0)
+                .text(&holder)
+                .u16(err::LOCK_CONFLICT)
+                .done(),
+        );
     }
     st.locks.insert(key.clone(), (s.owner, ty));
     eprintln!("  lock {} type {ty}", show(&key));
@@ -433,7 +475,7 @@ fn lock(f: &Hosted, s: &Session, op: u8, p: &mut Pop) -> Option<Vec<u8>> {
 
 /// `0x3E` UNLOCK (one key, or all of the file's when the key is empty),
 /// `0x41` KILL_ALL_LOCKS, `0x42` LOCK_FINISHED.
-fn unlock(f: &Hosted, s: &Session, op: u8, p: &mut Pop) {
+fn unlock(host: &Host, f: &Hosted, s: &mut Session, op: u8, p: &mut Pop) {
     let key = (|| {
         p.u16()?;
         p.u32()?;
@@ -447,6 +489,8 @@ fn unlock(f: &Hosted, s: &Session, op: u8, p: &mut Pop) {
             if st.locks.get(&k).is_some_and(|(o, _)| *o == s.owner) {
                 st.locks.remove(&k);
             }
+            drop(st);
+            notify_unlock(host, f, s, &k);
         }
         _ => st.locks.retain(|_, (o, _)| *o != s.owner),
     }
@@ -471,7 +515,7 @@ fn upload_temp(s: &mut Session, h: &Header, p: &mut Pop) -> Option<Vec<u8>> {
 
 /// `0x0D` / `0x5B`: replaces the sub-tree at the key and saves (structure
 /// changes; full access only).
-fn upload(f: &Hosted, s: &Session, h: &Header, p: &mut Pop) -> Option<Vec<u8>> {
+fn upload(f: &Hosted, s: &mut Session, h: &Header, p: &mut Pop) -> Option<Vec<u8>> {
     let full = s
         .open
         .get(&h.file)
@@ -489,16 +533,21 @@ fn upload(f: &Hosted, s: &Session, h: &Header, p: &mut Pop) -> Option<Vec<u8>> {
         return Some(code(err::FILE_LOCKED));
     }
     eprintln!("  saved {}", show(&key));
+    drop(st);
+    if let Some(o) = s.open.get_mut(&h.file) {
+        o.uploaded.push(key);
+    }
     Some(DONE.to_vec())
 }
 
 /// `0x46`: the changed records, as `[T].[5]` key R = 1 (new) or 3
 /// (deleted), or `[T].[5].[R]` with the set of changed fields.
-fn commit(f: &Hosted, s: &mut Session, h: &Header, p: &mut Pop) -> Option<Vec<u8>> {
+fn commit(host: &Host, f: &Hosted, s: &mut Session, h: &Header, p: &mut Pop) -> Option<Vec<u8>> {
     p.u32()?;
     p.u16()?;
     let list = store::parse_stream(&[], p.block()?).ok()?;
     let mut changes = Vec::new();
+    let mut codes = Vec::new();
     for e in &list {
         let int = |i: usize| e.path.get(i).and_then(|c| fmp12::path_int(c));
         if int(1) != Some(5) || e.item == [0x80] {
@@ -507,16 +556,27 @@ fn commit(f: &Hosted, s: &mut Session, h: &Header, p: &mut Pop) -> Option<Vec<u8
         let item = fmp12::chunk::parse(&e.item).ok()?;
         let table = e.path[0].clone();
         match (e.path.len(), item.first()) {
-            (2, Some(Chunk::Kv { key, data })) => changes.push(Change {
-                table,
-                record: *key,
-                delete: *data == [3],
-            }),
-            (3, Some(_)) => changes.push(Change {
-                table,
-                record: int(2)?,
-                delete: false,
-            }),
+            (2, Some(Chunk::Kv { key, data })) => {
+                let delete = *data == [3];
+                codes.push(if delete {
+                    notify::RECORD_DELETE
+                } else {
+                    notify::RECORD_NEW
+                });
+                changes.push(Change {
+                    table,
+                    record: *key,
+                    delete,
+                })
+            }
+            (3, Some(_)) => {
+                codes.push(notify::RECORD_EDIT);
+                changes.push(Change {
+                    table,
+                    record: int(2)?,
+                    delete: false,
+                })
+            }
             _ => {}
         }
     }
@@ -539,6 +599,12 @@ fn commit(f: &Hosted, s: &mut Session, h: &Header, p: &mut Pop) -> Option<Vec<u8
     match result {
         Ok(()) => {
             eprintln!("  commit {changes:?}: saved");
+            drop(st);
+            for (code, key) in codes.into_iter().zip(&recs) {
+                host.notify(f.id, s.owner, |sub| {
+                    notify::message(code, sub.session, sub.id, key)
+                });
+            }
             Some(DONE.to_vec())
         }
         Err(e) => {
@@ -546,6 +612,49 @@ fn commit(f: &Hosted, s: &mut Session, h: &Header, p: &mut Pop) -> Option<Vec<u8
             Some(code(err::FILE_LOCKED))
         }
     }
+}
+
+/// `0x3F`: the session watches the file; its subscription id is on top
+/// (notifications.md §2).
+fn request_notification(
+    host: &Host,
+    f: &Hosted,
+    s: &Session,
+    h: &Header,
+    p: &mut Pop,
+) -> Option<Vec<u8>> {
+    let id = p.u32()? as i32;
+    let mut subs = host.subs.lock().ok()?;
+    subs.retain(|x| x.owner != s.owner || x.file != f.id);
+    subs.push(notify::Sub {
+        file: f.id,
+        owner: s.owner,
+        session: h.session,
+        id,
+        outbox: s.outbox.clone(),
+    });
+    Some(code(0))
+}
+
+/// Structure changes are announced when their lock goes: each key replaced
+/// under the lock, then `[8]` (notifications.md §3).
+fn notify_unlock(host: &Host, f: &Hosted, s: &mut Session, k: &Key) {
+    let Some(o) = s.open.get_mut(&f.id) else {
+        return;
+    };
+    let code = if o.uploaded.contains(k) {
+        o.uploaded.retain(|u| u != k);
+        o.schema = true;
+        notify::ITEM
+    } else if *k == [vec![8]] && o.schema {
+        o.schema = false;
+        notify::SCHEMA
+    } else {
+        return;
+    };
+    host.notify(f.id, s.owner, |sub| {
+        notify::message(code, sub.session, sub.id, k)
+    });
 }
 
 /// `0x47`: a new record id for a table.
@@ -763,7 +872,14 @@ mod tests {
             t.run(s, 0x3C, &st.done())
         };
         assert_eq!(lock(&mut a, 2), hex("0100 02 0000"));
-        assert_eq!(lock(&mut b, 2), code(err::RECORD_IN_USE));
+        // commands.md `0x3C`: u8 0, the holder's "user (account)", 8003.
+        let mut busy = Push::default();
+        busy.u8(0).text("tester (Admin)").u16(err::LOCK_CONFLICT);
+        assert_eq!(lock(&mut b, 2), busy.done());
+        assert_eq!(
+            busy.u8(0).text(" (Admin)").u16(8003).done(),
+            hex("00 7a721b3e37333473 00000008 1f43")
+        );
         assert_eq!(lock(&mut b, 3), hex("0100 02 0000"));
         // No such item yet.
         assert_eq!(lock(&mut b, 9), [0, 0, 0]);

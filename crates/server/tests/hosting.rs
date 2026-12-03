@@ -22,6 +22,10 @@ struct Client {
     id: u32,
     conn: u32,
     salt: [u8; 16],
+    /// The data of each `Notify` the host sent (notifications.md).
+    notified: Vec<Vec<u8>>,
+    /// The host's LocateRequest / Notify request ids, in order.
+    host_ids: Vec<u32>,
 }
 
 impl Client {
@@ -35,10 +39,57 @@ impl Client {
         };
         self.id += 2;
         ok(self.s.write_all(&giop::encode_request(2, true, &h, body)));
-        let m = ok(giop::read_message(&mut self.s, 1 << 22)).unwrap_or_else(|| panic!("closed"));
+        let m = self.next_reply();
         let (r, d) = ok(giop::parse_reply(&m));
         assert_eq!(r.reply_status, 0, "{op}");
         m.data[d.position()..].to_vec()
+    }
+
+    /// Reads up to the next Reply, answering the host's own calls on the
+    /// way as FileMaker Pro does.
+    fn next_reply(&mut self) -> giop::Message {
+        loop {
+            if let Some(m) = self.read_one() {
+                return m;
+            }
+        }
+    }
+
+    /// Waits for the next `Notify` from the host; returns its data.
+    fn wait_notify(&mut self) -> Vec<u8> {
+        let n = self.notified.len();
+        while self.notified.len() == n {
+            assert!(self.read_one().is_none(), "a reply nobody asked for");
+        }
+        self.notified[n].clone()
+    }
+
+    /// One message: a Reply is returned, the host's calls are answered.
+    fn read_one(&mut self) -> Option<giop::Message> {
+        let m = ok(giop::read_message(&mut self.s, 1 << 22)).unwrap_or_else(|| panic!("closed"));
+        match m.header.msg_type {
+            giop::MsgType::Reply => return Some(m),
+            giop::MsgType::LocateRequest => {
+                let (id, _) = ok(giop::parse_locate_request(&m));
+                self.host_ids.push(id);
+                let r = giop::encode_locate_reply(2, id, giop::LOCATE_OBJECT_HERE);
+                ok(self.s.write_all(&r));
+            }
+            giop::MsgType::Request => {
+                let (h, mut d) = ok(giop::parse_request(&m));
+                assert_eq!(h.operation, "Notify");
+                self.host_ids.push(h.request_id);
+                assert_eq!(ok(d.ulong()), self.conn);
+                ok(d.string());
+                self.notified.push(ok(d.octets()).to_vec());
+                let mut e = Encoder::new(true);
+                e.octets(&[0xFE, 0x00]);
+                let r = giop::encode_reply(2, h.request_id, 0, &e.into_bytes());
+                ok(self.s.write_all(&r));
+            }
+            t => panic!("unexpected {t:?}"),
+        }
+        None
     }
 
     fn connect(addr: std::net::SocketAddr) -> Client {
@@ -49,6 +100,8 @@ impl Client {
             id: 2,
             conn: 0,
             salt: [0; 16],
+            notified: Vec::new(),
+            host_ids: Vec::new(),
         };
         let body = include_str!("vectors/net02_v1_connect_body.hex");
         let hex: String = body
@@ -100,28 +153,9 @@ fn error(r: &[u8]) -> u16 {
     u16::from_be_bytes([r[r.len() - 2], r[r.len() - 1]])
 }
 
-#[test]
-fn open_edit_commit_over_loopback() {
-    let (dir, fx) = common::build("loopback");
-    let host = ok(Host::open_dir(&dir, basecraft_server::random_u64));
-    let l = ok(TcpListener::bind("127.0.0.1:0"));
-    let addr = ok(l.local_addr());
-    let config = Arc::new(Config::new("test-host".into(), Arc::new(host)));
-    std::thread::spawn(move || serve(l, config));
-    let mut c = Client::connect(addr);
-
-    // List the files with the host-level key.
-    let mut st = Push::default();
-    st.raw(&[0; 16]).u32(0).u16(0xffff).raw(&[0; 3]);
-    st.raw(&c.protect("fmapp", &auth::HOST_KEY))
-        .raw(&c.protect("test123", &auth::HOST_KEY))
-        .raw(&c.protect("Admin", &auth::HOST_KEY))
-        .text("fmapp")
-        .u16(0)
-        .u16(8);
-    let r = c.perform(0x4D, 0, &st.done());
-    assert_eq!(error(&r), 0);
-
+/// OPEN_FILE then LOGIN as Admin, with `user` as the client's user name;
+/// returns the file id.
+fn open_login(c: &mut Client, user: &str) -> u32 {
     // Open: the file id and the LOGIN value.
     let mut st = Push::default();
     st.raw(&[0; 12]).text("Test.fmp12").text("127.0.0.1").u16(8);
@@ -159,17 +193,37 @@ fn open_edit_commit_over_loopback() {
     st.raw(&c.protect("", &key))
         .raw(&c.protect("test123", &key))
         .raw(&c.protect("Admin", &key));
-    for t in [
-        "10.0",
-        "printer",
-        "English",
-        "fmnet:/127.0.0.1/Test",
-        "tester",
-    ] {
+    for t in ["10.0", "printer", "English", "fmnet:/127.0.0.1/Test", user] {
         st.text(t);
     }
     st.u8(0).u32(file);
     assert_eq!(c.perform(0x50, file, &st.done()), [0, 9, 1, 2, 2, 0, 0]);
+    file
+}
+
+#[test]
+fn open_edit_commit_over_loopback() {
+    let (dir, fx) = common::build("loopback");
+    let host = ok(Host::open_dir(&dir, basecraft_server::random_u64));
+    let l = ok(TcpListener::bind("127.0.0.1:0"));
+    let addr = ok(l.local_addr());
+    let config = Arc::new(Config::new("test-host".into(), Arc::new(host)));
+    std::thread::spawn(move || serve(l, config));
+    let mut c = Client::connect(addr);
+
+    // List the files with the host-level key.
+    let mut st = Push::default();
+    st.raw(&[0; 16]).u32(0).u16(0xffff).raw(&[0; 3]);
+    st.raw(&c.protect("fmapp", &auth::HOST_KEY))
+        .raw(&c.protect("test123", &auth::HOST_KEY))
+        .raw(&c.protect("Admin", &auth::HOST_KEY))
+        .text("fmapp")
+        .u16(0)
+        .u16(8);
+    let r = c.perform(0x4D, 0, &st.done());
+    assert_eq!(error(&r), 0);
+
+    let file = open_login(&mut c, "tester");
 
     // Edit record 3: lock, upload, commit, transaction info.
     let tp = fmp12::save::path_elem(fx.table);
@@ -263,5 +317,112 @@ fn open_edit_commit_over_loopback() {
     let r = c.perform(0x56, file, &st.done());
     assert_eq!(r[..6], [0x80, 0x20, 0x02, 0x80, 0x00, 0x03]);
     assert_eq!(error(&r), 0);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// `LOCK` of a record, as FileMaker Pro sends it at the first keystroke.
+fn lock(c: &mut Client, file: u32, rec: &[Vec<u8>]) -> Vec<u8> {
+    let mut st = Push::default();
+    st.u64(1)
+        .u32(u32::MAX)
+        .u8(1)
+        .key(rec)
+        .u32(file)
+        .u32(file)
+        .u32(1)
+        .u16(9);
+    c.perform(0x3C, file, &st.done())
+}
+
+/// Two FileMaker Pro sessions on one file (docs/protocol/notifications.md):
+/// record in use, a change pushed to the other session, then a session
+/// resumed on a new TCP connection.
+#[test]
+fn two_clients_lock_notify_resume() {
+    let (dir, fx) = common::build("two");
+    let host = ok(Host::open_dir(&dir, basecraft_server::random_u64));
+    let l = ok(TcpListener::bind("127.0.0.1:0"));
+    let addr = ok(l.local_addr());
+    let config = Arc::new(Config::new("test-host".into(), Arc::new(host)));
+    std::thread::spawn(move || serve(l, config));
+    let mut a = Client::connect(addr);
+    let file = open_login(&mut a, "alice");
+    let mut b = Client::connect(addr);
+    assert_eq!(open_login(&mut b, ""), file);
+
+    // B watches the file (`REQUEST_NOTIFICATION` as captured, id -3).
+    let mut st = Push::default();
+    st.u32(u32::MAX)
+        .u32(1)
+        .u32(0)
+        .u8(file as u8)
+        .u32(0xffff_fffd);
+    assert_eq!(b.perform(0x3F, file, &st.done()), [0, 0]);
+
+    // A edits record 2; B is told who holds it.
+    let tp = fmp12::save::path_elem(fx.table);
+    let rec = vec![tp.clone(), vec![5], vec![2]];
+    assert_eq!(lock(&mut a, file, &rec)[..2], [1, 0]);
+    let mut busy = Push::default();
+    busy.u8(0).text("alice (Admin)").u16(8003);
+    assert_eq!(lock(&mut b, file, &rec), busy.done());
+
+    // A commits: B receives one Notify naming the record, A none.
+    let kv = |f: u32, v: &str| {
+        fmp12::write::encode(&fmp12::write::Item::Kv {
+            key: f,
+            data: fmp12::save::encode_text(v),
+        })
+    };
+    let mut d = vec![0x20, 0x02, 0x80];
+    d.extend(kv(fx.id, "2"));
+    d.extend(kv(fx.name, "Grace"));
+    d.extend(kv(fx.city, "York"));
+    d.extend([0x40, 0x40]);
+    let mut st = Push::default();
+    st.data(&d)
+        .raw(&[0; 16])
+        .u16(0xffff)
+        .u32(0x82)
+        .key(&[tp.clone(), vec![5]]);
+    a.perform(0x0E, file, &st.done());
+    let mut d = vec![
+        0x80, 0x28, tp[0], tp[1], 0x80, 0x20, 0x05, 0x80, 0x20, 0x02, 0x80,
+    ];
+    d.extend(fmp12::save::id_set(&[fx.city].into()).unwrap_or_default());
+    d.extend([0x40, 0x40, 0x40, 0x40]);
+    let mut st = Push::default();
+    st.data(&d).raw(&[0; 16]).u16(0xffff).u16(1).u32(1);
+    a.perform(0x46, file, &st.done());
+    let msg = basecraft_server::notify::message(0x201, 1, -3, &rec);
+    assert_eq!(b.wait_notify(), [&[0xff, 0x00][..], &msg].concat());
+    // First a LocateRequest, then the Notify: odd ids from 3.
+    assert_eq!(b.host_ids, [3, 5]);
+    assert_eq!(lock(&mut b, file, &rec)[..2], [1, 0]);
+    assert!(a.notified.is_empty());
+
+    // B's TCP connection drops; FileMaker Pro carries on with the same
+    // connection id on a new one. The session (login) is still there and
+    // the drop released B's lock.
+    let (conn, salt) = (b.conn, b.salt);
+    drop(b);
+    // Let the host notice the drop (FileMaker Pro comes back much later).
+    std::thread::sleep(Duration::from_millis(300));
+    let s = ok(TcpStream::connect(addr));
+    ok(s.set_read_timeout(Some(Duration::from_secs(10))));
+    let mut b = Client {
+        s,
+        id: 2,
+        conn,
+        salt,
+        notified: Vec::new(),
+        host_ids: Vec::new(),
+    };
+    let mut st = Push::default();
+    st.raw(&[0; 20]).raw(&[0xff, 0xff, 0]).key(&rec);
+    let r = b.perform(0x5A, file, &st.done());
+    let york = fmp12::save::encode_text("York");
+    assert!(r.windows(york.len()).any(|w| w == york));
+    assert_eq!(lock(&mut a, file, &rec)[..2], [1, 0]);
     let _ = std::fs::remove_dir_all(dir);
 }

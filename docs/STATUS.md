@@ -6,14 +6,14 @@ Last updated: 2026-12-03.
 
 | Measure | Count |
 |---|---|
-| Documented | 14 of 35 milestones |
-| Implemented | 7 of 35 |
-| Verified with FileMaker Pro 26 | 11 of 35 |
+| Documented | 17 of 35 milestones |
+| Implemented | 11 of 35 |
+| Verified with FileMaker Pro 26 | 13 of 35 |
 
 ```
-Documented   ▓▓▓▓▓▓▓░░░░░░░░░░░░░  14/35
-Implemented  ▓▓▓▓░░░░░░░░░░░░░░░░  7/35
-Verified     ▓▓▓▓▓▓░░░░░░░░░░░░░░  11/35
+Documented   ▓▓▓▓▓▓▓▓▓▓░░░░░░░░░░  17/35
+Implemented  ▓▓▓▓▓▓░░░░░░░░░░░░░░  11/35
+Verified     ▓▓▓▓▓▓▓░░░░░░░░░░░░░  13/35
 ```
 
 ## What each column means
@@ -32,16 +32,16 @@ Protocol documentation, in our own words: [docs/protocol/](protocol/).
 | Milestone | Prio | Documented | Code | Tests | FileMaker Pro |
 |---|---|---|---|---|---|
 | NET-01 Transport and framing (GIOP/CDR) | 1 | ✅ capture | 🚧 most done; fragmented replies to do | 13 | ✅ |
-| NET-02 Handshake and version | 1 | ✅ capture | 🚧 Connect, Disconnect, Tickle, Perform done; Notify, Reconnect to do | 5 | ✅ |
+| NET-02 Handshake and version | 1 | ✅ capture | ✅ Connect, Disconnect, Tickle, Perform; Notify called by the host; Reconnect | 5 | ✅ |
 | NET-03 List of hosted files | 1 | ✅ capture | ✅ | 1 | ✅ |
 | NET-04 Authentication | 1 | ✅ capture, with test vectors | ✅ host-level and per-file keys, check against the file's accounts and `fmapp`; lock-out after failures to do | 4 | ✅ |
 | NET-05 Open and close a file | 1 | ✅ capture | ✅ | 2 | ✅ |
 | NET-06 Schema (tables, fields, layouts, scripts) | 1 | ✅ capture | ✅ tree entries served as the file stores them | 4 | ✅ |
 | NET-07 Read records, found sets | 1 | ✅ capture | ✅ records, lists, found sets from QUERY programs (find.md) | 3 | ✅ |
-| NET-08 Edit and record locking | 1 | ✅ capture | ✅ per-key locks across connections; intent locks on ancestors to do | 2 | ✅ |
+| NET-08 Edit and record locking | 1 | ✅ capture, two clients ([notifications.md](protocol/notifications.md)) | ✅ per-key locks across connections, refusal 8003 naming the holder; intent locks on ancestors to do | 3 | ✅ |
 | NET-09 Create, delete, transactions | 2 | ✅ capture | ✅ indexes rebuilt, atomic save | 1 | ✅ |
-| NET-10 Change notifications to other clients | 2 | 🟡 mechanism known | ⬜ | — | ⬜ |
-| NET-11 End of session, reconnection | 1 | 🟡 capture (close) | 🚧 close and connection loss release locks; Reconnect to do | 1 | ✅ close |
+| NET-10 Change notifications to other clients | 2 | ✅ capture ([notifications.md](protocol/notifications.md)) | ✅ `Notify` on the client's own connection for record and structure changes, 250 ms coalescing | 3 | ✅ |
+| NET-11 End of session, reconnection | 1 | ✅ capture | ✅ close and connection loss release locks; a session resumes on a new TCP connection with its connection id; `Reconnect` | 2 | ✅ |
 | NET-12 Containers and streaming | 3 | ⬜ | ⬜ | — | ⬜ |
 | NET-13 Find, sort, summaries and scripts run on the server | 2 | 🟡 capture: finds ([find.md](protocol/find.md)); sort is client side | 🚧 find, projection and join steps over the indexes (missing indexes computed); date patterns, unstored calculations, summaries and server scripts to do | 6 | ✅ finds |
 | NET-14 TLS | 2 | ⬜ | ⬜ | — | ⬜ |
@@ -102,3 +102,4 @@ Protocol documentation, in our own words: [docs/protocol/](protocol/).
 | 2026-12-03 | Live sessions between FileMaker Pro 26 and FileMaker Server 26 captured: per-command layouts (commands.md), authentication with test vectors (authentication.md). |
 | 2026-12-03 | First goal reached: FileMaker Pro 26 lists the files hosted by basecraft-server, logs in, opens a file, browses records with a portal, edits and commits, creates and deletes a record. The saved file opens on FileMaker Server 26. |
 | 2026-12-03 | Finds on the host: QUERY programs decoded from 87 captured programs (find.md); basecraft-server runs find, projection and join steps and answers 80 of them octet for octet like FileMaker Server. FileMaker Pro 26 finds text, number ranges, dates, wildcards and related fields on basecraft-server. |
+| 2026-12-03 | Two FileMaker Pro clients on one file (NET-08, NET-10, NET-11, [notifications.md](protocol/notifications.md)): "record in use" names the other user (error 8003); the host calls `Notify` on each client's own connection after a commit, and the other client's window refreshes; a client that lost its TCP connection resumes with its connection id. Same messages as FileMaker Server, checked with two FileMaker Pro 26 clients on basecraft-server. |

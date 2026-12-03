@@ -16,9 +16,9 @@ Every `.fmp12` file at the top of `DIR` is hosted. Back up the folder first: com
 
 | Measure | Count |
 |---|---|
-| Documented | 14 of 35 milestones |
-| Implemented | 7 of 35 |
-| Verified with FileMaker Pro 26 | 11 of 35 |
+| Documented | 17 of 35 milestones |
+| Implemented | 11 of 35 |
+| Verified with FileMaker Pro 26 | 13 of 35 |
 
 The details, area by area, are in [docs/STATUS.md](docs/STATUS.md).
 
