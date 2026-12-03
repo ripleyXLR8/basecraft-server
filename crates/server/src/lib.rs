@@ -254,8 +254,13 @@ impl Connection {
             // NET-01 B-11, whatever the operation.
             exception("OBJECT_NOT_EXIST", 0x4F4D_0001)
         } else {
+            let args = body.clone().rest();
             self.dispatch(&h, &mut body).unwrap_or_else(|e| {
                 eprintln!("{} {}: bad arguments: {e}", self.peer, h.operation);
+                // Perform arguments may hold credentials.
+                if h.operation != "Perform" {
+                    eprintln!("  args {args:02x?}");
+                }
                 exception("MARSHAL", 0)
             })
         };
