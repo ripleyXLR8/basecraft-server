@@ -1,0 +1,306 @@
+//! basecraft-server: hosts FileMaker files for FileMaker Pro clients over GIOP
+//! on port 5003 (NET-01, NET-02, NET-04).
+
+pub mod fm;
+pub mod hosting;
+
+use std::hash::{BuildHasher, RandomState};
+use std::io::{self, BufReader, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use basecraft_wire::Decoder;
+use basecraft_wire::giop::{self, Message, MsgType, RequestHeader};
+
+/// Largest message body accepted. NET-01 U2: FileMaker Server's own limit is
+/// unknown; this one only stops a peer from making us buffer without bound.
+pub const MAX_MESSAGE: usize = 64 << 20;
+
+/// Checks a file-open request (NET-04).
+///
+/// How credentials are carried on the wire is permanently out of scope of
+/// NET-04, so the implementation gets the opaque command payload. It returns
+/// a FileMaker error code: 0 (accepted), 211 (password expired) or 212
+/// (invalid account or password).
+pub trait Accounts: Send + Sync {
+    fn open_file(&self, payload: &[u8]) -> u16;
+}
+
+/// Refuses every open with 212, as FileMaker Server does for O1/O2 (NET-04 B-2).
+pub struct DenyAll;
+
+impl Accounts for DenyAll {
+    fn open_file(&self, _payload: &[u8]) -> u16 {
+        212
+    }
+}
+
+pub struct Config {
+    /// Close a connection idle this long (NET-01 B-17: at least 140 s).
+    pub idle_timeout: Duration,
+    /// Server name sent in the `Connect` reply (NET-02 B-4).
+    pub server_name: String,
+    /// 32 upper-case hex digits (NET-02 B-4).
+    pub server_id: String,
+    pub accounts: Arc<dyn Accounts>,
+}
+
+impl Config {
+    pub fn new(server_name: String, accounts: Arc<dyn Accounts>) -> Self {
+        // ponytail: a new id per run; persist it once the server has a data folder.
+        let server_id = format!("{:016X}{:016X}", random_u64(), random_u64());
+        Self {
+            idle_timeout: Duration::from_secs(150),
+            server_name,
+            server_id,
+            accounts,
+        }
+    }
+}
+
+/// Not cryptographic. NET-02 B-3 leaves open whether connection ids must be
+/// unpredictable.
+fn random_u64() -> u64 {
+    RandomState::new().hash_one(Instant::now())
+}
+
+/// Accepts connections forever, one thread per connection.
+pub fn serve(listener: TcpListener, config: Arc<Config>) -> io::Result<()> {
+    for stream in listener.incoming() {
+        let stream = match stream {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("accept: {e}");
+                continue;
+            }
+        };
+        let config = config.clone();
+        std::thread::spawn(move || {
+            let peer = stream
+                .peer_addr()
+                .unwrap_or(SocketAddr::from(([0, 0, 0, 0], 0)));
+            eprintln!("{peer} connected");
+            let mut c = Connection {
+                peer,
+                config,
+                active: None,
+                connected_at: Instant::now(),
+                opens: 0,
+            };
+            let end = c.run(&stream);
+            eprintln!(
+                "{peer} closed: {}",
+                end.map_or_else(|e| e.to_string(), |r| r.into())
+            );
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        });
+    }
+    Ok(())
+}
+
+struct Connection {
+    peer: SocketAddr,
+    config: Arc<Config>,
+    /// Connection id of the current `Connect` (NET-02 B-1).
+    active: Option<u32>,
+    connected_at: Instant,
+    /// Per-session open counter (NET-04 B-3).
+    opens: u8,
+}
+
+type Reply = (u32, Vec<u8>);
+
+fn exception(name: &str, minor: u32) -> Reply {
+    let id = format!("IDL:omg.org/CORBA/{name}:1.0");
+    (
+        giop::REPLY_SYSTEM_EXCEPTION,
+        giop::system_exception_body(&id, minor, giop::COMPLETED_NO),
+    )
+}
+
+impl Connection {
+    fn run(&mut self, stream: &TcpStream) -> io::Result<&'static str> {
+        stream.set_read_timeout(Some(self.config.idle_timeout))?;
+        let mut r = BufReader::new(stream);
+        let mut w = stream;
+        // NET-01 B-17: CloseConnection uses the last request's version, 1.0 if none.
+        let mut last_minor = 0;
+        loop {
+            let msg = match giop::read_message(&mut r, MAX_MESSAGE) {
+                Ok(Some(m)) => m,
+                Ok(None) => return Ok("by peer"),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    w.write_all(&giop::encode_close_connection(last_minor))?;
+                    return Ok("idle");
+                }
+                // NET-01 B-5: not GIOP -> close, send nothing.
+                Err(e) => return Err(e),
+            };
+            let minor = msg.header.minor;
+            match msg.header.msg_type {
+                MsgType::Request => {
+                    last_minor = minor;
+                    if let Some(out) = self.request(&msg)? {
+                        w.write_all(&out)?;
+                    }
+                }
+                MsgType::LocateRequest => {
+                    last_minor = minor;
+                    let (id, key) = giop::parse_locate_request(&msg).map_err(to_io)?;
+                    let status = if key == fm::OBJECT_KEY {
+                        giop::LOCATE_OBJECT_HERE
+                    } else {
+                        giop::LOCATE_UNKNOWN_OBJECT
+                    };
+                    eprintln!(
+                        "{} locate id={id} key={} -> {status}",
+                        self.peer,
+                        key.escape_ascii()
+                    );
+                    w.write_all(&giop::encode_locate_reply(minor, id, status))?;
+                }
+                // NET-01 B-8: both close with nothing sent.
+                MsgType::CloseConnection => return Ok("CloseConnection"),
+                MsgType::MessageError => return Ok("MessageError"),
+                // Not tested on FileMaker Server (B-8 🔸); a client has no reason to
+                // send them, and a cancel can be ignored since replies are immediate.
+                t => eprintln!("{} ignored {t:?}", self.peer),
+            }
+        }
+    }
+
+    /// Handles a Request; returns the Reply to send, if any.
+    fn request(&mut self, msg: &Message) -> io::Result<Option<Vec<u8>>> {
+        let (h, mut body) = giop::parse_request(msg).map_err(to_io)?;
+        eprintln!(
+            "{} request id={} op={} key={}{} args={}B",
+            self.peer,
+            h.request_id,
+            h.operation,
+            h.object_key.escape_ascii(),
+            if h.response_expected { "" } else { " oneway" },
+            body.remaining()
+        );
+        let (status, out) = if h.object_key != fm::OBJECT_KEY {
+            // NET-01 B-11, whatever the operation.
+            exception("OBJECT_NOT_EXIST", 0x4F4D_0001)
+        } else {
+            self.dispatch(&h, &mut body).unwrap_or_else(|e| {
+                eprintln!("{} {}: bad arguments: {e}", self.peer, h.operation);
+                exception("MARSHAL", 0)
+            })
+        };
+        if status != giop::REPLY_NO_EXCEPTION {
+            eprintln!("{} -> system exception for id={}", self.peer, h.request_id);
+        }
+        Ok(h.response_expected
+            .then(|| giop::encode_reply(msg.header.minor, h.request_id, status, &out)))
+    }
+
+    fn dispatch(&mut self, h: &RequestHeader, d: &mut Decoder) -> basecraft_wire::Result<Reply> {
+        let ok = |b: Vec<u8>| Ok((giop::REPLY_NO_EXCEPTION, b));
+        match h.operation.as_str() {
+            // NET-01 B-19.
+            "_is_a" => {
+                let id = d.string()?;
+                ok(vec![u8::from(
+                    id == fm::REPO_ID || id == "IDL:omg.org/CORBA/Object:1.0",
+                )])
+            }
+            // NET-02 B-2 to B-4.
+            "Connect" => {
+                let a = fm::parse_connect(d)?;
+                let cb = a.callback.iiop.first();
+                eprintln!(
+                    "{} Connect from {:?} ({}), callback {}:{} (+{} alternates), unknown {:?}",
+                    self.peer,
+                    a.ident.machine_name,
+                    a.ident.product,
+                    cb.map_or("?", |p| p.host.as_str()),
+                    cb.map_or(0, |p| p.port),
+                    cb.map_or(0, |p| p.alternate_addresses().len()),
+                    a.unknown
+                );
+                let id = random_u64() as u32;
+                self.active = Some(id);
+                self.connected_at = Instant::now();
+                let r = random_u64().to_le_bytes();
+                let r2 = random_u64().to_le_bytes();
+                let mut header = [0u8; 18];
+                header[..8].copy_from_slice(&r);
+                header[8..16].copy_from_slice(&r2);
+                header[16..].copy_from_slice(&[0x22, 0x03]);
+                let block =
+                    fm::server_block(&header, &self.config.server_name, &self.config.server_id);
+                eprintln!("{} -> connection id {id:08x}", self.peer);
+                ok(fm::connect_reply(id, &block))
+            }
+            // NET-02 B-6.
+            "Disconnect" => {
+                let id = d.ulong()?;
+                self.check_id(id);
+                self.active = None;
+                ok(Vec::new())
+            }
+            // NET-02 B-7, B-8.
+            "Tickle" => {
+                let c = fm::parse_command(d)?;
+                self.check_id(c.conn_id);
+                eprintln!(
+                    "{} Tickle, {} s since Connect",
+                    self.peer,
+                    self.connected_at.elapsed().as_secs()
+                );
+                ok(fm::tickle_reply())
+            }
+            "Perform" => {
+                let c = fm::parse_command(d)?;
+                self.check_id(c.conn_id);
+                // The payload may hold credentials: only its size is logged.
+                eprintln!(
+                    "{} Perform command {:02x?} payload={}B",
+                    self.peer,
+                    c.code,
+                    c.payload.len()
+                );
+                if c.code == fm::CMD_OPEN {
+                    // NET-04 B-3.
+                    let code = self.config.accounts.open_file(c.payload);
+                    let mut counter = 0;
+                    if code == 0 || code == 211 {
+                        self.opens = self.opens.wrapping_add(1);
+                        counter = self.opens;
+                    }
+                    eprintln!("{} -> file open, code {code}", self.peer);
+                    ok(fm::open_reply(code, counter))
+                } else {
+                    // Listing (NET-04 W-1, reply format unknown: U2) and every other
+                    // command are not implemented yet.
+                    Ok(exception("BAD_OPERATION", 0))
+                }
+            }
+            _ => Ok(exception("BAD_OPERATION", 0)),
+        }
+    }
+
+    /// NET-02 U5: what FileMaker Server answers for a stale id is unknown, so
+    /// the request is served and the mismatch only logged.
+    fn check_id(&self, id: u32) {
+        if self.active != Some(id) {
+            eprintln!(
+                "{} warning: connection id {id:08x} is not the active one",
+                self.peer
+            );
+        }
+    }
+}
+
+fn to_io(e: basecraft_wire::Error) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, e)
+}
