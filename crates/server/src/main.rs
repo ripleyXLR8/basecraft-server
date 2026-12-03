@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use basecraft_server::{Config, DenyAll, hosting, serve};
+use basecraft_server::{Config, hosting, random_u64, serve};
 
 const USAGE: &str =
     "usage: basecraft-server [--port N] [--bind IP] [--name NAME] [--databases DIR]";
@@ -39,15 +39,18 @@ fn main() -> ExitCode {
         }
     }
 
-    if let Some(dir) = &databases {
-        match hosting::scan(dir) {
-            Ok(files) => {
-                for (file, state) in files {
-                    eprintln!("database {file:?}: {state:?}");
-                }
+    let host = match &databases {
+        Some(dir) => match hosting::Host::open_dir(dir, random_u64) {
+            Ok(h) => h,
+            Err(e) => {
+                eprintln!("database folder {}: {e}", dir.display());
+                return ExitCode::FAILURE;
             }
-            Err(e) => eprintln!("database folder {}: {e}", dir.display()),
-        }
+        },
+        None => hosting::Host::default(),
+    };
+    for f in &host.files {
+        eprintln!("database {:?}: {:?}, file id {}", f.name, f.state(), f.id);
     }
 
     let addr = SocketAddr::new(bind, port);
@@ -62,7 +65,7 @@ fn main() -> ExitCode {
         "basecraft-server {} listening on {addr}",
         env!("CARGO_PKG_VERSION")
     );
-    let config = Arc::new(Config::new(name, Arc::new(DenyAll)));
+    let config = Arc::new(Config::new(name, Arc::new(host)));
     match serve(listener, config) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

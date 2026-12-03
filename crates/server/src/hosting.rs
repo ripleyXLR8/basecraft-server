@@ -2,6 +2,9 @@
 
 use std::io;
 use std::path::Path;
+use std::sync::Mutex;
+
+use crate::store::Store;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileState {
@@ -57,6 +60,88 @@ pub fn scan(dir: &Path) -> io::Result<Vec<(String, FileState)>> {
     }
     files.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(files)
+}
+
+/// A file of the database folder, as clients see it.
+pub struct Hosted {
+    pub name: String,
+    /// Quoted in every command header once the file is open (`OPEN_FILE`).
+    pub id: u32,
+    /// The `OPEN_FILE` value the LOGIN key mixes in (authentication.md §3.2).
+    pub open_value: u32,
+    /// The `OPEN_FILE` reply's u64 (commands.md, `0x4E`).
+    pub ident: u64,
+    pub state: Mutex<FileState>,
+    /// One writer per file: every read and write goes through this lock.
+    pub store: Mutex<Store>,
+}
+
+/// The hosted files.
+#[derive(Default)]
+pub struct Host {
+    pub files: Vec<Hosted>,
+}
+
+impl Host {
+    /// Opens every `.fmp12` file of `dir` (B-9). A file that does not
+    /// open is logged and skipped.
+    pub fn open_dir(dir: &Path, seed: impl Fn() -> u64) -> io::Result<Host> {
+        let mut files = Vec::new();
+        for (name, state) in scan(dir)? {
+            match Store::open(&dir.join(&name)) {
+                Ok(store) => {
+                    if !store.writable {
+                        eprintln!("database {name:?}: read-only (unreached leaves)");
+                    }
+                    for id in [737, 184] {
+                        eprintln!("database {name:?}: event {id}");
+                    }
+                    files.push(Hosted {
+                        name,
+                        // Ids from 2, as a host's own files come first.
+                        id: files.len() as u32 + 2,
+                        open_value: seed() as u32,
+                        ident: seed(),
+                        state: Mutex::new(state),
+                        store: Mutex::new(store),
+                    })
+                }
+                Err(e) => eprintln!("database {name:?}: not hosted: {e}"),
+            }
+        }
+        Ok(Host { files })
+    }
+
+    pub fn by_id(&self, id: u32) -> Option<&Hosted> {
+        self.files.iter().find(|f| f.id == id)
+    }
+
+    /// By name, with or without the extension, ignoring case.
+    pub fn by_name(&self, name: &str) -> Option<&Hosted> {
+        let n = name.to_lowercase();
+        self.files.iter().find(|f| {
+            let l = f.name.to_lowercase();
+            l == n || l.strip_suffix(".fmp12") == Some(n.as_str())
+        })
+    }
+}
+
+impl Hosted {
+    pub fn state(&self) -> FileState {
+        self.state.lock().map_or(FileState::Closed, |s| *s)
+    }
+
+    /// An administrator action (HOST-01): the new state, `None` when not
+    /// offered in the current one.
+    pub fn act(&self, action: Action) -> Option<FileState> {
+        let mut s = self.state.lock().ok()?;
+        let (new, events) = s.apply(action)?;
+        for id in events {
+            eprintln!("database {:?}: event {id}", self.name);
+        }
+        *s = new;
+        Some(new)
+    }
 }
 
 #[cfg(test)]

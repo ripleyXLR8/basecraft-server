@@ -1,0 +1,114 @@
+//! A test file built with BaseCraft: table Contacts (Id serial, Name,
+//! indexed City), three records, accounts `Admin` (full access) and `user` (data entry),
+//! both with password `test123` and the `fmapp` extended privilege, and
+//! `nofmapp` (full access, no `fmapp`).
+
+#![allow(dead_code)]
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use fmp12::schema::DataType;
+use fmp12::schema_edit::{Editor, FieldSpec};
+use fmp12::security::{self, Account, Security};
+
+pub struct Fixture {
+    pub table: u32,
+    pub id: u32,
+    pub name: u32,
+    pub city: u32,
+}
+
+fn ok<T, E: std::fmt::Debug>(r: Result<T, E>) -> T {
+    r.unwrap_or_else(|e| panic!("{e:?}"))
+}
+
+/// Writes the test file into a new folder; returns the folder.
+pub fn build(tag: &str) -> (PathBuf, Fixture) {
+    let dir = std::env::temp_dir().join(format!("bcsrv-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    ok(std::fs::create_dir_all(&dir));
+    let fx = write(&dir.join("Test.fmp12"));
+    (dir, fx)
+}
+
+fn write(path: &Path) -> Fixture {
+    let file = ok(fmp12::File::from_bytes(ok(fmp12::schema_edit::new_file(
+        "Contacts",
+    ))));
+    let mut ed = ok(Editor::open(&file));
+    let table = ed
+        .table_id("Contacts")
+        .unwrap_or_else(|| panic!("no table"));
+    let mut serial = FieldSpec::new("Id", DataType::Number);
+    serial.auto_enter.serial = Some("4".into());
+    let id = ok(ed.add_field(table, &serial));
+    let name = ok(ed.add_field(table, &FieldSpec::new("Name", DataType::Text)));
+    let mut indexed = FieldSpec::new("City", DataType::Text);
+    indexed.storage.indexing = fmp12::schema::Indexing::All;
+    let city = ok(ed.add_field(table, &indexed));
+    let file = ok(fmp12::File::from_bytes(ed.finish()));
+
+    let rows = [
+        ("1", "Ada", "London"),
+        ("2", "Grace", "Arlington"),
+        ("3", "Alan", "Wilmslow"),
+    ];
+    let records: BTreeMap<u32, BTreeMap<u32, String>> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, (n, who, town))| {
+            let v = [(id, *n), (name, *who), (city, *town)];
+            (
+                i as u32 + 1,
+                v.iter().map(|(f, s)| (*f, s.to_string())).collect(),
+            )
+        })
+        .collect();
+    let file = ok(fmp12::File::from_bytes(ok(fmp12::save::save_records(
+        &file,
+        &BTreeMap::from([(table, records)]),
+    ))));
+
+    let sec = ok(Security::load(&file));
+    let admin = ok(sec.login("Admin", ""));
+    let mut new = sec.clone();
+    let full = admin.privileges().id;
+    let entry = sec
+        .sets
+        .iter()
+        .find(|s| s.id != full && !s.full_access())
+        .map_or(full, |s| s.id);
+    for a in new.accounts.iter_mut().filter(|a| a.name == "Admin") {
+        a.set_password("test123");
+    }
+    new.add_account(Account::new("user", "test123", entry));
+    new.add_account(Account::new("nofmapp", "test123", full));
+    // `fmapp` for both sets; `nofmapp` gets a set of its own without it.
+    let mut bare = sec.set(full).cloned().unwrap_or_default();
+    bare.name = "No network".into();
+    let bare = new.add_set(bare);
+    for a in new.accounts.iter_mut().filter(|a| a.name == "nofmapp") {
+        a.privilege_set = bare;
+    }
+    for x in new.extended.iter_mut() {
+        if x.keyword == "fmapp" {
+            x.sets.extend([full, entry]);
+        } else {
+            x.sets.remove(&bare);
+        }
+    }
+    for x in new.extended.iter_mut().filter(|x| x.keyword == "fmapp") {
+        x.sets.remove(&bare);
+    }
+    ok(std::fs::write(
+        path,
+        ok(security::save(&file, &admin, &new)),
+    ));
+    Fixture {
+        table,
+        id,
+        name,
+        city,
+    }
+}

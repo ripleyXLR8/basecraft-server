@@ -149,18 +149,33 @@ pub fn tickle_reply() -> Vec<u8> {
     e.into_bytes()
 }
 
-/// File-open reply body (NET-04 B-3, W-3 to W-5), as a `seq<octet>` like the
-/// `Tickle` reply (deduced: NET-04 gives the bytes, not their CDR wrapping).
-/// `code` is the FileMaker error code: 0, 211 (password expired) or 212.
-pub fn open_reply(code: u16, open_counter: u8) -> Vec<u8> {
-    let [hi, lo] = code.to_be_bytes();
-    let bytes = if code == 0 || code == 211 {
-        vec![0x00, 0x09, 0x01, open_counter, 0x02, hi, lo]
-    } else {
-        vec![0x00, 0x09, 0x00, hi, lo]
-    };
+/// `Perform` arguments (interfaces.md §1.3).
+pub struct PerformArgs<'a> {
+    pub conn_id: u32,
+    pub reply_capacity: u32,
+    pub command: &'a [u8],
+}
+
+pub fn parse_perform<'a>(d: &mut Decoder<'a>) -> Result<PerformArgs<'a>> {
+    let conn_id = d.ulong()?;
+    // An empty string whose padding octets may be non-zero.
+    let n = d.ulong()? as usize;
+    d.take(n)?;
+    let reply_capacity = d.ulong()?;
+    let command = d.octets()?;
+    Ok(PerformArgs {
+        conn_id,
+        reply_capacity,
+        command,
+    })
+}
+
+/// `Perform` results: the reply frame, then the back channel `FE 00`
+/// (nothing pending, interfaces.md §3.4).
+pub fn perform_reply(reply: &[u8]) -> Vec<u8> {
     let mut e = Encoder::new(true);
-    e.octets(&bytes);
+    e.octets(reply);
+    e.octets(&[0xFE, 0x00]);
     e.into_bytes()
 }
 
@@ -234,10 +249,18 @@ mod tests {
     }
 
     #[test]
-    fn open_replies_w3_w5() {
-        assert_eq!(open_reply(212, 3), hex_dump("x 05000000 000900 00d4"));
-        assert_eq!(open_reply(0, 3), hex_dump("x 07000000 00090103 020000"));
-        assert_eq!(open_reply(211, 4), hex_dump("x 07000000 00090104 0200d3"));
+    fn perform_arguments() {
+        // conn, empty string with "CFM" padding, capacity 72, a 3-octet command.
+        let b = hex_dump("x 9664c8ce 01000000 0043464d 48000000 03000000 3f0000");
+        let a = parse_perform(&mut Decoder::new(&b, 0, true)).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            (a.conn_id, a.reply_capacity, a.command),
+            (0xCEC8_6496, 72, &[0x3f, 0, 0][..])
+        );
+        assert_eq!(
+            perform_reply(&[0, 0]),
+            hex_dump("x 02000000 0000 0000 02000000 fe00")
+        );
     }
 
     #[test]
