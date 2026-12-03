@@ -1,5 +1,99 @@
-# Status
+# Progress
 
-| Area | State |
+Last updated: 2026-12-03.
+
+**First goal:** a real FileMaker Pro 26 client opens a file hosted by basecraft-server, edits a record and commits it. This goal is milestone NET-17 below.
+
+| Measure | Count |
 |---|---|
-| Hosting protocol (FileMaker Pro clients) | started |
+| Documented | 9 of 35 milestones |
+| Implemented | 0 of 35 |
+| Verified with FileMaker Pro 26 | 0 of 35 |
+
+```
+Documented   ▓▓▓▓▓░░░░░░░░░░░░░░░  9/35
+Implemented  ░░░░░░░░░░░░░░░░░░░░  0/35
+Verified     ░░░░░░░░░░░░░░░░░░░░  0/35
+```
+
+## What each column means
+
+| Column | Values |
+|---|---|
+| **Documented** | ⬜ not yet · 🟡 partial · 🚧 in progress · ✅ documented. The source is in brackets. **Capture:** observed on the wire or on a running FileMaker Server. **Decompiled:** from analysis of the binaries. **Public doc:** from Claris's published references. |
+| **Code** | ⬜ not started · 🚧 in progress · ✅ done (unit and integration tests pass). |
+| **FileMaker Pro** | ⬜ not checked · ✅ checked against a real FileMaker Pro 26 client. |
+| **Prio** | 1 = needed for the first goal, 4 = last. |
+
+Protocol documentation, in our own words: [docs/protocol/](protocol/).
+
+## Hosting protocol: FileMaker Pro ↔ server (port 5003)
+
+| Milestone | Prio | Documented | Code | Tests | FileMaker Pro |
+|---|---|---|---|---|---|
+| NET-01 Transport and framing (GIOP/CDR) | 1 | ✅ capture · 🚧 decompiled | 🚧 | — | ⬜ |
+| NET-02 Handshake and version | 1 | ✅ capture · 🚧 decompiled | 🚧 | — | ⬜ |
+| NET-03 List of hosted files | 1 | 🚧 decompiled | ⬜ | — | ⬜ |
+| NET-04 Authentication | 1 | ✅ capture · 🚧 decompiled | 🚧 | — | ⬜ |
+| NET-05 Open and close a file | 1 | 🚧 decompiled | ⬜ | — | ⬜ |
+| NET-06 Schema (tables, fields, layouts, scripts) | 1 | 🚧 decompiled | ⬜ | — | ⬜ |
+| NET-07 Read records, found sets | 1 | 🚧 decompiled | ⬜ | — | ⬜ |
+| NET-08 Edit and record locking | 1 | 🚧 decompiled | ⬜ | — | ⬜ |
+| NET-09 Create, delete, transactions | 2 | ⬜ | ⬜ | — | ⬜ |
+| NET-10 Change notifications to other clients | 2 | ⬜ | ⬜ | — | ⬜ |
+| NET-11 End of session, reconnection | 1 | ⬜ | ⬜ | — | ⬜ |
+| NET-12 Containers and streaming | 3 | ⬜ | ⬜ | — | ⬜ |
+| NET-13 Find, sort, summaries and scripts run on the server | 2 | ⬜ | ⬜ | — | ⬜ |
+| NET-14 TLS | 2 | ⬜ | ⬜ | — | ⬜ |
+| NET-15 HTTPS tunnel | 3 | ⬜ | ⬜ | — | ⬜ |
+| NET-16 Persistent client cache | 3 | ⬜ | ⬜ | — | ⬜ |
+| **NET-17 Reference session (first goal)** | 1 | ⬜ | ⬜ | — | ⬜ |
+
+## Hosting
+
+| Milestone | Prio | Documented | Code | Tests | FileMaker Pro |
+|---|---|---|---|---|---|
+| HOST-01 File lifecycle (open, close, folders) | 1 | ✅ capture + public doc | 🚧 | — | ⬜ |
+| HOST-02 Backups | 3 | ⬜ | ⬜ | — | ⬜ |
+| HOST-03 Schedules | 3 | ⬜ | ⬜ | — | ⬜ |
+| HOST-04 Server-side script engine | 2 | ⬜ | ⬜ | — | ⬜ |
+| HOST-05 Server plug-ins | 4 | ⬜ | ⬜ | — | ⬜ |
+
+## Web APIs
+
+| Milestone | Prio | Documented | Code | Tests | FileMaker Pro |
+|---|---|---|---|---|---|
+| API-01 Data API (`/fmi/data`) | 2 | ✅ public doc | ⬜ | — | ⬜ |
+| API-02 OData v4 | 3 | ⬜ | ⬜ | — | ⬜ |
+| API-03 Admin API v2 (`/fmi/admin/api/v2`) | 3 | ✅ public doc | ⬜ | — | ⬜ |
+
+## Administration
+
+| Milestone | Prio | Documented | Code | Tests | FileMaker Pro |
+|---|---|---|---|---|---|
+| ADM-01 Configuration model | 2 | 🟡 public doc | ⬜ | — | ⬜ |
+| ADM-02 `fmsadmin` command line | 3 | ⬜ | ⬜ | — | ⬜ |
+| ADM-03 Log formats | 3 | ✅ capture | ⬜ | — | ⬜ |
+| ADM-04 File tools (FMDeveloperTool) | 3 | ✅ capture | ⬜ | — | ⬜ |
+| ADM-05 Web admin console | 4 | ⬜ | ⬜ | — | ⬜ |
+
+## Security
+
+| Milestone | Prio | Documented | Code | Tests | FileMaker Pro |
+|---|---|---|---|---|---|
+| SEC-01 Network access privileges, IP filtering | 2 | ⬜ | ⬜ | — | ⬜ |
+| SEC-02 Server certificates and TLS | 2 | ⬜ | ⬜ | — | ⬜ |
+| SEC-03 External accounts (LDAP/AD, OAuth) | 4 | ⬜ | ⬜ | — | ⬜ |
+| SEC-04 Hosting encrypted files | 4 | ⬜ | ⬜ | — | ⬜ |
+| SEC-05 Administrator accounts | 3 | ⬜ | ⬜ | — | ⬜ |
+
+## Out of scope
+
+- Licence keys: nothing here generates, validates or bypasses them.
+- WebDirect: the [BaseCraft](https://github.com/ripleyXLR8/basecraft) web build is the planned equivalent.
+
+## Log
+
+| Date | Change |
+|---|---|
+| 2026-12-03 | Repository created. Started the decompilation of the server and the network layer (NET-01, 02, 04, HOST-01). |
