@@ -12,6 +12,11 @@ fmp12 = { git = "https://github.com/ripleyXLR8/basecraft", rev = "02a9b0ccc52f83
 fmstore = { git = "https://github.com/ripleyXLR8/basecraft", rev = "02a9b0ccc52f83fb184d4831fa0de9a5988d0928" }
 # Number and date parsing for index keys (MIT), same pin; fmstore uses it.
 cal02 = { git = "https://github.com/ripleyXLR8/basecraft", rev = "02a9b0ccc52f83fb184d4831fa0de9a5988d0928" }
+# Formula decoding and evaluation for calculation fields (MIT), same pin.
+fmformula = { git = "https://github.com/ripleyXLR8/basecraft", rev = "02a9b0ccc52f83fb184d4831fa0de9a5988d0928" }
+cal01 = { git = "https://github.com/ripleyXLR8/basecraft", rev = "02a9b0ccc52f83fb184d4831fa0de9a5988d0928" }
+cal15 = { git = "https://github.com/ripleyXLR8/basecraft", rev = "02a9b0ccc52f83fb184d4831fa0de9a5988d0928" }
+fmlocale = { git = "https://github.com/ripleyXLR8/basecraft", rev = "02a9b0ccc52f83fb184d4831fa0de9a5988d0928" }
 hmac = "0.13.0"
 sha1 = "0.11.0"
 

@@ -18,7 +18,11 @@ name = "basecraft-server"
 version = "0.1.0"
 dependencies = [
  "basecraft-wire",
+ "cal01",
  "cal02",
+ "cal15",
+ "fmformula",
+ "fmlocale",
  "fmp12",
  "fmstore",
  "hmac",
@@ -184,6 +188,18 @@ dependencies = [
  "cal15",
  "fmcollate",
  "fmlocale",
+]
+
+[[package]]
+name = "fmformula"
+version = "0.1.0"
+source = "git+https://github.com/ripleyXLR8/basecraft?rev=02a9b0ccc52f83fb184d4831fa0de9a5988d0928#02a9b0ccc52f83fb184d4831fa0de9a5988d0928"
+dependencies = [
+ "cal01",
+ "cal02",
+ "cal15",
+ "fmlocale",
+ "fmstore",
 ]
 
 [[package]]

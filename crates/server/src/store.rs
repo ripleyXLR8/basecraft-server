@@ -223,6 +223,17 @@ impl Store {
         Some((def.data_type(), lang, out))
     }
 
+    /// Each record's value of the stored calculation `field` of base table
+    /// `table`; `None` for any other field.
+    fn stored_calc(&self, table: u32, field: u32) -> Option<BTreeMap<u32, String>> {
+        let tables = fmp12::schema::tables(&self.file).ok()?;
+        let def = tables.iter().find(|x| x.id == table)?.fields.get(&field)?;
+        if !def.stored() {
+            return None;
+        }
+        crate::calc::values(&self.file, table, field)
+    }
+
     /// Index keys of every record, as FileMaker builds them: words and
     /// whole values for text, typed keys read in the file's formats for
     /// numbers, dates and times.
@@ -453,8 +464,10 @@ impl Store {
     /// uploaded with the table's field catalogue (`[T].[3].[1].[253]`),
     /// removes that node, and drops the record-list caches `[TO].[7]` of
     /// the table's occurrences, as FileMaker Server does (schema.md §4).
-    pub fn update_table(&mut self, table: &[u8]) -> Result<()> {
+    /// True when record values were computed (a stored calculation).
+    pub fn update_table(&mut self, table: &[u8]) -> Result<bool> {
         let t = table.to_vec();
+        let id = fmp12::path_int(table).ok_or("bad table key")?;
         let node = vec![t.clone(), vec![3], vec![1], vec![253]];
         let ops: Vec<(u32, u32)> = self
             .entries
@@ -468,6 +481,7 @@ impl Store {
             })
             .collect();
         let mut entries = self.entries.clone();
+        let mut computed = false;
         entries.retain(|e| !e.path.starts_with(&node));
         let records: Vec<Key> = entries
             .iter()
@@ -488,16 +502,27 @@ impl Store {
             // A field still defined keeps its values whatever the flags say.
             if flags & pending::DELETED != 0 && !defined {
                 for r in &records {
-                    let long = [r.clone(), vec![fe.clone()]].concat();
-                    entries.retain(|e| {
-                        !e.path.starts_with(&long)
-                            && !(e.path == *r
-                                && matches!(fmp12::chunk::parse(&e.item).ok().as_deref(),
-                                    Some([Chunk::Kv { key, .. }]) if fmp12::schema::split_rep_key(*key).0 == f))
-                    });
-                    let n = kv_len_int(&entries, r, 252) + 1;
-                    set_kv(&mut entries, r, 252, fmp12::save::len_int(n));
+                    remove_values(&mut entries, r, f);
+                    bump(&mut entries, r);
                 }
+            }
+            // A stored calculation, added or changed: its value in every
+            // record, computed from the formula the client uploaded.
+            if flags & pending::RECOMPUTE != 0
+                && defined
+                && let Some(values) = self.stored_calc(id, f)
+            {
+                for r in &records {
+                    let Some(v) = fmp12::path_int(&r[2]).and_then(|i| values.get(&i)) else {
+                        continue;
+                    };
+                    remove_values(&mut entries, r, f);
+                    if !v.is_empty() {
+                        entries.extend(fmp12::save::value_entries(r, f, v));
+                    }
+                    bump(&mut entries, r);
+                }
+                computed = true;
             }
             if flags & pending::INDEXED != 0 && !entries.iter().any(|e| e.path == index) {
                 let stats = write::encode(&Item::Kv {
@@ -518,7 +543,6 @@ impl Store {
                 entries.push(mark(&p));
             }
         }
-        let id = fmp12::path_int(table).ok_or("bad table key")?;
         for to in fmp12::graph::table_occurrences(&self.file).map_err(|e| e.to_string())? {
             if to.base_table == id && to.id >= 128 {
                 let [_, _, hi, lo] = (to.id - 128).to_be_bytes();
@@ -526,7 +550,8 @@ impl Store {
                 entries.retain(|e| !e.path.starts_with(&cache));
             }
         }
-        self.rewrite(entries, &[])
+        self.rewrite(entries, &[])?;
+        Ok(computed)
     }
 
     /// Applies a commit: each changed record's sub-tree is replaced by its
@@ -620,6 +645,24 @@ impl Store {
         self.file = file;
         self.reload()
     }
+}
+
+/// Removes the values of field `f` (every repetition, inline or long)
+/// from the record node `rec`.
+fn remove_values(entries: &mut Vec<Entry>, rec: &[Vec<u8>], f: u32) {
+    let long = [rec.to_vec(), vec![fmp12::save::path_elem(f)]].concat();
+    entries.retain(|e| {
+        !e.path.starts_with(&long)
+            && !(e.path == rec
+                && matches!(fmp12::chunk::parse(&e.item).ok().as_deref(),
+                    Some([Chunk::Kv { key, .. }]) if fmp12::schema::split_rep_key(*key).0 == f))
+    });
+}
+
+/// Adds 1 to a record's modification count (key 252).
+fn bump(entries: &mut Vec<Entry>, rec: &[Vec<u8>]) {
+    let n = kv_len_int(entries, rec, 252) + 1;
+    set_kv(entries, rec, 252, fmp12::save::len_int(n));
 }
 
 /// A node marker.
@@ -791,5 +834,35 @@ mod tests {
     fn ids_of_components() {
         assert_eq!(components(&[2, 0x80, 2]), [vec![0x80, 2]]);
         assert_eq!(components(&[1, 6, 2, 0x80]), [vec![6]]);
+    }
+
+    #[test]
+    fn update_table_computes_stored_calculations() {
+        let s = crate::calc::sample::build("update");
+        let mut st = Store::open(&s.path).unwrap_or_else(|e| panic!("{e}"));
+        let t = fmp12::save::path_elem(s.table);
+        let up = |st: &Store| st.values(&t, s.up).map(|v| v.2).unwrap_or_default();
+        assert!(up(&st).values().all(String::is_empty));
+        // The pending change FileMaker Pro uploads with a new stored
+        // calculation (schema.md §4): flags c0.
+        let pending = vec![t.clone(), vec![3], vec![1], vec![253]];
+        let flags = Entry {
+            path: pending.clone(),
+            item: write::encode(&Item::Kv {
+                key: s.up,
+                data: 0xc0u32.to_be_bytes().to_vec(),
+            }),
+        };
+        st.upload(&pending, Upload::Replace(vec![mark(&pending), flags]))
+            .unwrap_or_else(|e| panic!("{e}"));
+        let before = st.len_int(&[t.clone(), vec![5], vec![1]], 252);
+        assert_eq!(st.update_table(&t), Ok(true));
+        assert_eq!(
+            up(&st).values().collect::<Vec<_>>(),
+            ["ADA", "GRACE", "ALAN"]
+        );
+        // Each record's modification count goes up by one.
+        assert_eq!(st.len_int(&[t.clone(), vec![5], vec![1]], 252), before + 1);
+        assert!(!st.entries.iter().any(|e| e.path.starts_with(&pending)));
     }
 }

@@ -62,7 +62,7 @@ When another session commits, the host calls the client.
 - The client answers with a normal Reply whose body is a back-channel block (`FE 00` …). (confirmed)
 - The committing session is never notified of its own change. (confirmed)
 - Delay between the commit and the `Notify`: 0.08 to 0.9 s in six samples. Several messages produced in that window travel in one `Notify`. (confirmed) The host's coalescing delay is 250 ms (interfaces.md §3.5).
-- The back channel of `Perform` and `Tickle` replies stayed `FE` (nothing pending) through the whole session: notifications do not use it. (confirmed)
+- The back channel of `Perform` and `Tickle` replies stayed `FE` (nothing pending) through the whole session: notifications of another session's changes do not use it. (confirmed) One exception: after `UPDATE_TABLE` computed a stored calculation, the client's own `UNLOCK` of `[T].[5]` came back with a `0x201` message in its back channel ([schema.md](schema.md) §4.1). (confirmed)
 
 ### 2.3 What the client does then
 
@@ -138,6 +138,7 @@ The TCP connection between client B and the host was cut (a relay between them w
 - `REQUEST_NOTIFICATION`: records the subscription (file, subscription id, header session id).
 - After a commit: one message per changed record (§3) to every other session subscribed to the file, delivered as in §2.2 after a 250 ms coalescing delay.
 - After a structure upload: a `2` message at the key's `UNLOCK`, then `3` for `[8]` when that lock goes.
+- After `UPDATE_TABLE` computed a stored calculation: a `0x201` message on `[T].[5]` in the back channel of the `UNLOCK` of `[T].[5]`, and as a `Notify` to the other sessions.
 - On TCP loss: locks and uncommitted uploads are dropped at once; the session (logins, subscription) is kept for the idle time-out (150 s). A request quoting that connection id on a new TCP connection resumes it. `Reconnect` resumes it too and answers TRUE, or FALSE for an unknown id.
 
 Checked with two FileMaker Pro 26 clients on basecraft-server: the record-in-use alert names the other user, and the other client's window shows the committed value and the new record count. The `Notify` octets matched FileMaker Server's for the same changes. (confirmed)
