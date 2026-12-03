@@ -426,3 +426,102 @@ fn two_clients_lock_notify_resume() {
     assert_eq!(lock(&mut a, file, &rec)[..2], [1, 0]);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// A schema edit as FileMaker Pro sends it from Manage Database
+/// (docs/protocol/schema.md §1): A adds a field; B, watching the file, is
+/// told and downloads the new field catalogue.
+#[test]
+fn schema_edit_over_loopback() {
+    let (dir, fx) = common::build("schema");
+    let host = ok(Host::open_dir(&dir, basecraft_server::random_u64));
+    let l = ok(TcpListener::bind("127.0.0.1:0"));
+    let addr = ok(l.local_addr());
+    let config = Arc::new(Config::new("test-host".into(), Arc::new(host)));
+    std::thread::spawn(move || serve(l, config));
+    let mut a = Client::connect(addr);
+    let file = open_login(&mut a, "alice");
+    let mut b = Client::connect(addr);
+    open_login(&mut b, "");
+    let mut st = Push::default();
+    st.u32(u32::MAX)
+        .u32(1)
+        .u32(0)
+        .u8(file as u8)
+        .u32(0xffff_fffd);
+    assert_eq!(b.perform(0x3F, file, &st.done()), [0, 0]);
+
+    let tp = fmp12::save::path_elem(fx.table);
+    let catalogue = vec![tp.clone(), vec![3]];
+    let lock = |c: &mut Client, op: u8, key: &[Vec<u8>]| {
+        let mut st = Push::default();
+        st.u64(1).u32(u32::MAX);
+        if op == 0x3C {
+            st.u8(0);
+        }
+        st.key(key).u32(file).u32(1);
+        if op == 0x3C {
+            st.u32(0).u16(9);
+        } else {
+            st.u16(10).u16(9);
+        }
+        c.perform(op, file, &st.done())
+    };
+    let unlock = |c: &mut Client, key: &[Vec<u8>]| {
+        let mut st = Push::default();
+        st.u64(1).key(key).u32(file).u32(1).u16(10);
+        c.perform(0x3E, file, &st.done())
+    };
+    // Lock the schema `[8]` and the catalogue, read it, upgrade, upload.
+    assert_eq!(lock(&mut a, 0x3C, &[vec![8]]), [0, 0]);
+    assert_eq!(lock(&mut a, 0x3C, &catalogue), [0, 0]);
+    let mut st = Push::default();
+    st.raw(&[0; 20]).raw(&[0xff, 0xff, 0]).key(&catalogue);
+    let r = a.perform(0x0F, file, &st.done());
+    assert_eq!(r[r.len() - 1], 2);
+    assert_eq!(lock(&mut a, 0x3D, &catalogue), [0, 0]);
+
+    let path = dir.join("Test.fmp12");
+    let mut ed = ok(fmp12::schema_edit::Editor::open(&ok(fmp12::File::open(
+        &path,
+    ))));
+    let spec = fmp12::schema_edit::FieldSpec::new("Note", fmp12::schema::DataType::Text);
+    let note = ok(ed.add_field(fx.table, &spec));
+    let edited = ok(fmp12::File::from_bytes(ed.finish()));
+    let es: Vec<_> = ok(fmp12::write::entries(&edited))
+        .into_iter()
+        .filter(|e| e.path.starts_with(&catalogue))
+        .collect();
+    let stream = basecraft_server::store::stream(es.iter(), catalogue.len());
+    let mut st = Push::default();
+    st.data(&stream).raw(&[0; 16]).u16(0xffff).u8(0);
+    st.u16(0).u8(2).key(&catalogue);
+    let r = a.perform(0x0D, file, &st.done());
+    assert_eq!(r[20..], [0xff, 0xff, 0]);
+    assert_eq!(unlock(&mut a, &catalogue).len(), 20);
+    let mut st = Push::default();
+    st.key(std::slice::from_ref(&tp));
+    assert_eq!(a.perform(0x49, file, &st.done()), Vec::<u8>::new());
+    unlock(&mut a, &[vec![8]]);
+
+    // B is told: the catalogue (code 2), then the schema (code 3), in one
+    // Notify or two.
+    let item = basecraft_server::notify::message(2, 1, -3, &catalogue);
+    let schema = basecraft_server::notify::message(3, 1, -3, &[vec![8]]);
+    let mut got = b.wait_notify()[2..].to_vec();
+    if got == item {
+        got.extend_from_slice(&b.wait_notify()[2..]);
+    }
+    assert_eq!(got, [item, schema].concat());
+    let mut st = Push::default();
+    st.raw(&[0; 20]).raw(&[0xff, 0xff, 0]).key(&catalogue);
+    let r = b.perform(0x5A, file, &st.done());
+    let name = fmp12::save::encode_text("Note");
+    assert!(r.windows(name.len()).any(|w| w == name));
+
+    // On disk, BaseCraft reads the new field.
+    let f = ok(fmp12::File::open(&path));
+    let tables = ok(fmp12::schema::tables(&f));
+    let t = tables.iter().find(|t| t.id == fx.table);
+    assert_eq!(t.map(|t| t.fields[&note].name.as_str()), Some("Note"));
+    let _ = std::fs::remove_dir_all(dir);
+}

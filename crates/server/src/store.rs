@@ -22,6 +22,28 @@ pub enum Found {
     Missing,
 }
 
+/// What `UPLOAD_TO_HOST` does at its key (schema.md §2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Upload {
+    /// The sub-tree at the key becomes these entries (absolute paths).
+    Replace(Vec<Entry>),
+    /// The key names a value of its parent node, set to these octets.
+    Put(Vec<u8>),
+    /// The sub-tree or the value at the key goes.
+    Delete,
+}
+
+/// Field flags of a table's pending changes `[T].[3].[1].[253]`, which
+/// `UPDATE_TABLE` carries out (schema.md §4).
+pub mod pending {
+    /// The field was deleted: its values go (to verify: the bit's meaning).
+    pub const DELETED: u32 = 0x01;
+    /// The field has an index node to create (to verify).
+    pub const INDEXED: u32 = 0x10;
+    /// The field's values are to be recomputed or converted (to verify).
+    pub const RECOMPUTE: u32 = 0x40;
+}
+
 /// A record change listed by `COMMIT_RECORDS`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Change {
@@ -39,8 +61,10 @@ pub struct Store {
     pub file_value: u32,
     /// False when a rewrite could lose data (leaves the index does not reach).
     pub writable: bool,
-    /// Record ids handed out by `CREATE_RECORD`, per table.
-    allocated: BTreeMap<Vec<u8>, u32>,
+    /// Ids handed out, per node holding the last id used in key 0: record
+    /// ids (`CREATE_RECORD`, by table `[T]`) and catalogue ids (the `QUERY`
+    /// allocation step, by catalogue `[C].[1]`).
+    allocated: BTreeMap<Key, u32>,
     /// Locks held, by key: owner (a connection) and lock type.
     pub locks: BTreeMap<Key, (u64, u16)>,
     /// Field indexes read or computed for finds, by (table, field); cleared
@@ -244,13 +268,24 @@ impl Store {
 
     /// A new record id for `table` (`[T]` key 0 is the last one used).
     pub fn new_record_id(&mut self, table: &[u8]) -> u32 {
-        let stored = self
-            .value(&[table.to_vec()], 0)
-            .and_then(|v| fmp12::save::read_len_int(&v))
-            .unwrap_or(0) as u32;
-        let a = self.allocated.entry(table.to_vec()).or_insert(0);
+        self.next_id(&[table.to_vec()])
+    }
+
+    /// A new id after the last one used, key 0 of `node`; never handed
+    /// out twice while the file is hosted.
+    pub fn next_id(&mut self, node: &[Vec<u8>]) -> u32 {
+        let stored = self.len_int(node, 0) as u32;
+        let a = self.allocated.entry(node.to_vec()).or_insert(0);
         *a = (*a).max(stored) + 1;
         *a
+    }
+
+    /// Value `key` of `path` read as a length-prefixed integer (0 when
+    /// missing).
+    pub fn len_int(&self, path: &[Vec<u8>], key: u32) -> u64 {
+        self.value(path, key)
+            .and_then(|v| fmp12::save::read_len_int(&v))
+            .unwrap_or(0)
     }
 
     /// The next value of the serial-number field `field` of `table`, which
@@ -302,11 +337,195 @@ impl Store {
         Ok(value)
     }
 
-    /// Replaces the sub-tree at `key` with `content` (absolute paths).
-    pub fn replace(&mut self, key: &Key, content: Vec<Entry>) -> Result<()> {
+    /// Applies an `UPLOAD_TO_HOST` at `key` and saves.
+    pub fn upload(&mut self, key: &Key, op: Upload) -> Result<()> {
         let mut entries = self.entries.clone();
-        entries.retain(|e| !e.path.starts_with(key));
+        let value_key = key
+            .split_last()
+            .and_then(|(last, parent)| Some((parent, fmp12::path_int(last)?)));
+        match op {
+            Upload::Replace(content) => {
+                entries.retain(|e| !e.path.starts_with(key));
+                entries.extend(content);
+            }
+            Upload::Put(data) => {
+                let (parent, k) = value_key.ok_or("no value key")?;
+                set_kv(&mut entries, parent, k, data);
+            }
+            Upload::Delete => {
+                entries.retain(|e| !e.path.starts_with(key));
+                if let Some((parent, k)) = value_key {
+                    remove_kv(&mut entries, parent, k);
+                }
+            }
+        }
+        self.rewrite(entries, &[])
+    }
+
+    /// Copies `content` (absolute paths) in: each child node of `dest` it
+    /// holds replaces the child of that name (the `QUERY` insert step).
+    pub fn insert(&mut self, dest: &Key, content: Vec<Entry>) -> Result<()> {
+        let children: BTreeSet<Key> = content
+            .iter()
+            .filter_map(|e| e.path.get(..=dest.len()).map(<[_]>::to_vec))
+            .collect();
+        let mut entries = self.entries.clone();
+        entries.retain(|e| !children.iter().any(|c| e.path.starts_with(c)));
+        if !entries.iter().any(|e| e.path == *dest && e.item == [0x80]) {
+            entries.push(mark(dest));
+        }
         entries.extend(content);
+        self.rewrite(entries, &[])
+    }
+
+    /// `COMPARE_MOD_COUNTS`: the client's cached modification counts
+    /// (key 252) that differ from the file's, as a stream rooted like the
+    /// request (schema.md §3). In `cached`, value 1 of a node `[P]` is the
+    /// count of `[P].[1]`, value `i` of `[P].[5]` the count of `[P].[5].[i]`
+    /// (a long key for long ids). A bare id (a data item) has no count: an
+    /// item is then not compared, a node `[P]` the file lacks reads as 0.
+    pub fn stale(&self, cached: &[Entry]) -> Vec<u8> {
+        let mut out = vec![mark(&[])];
+        for e in cached {
+            let Ok(items) = fmp12::chunk::parse(&e.item) else {
+                continue;
+            };
+            let item = e.path.last().is_some_and(|l| *l == [5]);
+            let (key, count) = match items.first() {
+                Some(Chunk::Kv { key, data }) if item || *key == 1 => (
+                    Item::Kv {
+                        key: *key,
+                        data: vec![],
+                    },
+                    fmp12::save::read_len_int(data),
+                ),
+                Some(Chunk::KvLong { key, data }) if item => (
+                    Item::KvLong {
+                        key: key.to_vec(),
+                        data: vec![],
+                    },
+                    fmp12::save::read_len_int(data),
+                ),
+                Some(Chunk::Data([1])) if !item => (
+                    Item::Kv {
+                        key: 1,
+                        data: vec![],
+                    },
+                    None,
+                ),
+                _ => continue,
+            };
+            let elem = match &key {
+                Item::KvLong { key, .. } => key.clone(),
+                Item::Kv { key, .. } => fmp12::save::path_elem(*key),
+                _ => continue,
+            };
+            let server = self.len_int(&[&e.path[..], &[elem]].concat(), 252);
+            let changed = match count {
+                Some(n) => n != server,
+                None => !item && !self.entries.iter().any(|x| x.path.starts_with(&e.path)),
+            };
+            if !changed {
+                continue;
+            }
+            for n in 1..=e.path.len() {
+                let m = mark(&e.path[..n]);
+                if !out.contains(&m) {
+                    out.push(m);
+                }
+            }
+            let data = fmp12::save::len_int(server);
+            let it = match key {
+                Item::KvLong { key, .. } => Item::KvLong { key, data },
+                Item::Kv { key, .. } => Item::Kv { key, data },
+                _ => continue,
+            };
+            out.push(Entry {
+                path: e.path.clone(),
+                item: write::encode(&it),
+            });
+        }
+        write::sort(&mut out);
+        stream(out.iter(), 0)
+    }
+
+    /// `UPDATE_TABLE`: carries out the pending field changes the client
+    /// uploaded with the table's field catalogue (`[T].[3].[1].[253]`),
+    /// removes that node, and drops the record-list caches `[TO].[7]` of
+    /// the table's occurrences, as FileMaker Server does (schema.md §4).
+    pub fn update_table(&mut self, table: &[u8]) -> Result<()> {
+        let t = table.to_vec();
+        let node = vec![t.clone(), vec![3], vec![1], vec![253]];
+        let ops: Vec<(u32, u32)> = self
+            .entries
+            .iter()
+            .filter(|e| e.path == node)
+            .filter_map(|e| match fmp12::chunk::parse(&e.item).ok()?.first() {
+                Some(Chunk::Kv { key, data }) => {
+                    Some((*key, u32::from_be_bytes((*data).try_into().ok()?)))
+                }
+                _ => None,
+            })
+            .collect();
+        let mut entries = self.entries.clone();
+        entries.retain(|e| !e.path.starts_with(&node));
+        let records: Vec<Key> = entries
+            .iter()
+            .filter(|e| e.path.len() == 3 && e.path[0] == t && e.path[1] == [5] && e.item == [0x80])
+            .map(|e| e.path.clone())
+            .collect();
+        for (f, flags) in ops {
+            let fe = fmp12::save::path_elem(f);
+            let index = vec![t.clone(), vec![1], fe.clone()];
+            let defined = entries.iter().any(|e| {
+                e.path
+                    .starts_with(&[t.clone(), vec![3], vec![5], fe.clone()])
+            });
+            eprintln!("  update table: field {f} flags {flags:#x}");
+            if flags & (pending::DELETED | pending::RECOMPUTE) != 0 {
+                entries.retain(|e| !e.path.starts_with(&index));
+            }
+            // A field still defined keeps its values whatever the flags say.
+            if flags & pending::DELETED != 0 && !defined {
+                for r in &records {
+                    let long = [r.clone(), vec![fe.clone()]].concat();
+                    entries.retain(|e| {
+                        !e.path.starts_with(&long)
+                            && !(e.path == *r
+                                && matches!(fmp12::chunk::parse(&e.item).ok().as_deref(),
+                                    Some([Chunk::Kv { key, .. }]) if fmp12::schema::split_rep_key(*key).0 == f))
+                    });
+                    let n = kv_len_int(&entries, r, 252) + 1;
+                    set_kv(&mut entries, r, 252, fmp12::save::len_int(n));
+                }
+            }
+            if flags & pending::INDEXED != 0 && !entries.iter().any(|e| e.path == index) {
+                let stats = write::encode(&Item::Kv {
+                    key: 16,
+                    data: vec![0; 16],
+                });
+                entries.extend([
+                    mark(&index),
+                    Entry {
+                        path: index,
+                        item: stats,
+                    },
+                ]);
+            }
+        }
+        for p in [vec![t.clone()], vec![t.clone(), vec![1]]] {
+            if !entries.iter().any(|e| e.path == p && e.item == [0x80]) {
+                entries.push(mark(&p));
+            }
+        }
+        let id = fmp12::path_int(table).ok_or("bad table key")?;
+        for to in fmp12::graph::table_occurrences(&self.file).map_err(|e| e.to_string())? {
+            if to.base_table == id && to.id >= 128 {
+                let [_, _, hi, lo] = (to.id - 128).to_be_bytes();
+                let cache = vec![vec![0xD0, hi, lo], vec![7]];
+                entries.retain(|e| !e.path.starts_with(&cache));
+            }
+        }
         self.rewrite(entries, &[])
     }
 
@@ -403,12 +622,38 @@ impl Store {
     }
 }
 
-/// Sets value `key` of the node at `path`, replacing the old one.
-fn set_kv(entries: &mut Vec<Entry>, path: &[Vec<u8>], key: u32, data: Vec<u8>) {
+/// A node marker.
+fn mark(path: &[Vec<u8>]) -> Entry {
+    Entry {
+        path: path.to_vec(),
+        item: vec![0x80],
+    }
+}
+
+/// Value `key` of the node at `path` in `entries`, as a length-prefixed
+/// integer (0 when missing).
+fn kv_len_int(entries: &[Entry], path: &[Vec<u8>], key: u32) -> u64 {
+    entries
+        .iter()
+        .filter(|e| e.path == path)
+        .find_map(|e| match fmp12::chunk::parse(&e.item).ok()?.first() {
+            Some(Chunk::Kv { key: k, data }) if *k == key => fmp12::save::read_len_int(data),
+            _ => None,
+        })
+        .unwrap_or(0)
+}
+
+/// Removes value `key` of the node at `path`.
+fn remove_kv(entries: &mut Vec<Entry>, path: &[Vec<u8>], key: u32) {
     entries.retain(|e| {
         e.path != path
             || !matches!(fmp12::chunk::parse(&e.item).ok().as_deref(), Some([Chunk::Kv { key: k, .. }]) if *k == key)
     });
+}
+
+/// Sets value `key` of the node at `path`, replacing the old one.
+fn set_kv(entries: &mut Vec<Entry>, path: &[Vec<u8>], key: u32, data: Vec<u8>) {
+    remove_kv(entries, path, key);
     entries.push(Entry {
         path: path.to_vec(),
         item: write::encode(&Item::Kv { key, data }),

@@ -185,7 +185,7 @@ The names are this project's own. The codes are (confirmed). The one-line purpos
 | `0x46` | COMMIT_RECORDS | commit a transaction of record changes | ✓ |
 | `0x47` | CREATE_RECORD | allocate a new record id in a table | ✓ |
 | `0x48` | NEXT_SERIAL | get the next auto-enter serial value | ✓ |
-| `0x49` | UPDATE_TABLE | refresh table-level metadata | |
+| `0x49` | UPDATE_TABLE | carry out a table's pending field changes after a schema edit ([schema.md](schema.md)) | ✓ |
 | `0x4B` | CONNECT_TO_SERVER | host-level sign-in with credentials, not tied to a file (when it is used, e.g. before listing files, is to be verified) | ✓ |
 | `0x4D` | GET_FILE_LIST | list hosted files (with thumbnails/options) | ✓ |
 | `0x4E` | OPEN_FILE | open a hosted file by name; returns file id and the account features (guest, OAuth, ...) | ✓ |

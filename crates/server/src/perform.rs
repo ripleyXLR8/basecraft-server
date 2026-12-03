@@ -13,7 +13,7 @@ use crate::auth;
 use crate::hosting::{FileState, Host, Hosted};
 use crate::notify::{self, Outbox};
 use crate::stack::{self, Header, Key, Pop, Push, show};
-use crate::store::{self, Change, Found};
+use crate::store::{self, Change, Found, Upload};
 
 /// FileMaker error codes used in replies.
 pub mod err {
@@ -143,16 +143,11 @@ pub fn perform(host: &Host, s: &mut Session, server: &str, peer: &str, cmd: &[u8
         (op, Some(f)) if s.logged_in(f.id) => match op {
             0x5C => download_list(f, &mut p),
             0x56 => query(f, &mut p),
-            0x59 => Some(
-                Push::default()
-                    .raw(&[0x80, 0x40])
-                    .u32(2)
-                    .raw(&[0; 19])
-                    .done(),
-            ),
+            0x59 => compare_mod_counts(f, &mut p),
             0x3C | 0x3D => lock(host, f, s, op, &mut p),
             0x0E => upload_temp(s, &h, &mut p),
             0x0D | 0x5B => upload(f, s, &h, &mut p),
+            0x49 => update_table(f, &mut p),
             0x46 => commit(host, f, s, &h, &mut p),
             0x67 => Some(Push::default().u32(0x15).done()),
             0x47 => create_record(f, &mut p),
@@ -360,9 +355,14 @@ fn download(f: &Hosted, s: &Session, h: &Header, p: &mut Pop) -> Option<Vec<u8>>
     let mut r = Push::default();
     match &found {
         Found::Node(b) => r.data(b).raw(&[0; 21]).u8(2).u16(0),
-        Found::Value(v) => r.raw(&DONE).data(v).u8(1).u16(0),
+        Found::Value(v) => r.raw(&DONE).raw(v).u16(v.len() as u16).u8(1).u16(0),
         Found::Missing => r.raw(&DONE[..22]).raw(&[0; 6]),
     };
+    // `0x0F` DOWNLOAD_FROM_HOST: the same reply without the u16 error
+    // (schema.md §3; confirmed for a node).
+    if h.opcode == 0x0F {
+        r.0.truncate(r.0.len() - 2);
+    }
     let size = match &found {
         Found::Node(b) | Found::Value(b) => b.len(),
         Found::Missing => 0,
@@ -513,8 +513,11 @@ fn upload_temp(s: &mut Session, h: &Header, p: &mut Pop) -> Option<Vec<u8>> {
     Some(DONE.to_vec())
 }
 
-/// `0x0D` / `0x5B`: replaces the sub-tree at the key and saves (structure
-/// changes; full access only).
+/// `0x0D` UPLOAD_TO_HOST and `0x5B` UPLOAD_WITH_LOCK (schema.md §2): from
+/// the top, the key, u8 kind (low 7 bits: 0 delete, 1 set a value, 2
+/// replace a sub-tree), u16 length and the value, then a second key
+/// (empty), u16 `ff ff`, 16 zero octets, u32 length and the stream.
+/// Structure changes: full access only.
 fn upload(f: &Hosted, s: &mut Session, h: &Header, p: &mut Pop) -> Option<Vec<u8>> {
     let full = s
         .open
@@ -525,19 +528,60 @@ fn upload(f: &Hosted, s: &mut Session, h: &Header, p: &mut Pop) -> Option<Vec<u8
         return Some(code(err::NO_PRIVILEGE));
     }
     let key = p.key()?;
-    p.u32()?;
-    let new = store::parse_stream(&key, p.block()?).ok()?;
+    let kind = p.u8()? & 0x7F;
+    let n = p.u16()?;
+    let value = p.raw(usize::from(n))?.to_vec();
+    p.key()?;
+    let op = match kind {
+        0 => Upload::Delete,
+        1 => Upload::Put(value),
+        2 => Upload::Replace(store::parse_stream(&key, p.block()?).ok()?),
+        k => {
+            eprintln!("  upload to {}: kind {k} unknown", show(&key));
+            return Some(code(err::UNAVAILABLE));
+        }
+    };
     let mut st = f.store.lock().ok()?;
-    if let Err(e) = st.replace(&key, new) {
+    if let Err(e) = st.upload(&key, op) {
         eprintln!("  upload to {} refused: {e}", show(&key));
         return Some(code(err::FILE_LOCKED));
     }
-    eprintln!("  saved {}", show(&key));
+    eprintln!("  saved {} (kind {kind})", show(&key));
     drop(st);
-    if let Some(o) = s.open.get_mut(&h.file) {
+    // A sub-tree replaced or removed is announced when its lock goes.
+    if let (Some(o), 0 | 2) = (s.open.get_mut(&h.file), kind) {
         o.uploaded.push(key);
     }
-    Some(DONE.to_vec())
+    // `0x5B` answers with two more zero octets (confirmed).
+    let more: &[u8] = if h.opcode == 0x5B { &[0, 0] } else { &[] };
+    Some([&DONE[..], more].concat())
+}
+
+/// `0x59` COMPARE_MOD_COUNTS (schema.md §3): from the top, u32 file id,
+/// u8 0, the error block and the stream of the client's cached counts;
+/// the reply lists the ones that changed.
+fn compare_mod_counts(f: &Hosted, p: &mut Pop) -> Option<Vec<u8>> {
+    p.u32()?;
+    p.u8()?;
+    let cached = store::parse_stream(&[], p.block()?).ok()?;
+    let b = f.store.lock().ok()?.stale(&cached);
+    eprintln!("  compare mod counts -> {} octets", b.len());
+    Some(Push::default().data(&b).raw(&[0; 19]).done())
+}
+
+/// `0x49` UPDATE_TABLE: the table key; the reply is empty (schema.md §4).
+fn update_table(f: &Hosted, p: &mut Pop) -> Option<Vec<u8>> {
+    let table = p.key()?.into_iter().next()?;
+    match f.store.lock().ok()?.update_table(&table) {
+        Ok(()) => {
+            eprintln!("  table {} updated", show(&[table]));
+            Some(Vec::new())
+        }
+        Err(e) => {
+            eprintln!("  update of table {} refused: {e}", show(&[table]));
+            Some(code(err::FILE_LOCKED))
+        }
+    }
 }
 
 /// `0x46`: the changed records, as `[T].[5]` key R = 1 (new) or 3
@@ -843,7 +887,7 @@ mod tests {
         assert_eq!(r[r.len() - 3..], [2, 0, 0]);
         // A value of a node: `[T]` key 0, the last record id (len-int 3).
         let r = t.download(&mut s, &[t.table(), vec![0]]);
-        assert_eq!(r, [&DONE[..], &[1, 3, 0, 0, 0, 2, 1, 0, 0]].concat());
+        assert_eq!(r, [&DONE[..], &[1, 3, 0, 2, 1, 0, 0]].concat());
         // A data-entry account logs in too; no `fmapp`, no login.
         let mut u = Session::new(SALT);
         t.open(&mut u);
@@ -1164,6 +1208,220 @@ mod tests {
         }
         eprintln!("replay: {same} identical, {} differ", bad.len());
         assert!(bad.is_empty(), "{bad:?}");
+    }
+
+    /// The `0x0D` stack (schema.md §2): stream, error block, empty second
+    /// key, value, kind, key.
+    fn upload_stack(key: &[Vec<u8>], kind: u8, value: &[u8], stream: &[u8]) -> Vec<u8> {
+        let mut st = Push::default();
+        st.data(stream).raw(&[0; 16]).u16(0xffff).u8(0);
+        st.raw(value).u16(value.len() as u16).u8(kind).key(key);
+        st.done()
+    }
+
+    #[test]
+    fn schema_edit_upload_update_table() {
+        let t = setup("schema");
+        let mut a = Session::new(SALT);
+        let mut b = Session::new(SALT);
+        for s in [&mut a, &mut b] {
+            t.open(s);
+            t.login(s, "Admin", "test123");
+        }
+        let fx = &t.fx;
+        let tp = t.table();
+        let catalogue = vec![tp.clone(), vec![3]];
+        // `0x0F` DOWNLOAD_FROM_HOST: a node, without the u16 error.
+        let mut st = Push::default();
+        st.raw(&DONE[..22]).u8(0).key(&catalogue);
+        let r = t.run(&mut a, 0x0F, &st.done());
+        assert_eq!(
+            (r[0], &r[r.len() - 22..]),
+            (0x80, &[&[0; 21][..], &[2]].concat()[..])
+        );
+
+        // What the client uploads after adding Note and deleting City: the
+        // whole catalogue, with City's pending deletion (flags 0x1e1).
+        let path = t.dir.join("Test.fmp12");
+        let file = fmp12::File::open(&path).unwrap_or_else(|e| panic!("{e}"));
+        let mut ed = fmp12::schema_edit::Editor::open(&file).unwrap_or_else(|e| panic!("{e}"));
+        let note = ed
+            .add_field(
+                fx.table,
+                &fmp12::schema_edit::FieldSpec::new("Note", fmp12::schema::DataType::Text),
+            )
+            .unwrap_or_else(|e| panic!("{e}"));
+        ed.delete_field(fx.table, fx.city)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let edited = fmp12::File::from_bytes(ed.finish()).unwrap_or_else(|e| panic!("{e}"));
+        let mut es: Vec<Entry> = fmp12::write::entries(&edited)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|e| e.path.starts_with(&catalogue))
+            .collect();
+        let pending = [&catalogue[..], &[vec![1], vec![253]]].concat();
+        es.push(Entry {
+            path: pending.clone(),
+            item: vec![0x80],
+        });
+        es.push(Entry {
+            path: pending,
+            item: fmp12::write::encode(&Item::Kv {
+                key: fx.city,
+                data: 0x1e1u32.to_be_bytes().to_vec(),
+            }),
+        });
+        fmp12::write::sort(&mut es);
+        let stream = store::stream(es.iter(), catalogue.len());
+        assert_eq!(
+            t.run(&mut a, 0x0D, &upload_stack(&catalogue, 2, &[], &stream)),
+            DONE
+        );
+        // A value set (captured: `[4].[1]` key 0 = `01 02`), and a removal.
+        let put =
+            hex("0000000000000000000000000000000000000000 ffff 00 0102 0002 01 0104010101 00 06");
+        assert_eq!(t.run(&mut a, 0x0D, &put), DONE);
+        assert_eq!(
+            t.run(
+                &mut a,
+                0x0D,
+                &upload_stack(&[vec![4], vec![1], vec![0]], 0, &[], &[])
+            ),
+            DONE
+        );
+        // Other sessions may not upload structure without full access.
+        let mut u = Session::new(SALT);
+        t.open(&mut u);
+        t.login(&mut u, "user", "test123");
+        assert_eq!(t.run(&mut u, 0x0D, &put), code(err::NO_PRIVILEGE));
+
+        // `0x49` UPDATE_TABLE: an empty reply; the pending change is done.
+        let mut st = Push::default();
+        st.key(std::slice::from_ref(&tp));
+        assert_eq!(t.run(&mut a, 0x49, &st.done()), Vec::<u8>::new());
+
+        // Another session downloads the catalogue and sees the new field.
+        let r = t.download(&mut b, &catalogue);
+        let name = fmp12::save::encode_text("Note");
+        assert!(r.windows(name.len()).any(|w| w == name));
+
+        // On disk, read back with BaseCraft.
+        let f = fmp12::File::open(&path).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(f.unreached_leaves(), 0);
+        let tables = fmp12::schema::tables(&f).unwrap_or_default();
+        let table = tables
+            .iter()
+            .find(|x| x.id == fx.table)
+            .unwrap_or_else(|| panic!());
+        assert_eq!(table.fields[&note].name, "Note");
+        assert!(!table.fields.contains_key(&fx.city));
+        let recs = fmp12::schema::records(&f, table).unwrap_or_default();
+        assert_eq!(recs[&1][&fx.name], "Ada");
+        assert!(recs.values().all(|r| !r.contains_key(&fx.city)));
+        let es = fmp12::write::entries(&f).unwrap_or_default();
+        let city_index = [tp.clone(), vec![1], fmp12::save::path_elem(fx.city)];
+        assert!(
+            !es.iter()
+                .any(|e| e.path.starts_with(&city_index) || e.path.contains(&vec![253]))
+        );
+        let st = t.host.files[0]
+            .store
+            .lock()
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(st.len_int(&[tp.clone(), vec![5], vec![1]], 252), 1);
+        assert_eq!(st.value(&[vec![4], vec![1]], 0), None);
+    }
+
+    #[test]
+    fn schema_queries() {
+        let t = setup("schemaq");
+        let mut s = Session::new(SALT);
+        t.open(&mut s);
+        t.login(&mut s, "Admin", "test123");
+        let comp = |p: &[u8]| p.iter().flat_map(|c| [1, *c]).collect::<Vec<u8>>();
+        let kv = |k: u32, v: Vec<u8>| fmp12::write::encode(&Item::Kv { key: k, data: v });
+        // Builds a program (find.md §2) and returns the reply's stream.
+        let run = |s: &mut Session, steps: Vec<Vec<u8>>, input: &[u8]| {
+            let mut b = vec![0x80, 0x20, 1, 0x80];
+            for (n, items) in steps.iter().enumerate() {
+                b.extend([0x20, n as u8 + 1, 0x80]);
+                b.extend(items);
+                b.push(0x40);
+            }
+            b.push(0x40);
+            b.extend(input);
+            b.push(0x40);
+            let mut st = Push::default();
+            st.data(&b).raw(&[0; 16]).u16(0xffff).u8(0);
+            let r = t.run(s, 0x56, &st.done());
+            let n =
+                u32::from_be_bytes(r[r.len() - 23..r.len() - 19].try_into().unwrap_or_default());
+            r[..n as usize].to_vec()
+        };
+        let st = t.host.files[0]
+            .store
+            .lock()
+            .unwrap_or_else(|e| panic!("{e}"));
+        let tp = t.table();
+        let last = st.value(std::slice::from_ref(&tp), 0).unwrap_or_default();
+        drop(st);
+        // `0x2A` value `[T]` key 0 into `[3].[1]`, `0x29` does `[T]` exist,
+        // does `[38]` exist: as captured, `02 00 01 xx` values.
+        let mut path_t = vec![tp.len() as u8];
+        path_t.extend(&tp);
+        let value = [
+            kv(0, vec![0x2a]),
+            kv(1, [path_t.clone(), vec![1, 0]].concat()),
+            kv(2, comp(&[3, 1])),
+        ]
+        .concat();
+        let exists =
+            |p: Vec<u8>, d: u8| [kv(0, vec![0x29]), kv(1, p), kv(2, comp(&[3, d]))].concat();
+        let r = run(
+            &mut s,
+            vec![value, exists(path_t, 2), exists(comp(&[38]), 3)],
+            &[],
+        );
+        let mut want = vec![0x80, 0x20, 1, 0x80];
+        want.extend(kv(0, last));
+        want.extend([
+            0x40, 0x20, 2, 0x80, 2, 0, 1, 1, 0x40, 0x20, 3, 0x80, 2, 0, 1, 0, 0x40, 0x40,
+        ]);
+        assert_eq!(r, want);
+        // `0x2B`: two new layout ids in a row, as captured (`02 0a 01 04`).
+        let alloc = [
+            kv(0, vec![0x2b]),
+            kv(10, vec![1, 4]),
+            kv(11, vec![]),
+            kv(13, comp(&[3, 1])),
+            kv(14, comp(&[3, 2])),
+        ]
+        .concat();
+        let ids: Vec<u8> = (0..2)
+            .map(|_| run(&mut s, vec![alloc.clone()], &[])[7])
+            .collect();
+        assert_eq!(ids[1], ids[0] + 1);
+        // `0x28`: copies `[2].[1]`'s children under `[25].[5]` (a font).
+        let font = [
+            0x20, 2, 0x80, 0x20, 1, 0x80, 0x28, 0x80, 0x05, 0x80, 0x04, 0x03, 0x0e, 0x3b, 0x32,
+            0x35, 0x37, 0x3b, 0x40, 0x40, 0x40,
+        ];
+        let insert = [
+            kv(0, vec![0x28]),
+            kv(1, comp(&[2, 1])),
+            kv(2, comp(&[25, 5])),
+        ]
+        .concat();
+        assert_eq!(run(&mut s, vec![insert], &font), [0x80, 0x40]);
+        let st = t.host.files[0]
+            .store
+            .lock()
+            .unwrap_or_else(|e| panic!("{e}"));
+        let tahoma = fmp12::save::encode_text("Tahoma");
+        assert_eq!(
+            st.value(&[vec![25], vec![5], vec![0x80, 5]], 3),
+            Some(tahoma)
+        );
     }
 
     #[test]
