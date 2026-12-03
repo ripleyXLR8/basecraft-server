@@ -1,0 +1,471 @@
+//! Containers on the host (docs/protocol/containers.md): uploads into a
+//! table's store, inside the file and outside it (open and secure
+//! storage), use counts, partial downloads, external files. All bytes are
+//! built here.
+
+mod common;
+
+use std::path::PathBuf;
+
+use basecraft_server::containers::{self, ALREADY_STORED};
+use basecraft_server::hosting::Host;
+use basecraft_server::perform::{Session, perform};
+use basecraft_server::stack::Push;
+use fmp12::containers::{Storage, Stored};
+use fmp12::schema::DataType;
+use fmp12::schema_edit::{Editor, FieldSpec};
+
+const SALT: [u8; 16] = [7; 16];
+
+fn ok<T, E: std::fmt::Debug>(r: Result<T, E>) -> T {
+    r.unwrap_or_else(|e| panic!("{e:?}"))
+}
+
+/// The error-information block and its trailing octet (commands.md §1.3).
+fn done() -> Vec<u8> {
+    let mut b = vec![0; 20];
+    b.extend([0xff, 0xff, 0]);
+    b
+}
+
+struct T {
+    dir: PathBuf,
+    host: Host,
+    table: u32,
+    pic: u32,
+    open: u32,
+    secure: u32,
+}
+
+impl Drop for T {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// The common test file with three container fields: `Pic` (inside the
+/// file), `PicOpen` (open storage) and `PicSec` (secure storage, fewer
+/// folders).
+fn setup(tag: &str) -> T {
+    let (dir, fx) = common::build(tag);
+    let path = dir.join("Test.fmp12");
+    let file = ok(fmp12::File::open(&path));
+    let mut ed = ok(Editor::open(&file));
+    let mut add = |n: &str| ok(ed.add_field(fx.table, &FieldSpec::new(n, DataType::Container)));
+    let (pic, open, secure) = (add("Pic"), add("PicOpen"), add("PicSec"));
+    let file = ok(fmp12::File::from_bytes(ok(ed.finish())));
+    // "Store container data externally" (field options byte 10 bit 4),
+    // open storage bit 5, fewer folders byte 8 bit 2.
+    let mut entries = ok(fmp12::write::entries_to_rewrite(&file));
+    for e in &mut entries {
+        let def = |f: u32| {
+            vec![
+                fmp12::save::path_elem(fx.table),
+                vec![3],
+                vec![5],
+                fmp12::save::path_elem(f),
+            ]
+        };
+        let bits = if e.path == def(open) {
+            (0x30, 0)
+        } else if e.path == def(secure) {
+            (0x10, 0x04)
+        } else {
+            continue;
+        };
+        let Ok(chunks) = fmp12::chunk::parse(&e.item) else {
+            continue;
+        };
+        if let Some(fmp12::Chunk::Kv { key: 2, data }) = chunks.first() {
+            let mut o = data.to_vec();
+            o[10] |= bits.0;
+            o[8] |= bits.1;
+            e.item = fmp12::save::kv_raw(&[2], &o);
+        }
+    }
+    let bytes = ok(fmp12::write::build(
+        &file.bytes()[..fmp12::SECTOR],
+        &entries,
+    ));
+    ok(std::fs::write(&path, bytes));
+    let host = ok(Host::open_dir(&dir, || 0x8786_5d2f));
+    let t = T {
+        dir,
+        host,
+        table: fx.table,
+        pic,
+        open,
+        secure,
+    };
+    let f = ok(fmp12::File::open(&path));
+    let tables = ok(fmp12::schema::tables(&f));
+    let fields = &tables
+        .iter()
+        .find(|x| x.id == t.table)
+        .unwrap_or_else(|| panic!())
+        .fields;
+    assert_eq!(fields[&t.pic].external_storage(), None);
+    assert_eq!(fields[&t.open].external_storage(), Some(Storage::Open));
+    assert_eq!(
+        fields[&t.secure].external_storage(),
+        Some(Storage::Secure {
+            fewer_folders: true
+        })
+    );
+    t
+}
+
+/// A small PNG header and some octets: enough for FileMaker's own
+/// picture checks, which the host does not make.
+fn png(n: usize) -> Vec<u8> {
+    let mut b = b"\x89PNG\r\n\x1a\n".to_vec();
+    b.extend((0..n).map(|i| (i * 7 % 251) as u8));
+    b
+}
+
+/// The stream FileMaker Pro sends in `UPLOAD_BINARY` for Insert File:
+/// directory (key 2), MD5 (key 4), the `FILE` stream (inline, or sliced
+/// under `[FILE]` past 1000 octets) and `FNAM`.
+fn item(name: &str, data: &[u8]) -> Vec<u8> {
+    let s = Stored::new(name, data.to_vec());
+    let mut s = s;
+    // Insert File keeps a picture as a file.
+    let tag = s.tag().unwrap_or(*b"FILE");
+    let d = s.streams.remove(&tag).unwrap_or_default();
+    s.streams.retain(|t, _| t == b"FNAM");
+    s.streams.insert(*b"FILE", d.clone());
+    let fnam = s.streams[b"FNAM"].clone();
+    let mut b = vec![0x80];
+    b.extend(fmp12::save::kv_raw(&[2], &s.directory()));
+    b.extend(fmp12::save::kv_raw(&[4], &s.hash()));
+    if d.len() <= 1000 {
+        b.extend(fmp12::write::encode(&fmp12::write::Item::KvLong {
+            key: b"FILE".to_vec(),
+            data: d,
+        }));
+    } else {
+        b.extend([0x38, 4]);
+        b.extend(b"FILE");
+        b.push(0x80);
+        b.extend(fmp12::save::kv_raw(&[0], &(d.len() as u32).to_be_bytes()));
+        for (i, c) in d.chunks(1000).enumerate() {
+            b.extend(fmp12::save::kv_raw(
+                &fmp12::save::path_elem(i as u32 + 1),
+                c,
+            ));
+        }
+        b.push(0x40);
+    }
+    b.extend(fmp12::write::encode(&fmp12::write::Item::KvLong {
+        key: b"FNAM".to_vec(),
+        data: fnam,
+    }));
+    b.push(0x40);
+    b
+}
+
+fn frame(op: u8, file: u32, stack: &[u8]) -> Vec<u8> {
+    let mut b = vec![op, 0, 0, 0, 0, 0, 0, 1];
+    b.extend(1u32.to_be_bytes());
+    b.extend(file.to_be_bytes());
+    b.extend(0u32.to_be_bytes());
+    b.extend(stack);
+    b
+}
+
+impl T {
+    fn id(&self) -> u32 {
+        self.host.files[0].id
+    }
+
+    fn tp(&self) -> Vec<u8> {
+        fmp12::save::path_elem(self.table)
+    }
+
+    fn run(&self, s: &mut Session, op: u8, stack: &[u8]) -> Vec<u8> {
+        perform(
+            &self.host,
+            s,
+            "test-host",
+            "t",
+            &frame(op, self.id(), stack),
+        )
+    }
+
+    /// A session logged in as Admin (the LOGIN of perform.rs's tests).
+    fn session(&self) -> Session {
+        let mut s = Session::new(SALT);
+        let mut st = Push::default();
+        st.raw(&[0; 12]).text("Test.fmp12").text("host").u16(8);
+        let r = self.run(&mut s, 0x4E, &st.done());
+        assert_eq!(r[r.len() - 2..], [0, 0]);
+        let f = &self.host.files[0];
+        let fv = f.store.lock().map_or(0, |st| st.file_value);
+        let key = basecraft_server::auth::login_key(f.open_value, fv, &SALT);
+        let protect = |text: &str| {
+            let t = fmp12::save::encode_text(text);
+            let ks = basecraft_server::auth::keystream(&key, &SALT, t.len());
+            let mut b: Vec<u8> = t.iter().zip(ks).map(|(a, k)| a ^ k).collect();
+            b.extend((t.len() as u32).to_be_bytes());
+            b
+        };
+        let mut st = Push::default();
+        st.raw(&protect(""))
+            .raw(&protect("test123"))
+            .raw(&protect("Admin"));
+        for t in [
+            "10.0",
+            "printer",
+            "English",
+            "fmnet:/host/Test.fmp12",
+            "tester",
+        ] {
+            st.text(t);
+        }
+        st.u8(0).u32(1);
+        assert_eq!(self.run(&mut s, 0x50, &st.done())[2], 1);
+        s
+    }
+
+    /// `UPLOAD_BINARY` as FileMaker Pro sends it (containers.md §2).
+    fn upload(&self, s: &mut Session, field: u32, folder: &str, stream: &[u8]) -> Vec<u8> {
+        let mut st = Push::default();
+        st.data(stream).raw(&[0; 16]).u16(0xffff).u8(0);
+        st.key(&[self.tp()]).key(&[fmp12::save::path_elem(field)]);
+        st.text(folder).raw(&[0; 14]);
+        self.run(s, 0x58, &st.done())
+    }
+
+    fn stored(&self) -> std::collections::BTreeMap<u32, Stored> {
+        let f = ok(fmp12::File::open(self.dir.join("Test.fmp12")));
+        assert_eq!(f.unreached_leaves(), 0);
+        ok(fmp12::containers::read(&f, self.table))
+    }
+
+    fn item_key(&self, id: u32) -> Vec<Vec<u8>> {
+        vec![self.tp(), vec![31], vec![5], fmp12::save::path_elem(id)]
+    }
+}
+
+/// Reply of `UPLOAD_BINARY`: the block, u32 0, the id as a key, u16 error.
+fn uploaded(id: u8, err: u16) -> Vec<u8> {
+    let mut b = done();
+    b.extend([0, 0, 0, 0, 1, id, 2]);
+    b.extend(err.to_be_bytes());
+    b
+}
+
+#[test]
+fn embedded_upload_dedupe_and_use_counts() {
+    let t = setup("ctr-embed");
+    let mut s = t.session();
+    let small = png(300);
+    assert_eq!(
+        t.upload(&mut s, t.pic, "", &item("pic.png", &small)),
+        uploaded(1, 0)
+    );
+    let big = png(3500);
+    assert_eq!(
+        t.upload(&mut s, t.pic, "", &item("big.png", &big)),
+        uploaded(2, 0)
+    );
+    // The same content again: the id it has, one more use, error 4102.
+    assert_eq!(
+        t.upload(&mut s, t.pic, "", &item("pic.png", &small)),
+        uploaded(1, ALREADY_STORED)
+    );
+    let st = t.stored();
+    assert_eq!(st[&1].data(), small);
+    assert_eq!(st[&1].name, "pic.png");
+    assert_eq!(st[&1].uses, 2);
+    assert_eq!(st[&2].data(), big);
+    assert_eq!(st[&2].uses, 1);
+
+    // `ADJUST_REFCOUNT`: the new count; at 0 the container goes.
+    let adjust = |s: &mut Session, id: u32, d: i32| {
+        let mut st = Push::default();
+        st.key(&t.item_key(id)).u32(d as u32);
+        t.run(s, 0x57, &st.done())
+    };
+    assert_eq!(adjust(&mut s, 1, -1), 1u32.to_be_bytes());
+    assert_eq!(adjust(&mut s, 2, 1), 2u32.to_be_bytes());
+    assert_eq!(adjust(&mut s, 1, -1), 0u32.to_be_bytes());
+    let st = t.stored();
+    assert_eq!(st.keys().copied().collect::<Vec<_>>(), [2]);
+    // Ids are not reused.
+    assert_eq!(
+        t.upload(&mut s, t.pic, "", &item("pic.png", &small)),
+        uploaded(3, 0)
+    );
+
+    // `VERIFY_CONTAINER`: 5 for a container stored inside the file.
+    let mut st = Push::default();
+    st.key(&[t.tp()]).key(&[vec![3]]).u8(0);
+    assert_eq!(t.run(&mut s, 0x61, &st.done()), [0, 5]);
+}
+
+#[test]
+fn streams_without_data_and_partial_downloads() {
+    let t = setup("ctr-list");
+    let mut s = t.session();
+    let big = png(5000);
+    assert_eq!(
+        t.upload(&mut s, t.pic, "", &item("big.png", &big)),
+        uploaded(1, 0)
+    );
+    // `DOWNLOAD_LIST` kind 1: the values the list names (key 2, key 18,
+    // `FNAM`), not the data.
+    let mut list = vec![0x80, 0x00, 0x02, 0x00, 0x12, 0x18, 0x04];
+    list.extend(b"FNAM");
+    list.push(0x40);
+    let mut st = Push::default();
+    st.data(&list)
+        .raw(&[0; 16])
+        .u16(0xffff)
+        .u8(0)
+        .key(&t.item_key(1))
+        .u8(1);
+    let r = t.run(&mut s, 0x5C, &st.done());
+    let n = u32::from_be_bytes(ok(r[r.len() - 25..r.len() - 21].try_into()));
+    let got = ok(basecraft_server::store::parse_stream(&[], &r[..n as usize]));
+    let keys: Vec<String> = got
+        .iter()
+        .filter_map(|e| match fmp12::chunk::parse(&e.item).ok()?.first()? {
+            fmp12::Chunk::Kv { key, .. } => Some(key.to_string()),
+            fmp12::Chunk::KvLong { key, .. } => Some(String::from_utf8_lossy(key).into_owned()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(keys, ["2", "18", "FNAM"]);
+
+    // `DOWNLOAD_WITH_LOCK` of the sliced `FILE` stream with a small
+    // reply capacity: pieces that end between entries, the position sent
+    // back in the next request, the last piece with a zero position.
+    let mut key = t.item_key(1);
+    key.push(b"FILE".to_vec());
+    s.cap = 2500;
+    let mut stream = Vec::new();
+    let mut pos = [0u8; 18];
+    let mut first = true;
+    for _ in 0..10 {
+        let mut st = Push::default();
+        st.raw(&[0; 4]);
+        if first {
+            st.raw(&[0; 16]).u16(0xffff);
+        } else {
+            st.raw(&pos);
+        }
+        st.u8(0).key(&key);
+        let r = t.run(&mut s, 0x5A, &st.done());
+        assert_eq!(r[r.len() - 3..], [2, 0, 0]);
+        let n = u32::from_be_bytes(ok(r[r.len() - 28..r.len() - 24].try_into())) as usize;
+        assert!(r.len() <= s.cap);
+        stream.extend_from_slice(&r[..n]);
+        pos.copy_from_slice(&r[r.len() - 24..r.len() - 6]);
+        first = false;
+        if pos == [0; 18] {
+            break;
+        }
+    }
+    assert_eq!(pos, [0; 18]);
+    let es = ok(basecraft_server::store::parse_stream(
+        &[b"FILE".to_vec()],
+        &stream,
+    ));
+    let (streams, _) = containers::streams(&es);
+    assert_eq!(streams[b"FILE"], big);
+}
+
+#[test]
+fn open_and_secure_storage() {
+    let t = setup("ctr-ext");
+    let mut s = t.session();
+    let data = png(200);
+    let doc = b"%PDF-1.4 test".to_vec();
+    assert_eq!(
+        t.upload(&mut s, t.open, "Contacts/PicOpen/", &item("pic.png", &data)),
+        uploaded(1, 0)
+    );
+    assert_eq!(
+        t.upload(&mut s, t.secure, "", &item("doc.pdf", &doc)),
+        uploaded(2, 0)
+    );
+    // Open storage: the file as it is, in the hosting folder, the base
+    // directory (`<file>/` by default) and the folder the client gave.
+    let base = containers::hosting_dir(&t.dir.join("Test.fmp12")).join("Test");
+    let on_disk = ok(std::fs::read(base.join("Contacts/PicOpen/pic.png")));
+    assert_eq!(on_disk, data);
+    let st = t.stored();
+    let x = st[&1].external().unwrap_or_else(|| panic!("not external"));
+    assert_eq!(
+        (x.storage, x.path().as_deref()),
+        (Storage::Open, Some("Contacts/PicOpen/pic.png"))
+    );
+    assert_eq!(x.size, data.len() as u64);
+    assert!(st[&1].streams.contains_key(b"file"));
+    // Secure storage: encrypted, under `Secure/`, readable with the key
+    // the store keeps.
+    let sec = &st[&2];
+    let x = sec.external().unwrap_or_else(|| panic!("not external"));
+    assert_eq!(
+        x.storage,
+        Storage::Secure {
+            fewer_folders: true
+        }
+    );
+    let files = fmp12::containers::secure_files(&base.join("Secure"));
+    let path = files
+        .get(&x.md5)
+        .unwrap_or_else(|| panic!("no secure file"));
+    assert_eq!(
+        sec.decrypt_secure(&ok(std::fs::read(path))),
+        Some(doc.clone())
+    );
+
+    // `VERIFY_CONTAINER`: 0 for data kept outside.
+    let mut st = Push::default();
+    st.key(&[t.tp()]).key(&[vec![1]]).u8(0);
+    assert_eq!(t.run(&mut s, 0x61, &st.done()), [0, 0]);
+
+    // `DOWNLOAD_FILE`: the file by folder (U+E000 after each component)
+    // and name, from an offset, at most `max` octets.
+    let get = |s: &mut Session, folder: &str, name: &str, from: u64, max: u32| {
+        let mut st = Push::default();
+        st.key(&[vec![1]])
+            .key(&[t.tp()])
+            .text("00")
+            .text(name)
+            .text(folder);
+        st.u64(from).u32(0).u32(max);
+        t.run(s, 0x5F, &st.done())
+    };
+    let mut want = data.clone();
+    want.extend((data.len() as u32).to_be_bytes());
+    want.extend([0, 0]);
+    assert_eq!(
+        get(
+            &mut s,
+            "Contacts\u{E000}PicOpen\u{E000}",
+            "pic.png",
+            0,
+            0x0f_fffa
+        ),
+        want
+    );
+    let r = get(&mut s, "Contacts\u{E000}PicOpen\u{E000}", "pic.png", 8, 10);
+    assert_eq!(r[..10], data[8..18]);
+    // A folder that leaves the base directory is refused.
+    assert_eq!(
+        get(&mut s, "..\u{E000}..\u{E000}", "Test.fmp12", 0, 100),
+        [0, 3]
+    );
+}
+
+#[test]
+fn safe_join_refuses_escapes() {
+    let b = std::path::Path::new("base");
+    assert!(containers::safe_join(b, "a/b/c.png").is_some());
+    for bad in ["../x", "a/../../x", "C:/x", "a\\..\\x"] {
+        assert_eq!(containers::safe_join(b, bad), None, "{bad}");
+    }
+}

@@ -83,7 +83,7 @@ fn forty_thousand_records() {
     let rec = vec![tp.clone(), vec![5], path_elem(far)];
     let want = fmp12::save::encode_text("Item 39999");
     match st.download(&rec) {
-        Found::Node(b) => assert!(b.windows(want.len()).any(|w| w == want)),
+        Found::Node(b, _) => assert!(b.windows(want.len()).any(|w| w == want)),
         x => panic!("{x:?}"),
     }
 

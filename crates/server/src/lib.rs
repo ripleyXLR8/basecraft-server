@@ -3,6 +3,7 @@
 
 pub mod auth;
 pub mod calc;
+pub mod containers;
 pub mod find;
 pub mod fm;
 pub mod hosting;
@@ -340,6 +341,7 @@ impl Connection {
                     a.command.len() - stack::HEADER_LEN
                 );
                 let peer = self.peer.to_string();
+                self.session.cap = a.reply_capacity as usize;
                 let reply = perform::perform(
                     &self.config.host,
                     &mut self.session,
