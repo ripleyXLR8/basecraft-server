@@ -156,7 +156,8 @@ FileMaker Server answered the records whose date has every component inside ever
 
 ## 5. Join step
 
-- Key 3 names a node whose value 1 is the predicate: per pair, u8 comparison (0 = equal), key of the target field (in the step's table), key of the source field. (confirmed for `=`)
+- Key 3 names a node whose values 1, 2, … are the predicate's pairs: u8 comparison, key of the target field (in the step's table), key of the source field. (confirmed for `=`; a two-pair `≥`/`≤` relationship came as values 1 and 2)
+- The comparison codes are the ones the file stores for the relationship: 0 `=`, 1 `≠`, 2 `<`, 3 `≤`, 4 `>`, 5 `≥`, 6 `×`, in the relationship's order, read as `source op target` when the source table is the relationship's left side. (confirmed for codes 5 and 3 sent by FileMaker Pro 26; the answer of FileMaker Server and the order when the relationship is walked from its right side to verify)
 - For a portal the source is `[2].[1]` with the keys of the current record: `[2].[1].[1].[source field]` holds the index keys as key-only values. (confirmed)
 - After a projection the source is the projected set: the host takes the source field's keys of those records. (confirmed by results)
 - The result is every record of the table whose target field has one of the keys, in the value index. (confirmed)
@@ -167,7 +168,9 @@ FileMaker Server answered the records whose date has every component inside ever
 
 An unstored calculation is evaluated per record with BaseCraft's formula engine (`calc.rs`, the same as for stored calculations, [schema.md](schema.md) §4.1), and its index is computed from the results. Kind 9 patterns are matched against the record values read in the file's date order.
 
-Not done: unstored calculations that read related fields, globals or summaries (they read as empty), kind 9 on timestamp fields, comparisons other than `=` in joins, time and timestamp fields without an index, and opcodes not seen.
+Joins with `≠`, `<`, `≤`, `>` and `≥` compare index keys (which sort as the values do) and scan the target index; `×` matches every record. Pairs on the same target field must hold for one key of that field, so `≥` and `≤` pairs make a range: FileMaker Pro 26 shows the same type-ahead portal rows on a local file.
+
+Not done: unstored calculations that read related fields, globals or summaries (they read as empty), kind 9 on timestamp fields, time and timestamp fields without an index, and opcodes not seen.
 
 ## 7. Replay against FileMaker Server's replies
 

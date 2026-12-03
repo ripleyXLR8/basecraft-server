@@ -906,6 +906,46 @@ mod tests {
     }
 
     #[test]
+    fn fmapp_for_all_users() {
+        let t = setup("fmapp-all");
+        let Ok(mut st) = t.host.files[0].store.lock() else {
+            panic!("store lock")
+        };
+        let sess = st
+            .security
+            .login("nofmapp", "test123")
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        assert!(!has_fmapp(&st, &sess));
+        let Some(id) = st
+            .security
+            .extended
+            .iter()
+            .find(|e| e.keyword == "fmapp")
+            .map(|e| e.id)
+        else {
+            panic!("no fmapp")
+        };
+        let at = |v: [u8; 2]| {
+            let k = vec![
+                vec![23],
+                vec![3],
+                vec![5],
+                fmp12::save::path_elem(id),
+                fmp12::save::path_elem(2),
+            ];
+            (k, Upload::Put(v.to_vec()))
+        };
+        // Key 02 = 01 00: every account has network access.
+        let (k, u) = at([1, 0]);
+        st.upload(&k, u).unwrap_or_else(|e| panic!("{e}"));
+        assert!(has_fmapp(&st, &sess));
+        // 01 01: only the listed sets.
+        let (k, u) = at([1, 1]);
+        st.upload(&k, u).unwrap_or_else(|e| panic!("{e}"));
+        assert!(!has_fmapp(&st, &sess));
+    }
+
+    #[test]
     fn open_login_download() {
         let t = setup("login");
         let mut s = Session::new(SALT);
