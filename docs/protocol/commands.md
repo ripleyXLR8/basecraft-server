@@ -131,8 +131,10 @@ See authentication.md §3.2. (confirmed)
 - Reply: the records' entries, then the u16 error 0. (confirmed)
 
 ### `0x56` QUERY
-- Request: a compiled query program (119 octets for "all records of the table", 134 with a find criterion). It holds the key of the table area, the field ids, and a 16-octet identifier constant over the session. (to verify: program encoding)
-- Reply: a small record-id set, for example 31 octets for 5 records, then u16 error 0. (confirmed)
+- Request, from the top: u8 `00`, `ff ff`, 16 zero octets, u32 length, a query program: steps under `[1]`, the client's inputs under `[2]`. A find is compiled by the client into index keys, key ranges and text patterns. (confirmed)
+- Reply: the program's node `[3]` (the steps' record-id sets), u32 length, 19 zero octets; u16 error 0, also when nothing matches. (confirmed)
+- Full layout, finder encoding and how the client combines requests, omit, constrain and extend: [find.md](find.md).
+- Sort, Show All and Show Omitted send no QUERY. (confirmed)
 
 ### `0x3C` LOCK
 - Request, from the top (confirmed for the shape):
@@ -206,7 +208,7 @@ FileMaker Pro 26.0.1 listed, opened, browsed, edited, extended and pruned a file
 | `0x5A` value | the key names a value of its parent node | 20 zero octets, `ff ff 00`, the value, u32 length, u8 1, u16 0 |
 | `0x5A` missing | | 20 zero octets, `ff ff`, 6 zero octets |
 | `0x5C` | the id list is a stream of record-id set items | `80`, per record a push of its id and its entries, then a pop; one more pop; u32 length, 21 zero octets |
-| `0x56` | `[1].[1]` key 5 names the table; criteria are index keys at depth 4 under `[2]` | `80 20 02 80`, a record-id set item, `40 40`; u32 length, 19 zero octets |
+| `0x56` | find, projection and join steps (find.md §2) | node `[3]` as a stream: `80`, per result `20 xx 80` + record-id set item + `40`, then `40`; u32 length, 19 zero octets. Byte-identical to FileMaker Server on 80 of 87 captured programs (find.md §7) |
 | `0x3C` | | an item lock that exists: the item's modification count (key 252) as a length-prefixed integer, u8 2, u16 0; missing item: `00 00 00`; other locks: `00 00` |
 | `0x0E`, `0x0D` | above `ff ff`: a u32 (`0x82`, `0x02`), then the key | |
 | `0x0E` | the stream is the whole record (every value, and key 252) | |

@@ -4,7 +4,7 @@ A server, written in Rust, that hosts FileMaker `.fmp12` files for several users
 
 **Not affiliated with Claris International Inc.** FileMaker is a trademark of Claris International Inc.
 
-> **Early work.** FileMaker Pro 26 can open a file hosted by basecraft-server, browse it, edit, create and delete records. Much is still missing (finds on the server, notifications, TLS). Follow the progress, milestone by milestone, in [docs/STATUS.md](docs/STATUS.md).
+> **Early work.** FileMaker Pro 26 can open a file hosted by basecraft-server, browse it, find records, edit, create and delete records. Much is still missing (notifications, TLS, scripts on the server). Follow the progress, milestone by milestone, in [docs/STATUS.md](docs/STATUS.md).
 
 ```
 basecraft-server --databases DIR [--bind IP] [--port 5003] [--name NAME]
@@ -17,8 +17,8 @@ Every `.fmp12` file at the top of `DIR` is hosted. Back up the folder first: com
 | Measure | Count |
 |---|---|
 | Documented | 14 of 35 milestones |
-| Implemented | 7 of 35 |
-| Verified with FileMaker Pro 26 | 10 of 35 |
+| Implemented | 8 of 35 |
+| Verified with FileMaker Pro 26 | 11 of 35 |
 
 The details, area by area, are in [docs/STATUS.md](docs/STATUS.md).
 

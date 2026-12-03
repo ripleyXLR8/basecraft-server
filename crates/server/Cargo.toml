@@ -10,6 +10,8 @@ basecraft-wire = { path = "../wire" }
 # BaseCraft's .fmp12 reader and writer (MIT), pinned.
 fmp12 = { git = "https://github.com/ripleyXLR8/basecraft", rev = "02a9b0ccc52f83fb184d4831fa0de9a5988d0928" }
 fmstore = { git = "https://github.com/ripleyXLR8/basecraft", rev = "02a9b0ccc52f83fb184d4831fa0de9a5988d0928" }
+# Number and date parsing for index keys (MIT), same pin; fmstore uses it.
+cal02 = { git = "https://github.com/ripleyXLR8/basecraft", rev = "02a9b0ccc52f83fb184d4831fa0de9a5988d0928" }
 hmac = "0.13.0"
 sha1 = "0.11.0"
 

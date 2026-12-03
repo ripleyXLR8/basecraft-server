@@ -203,4 +203,4 @@ New open questions:
 10. The field of the file's block 2 that holds the LOGIN `file_value` (authentication.md §3.2).
 11. The meaning of the `OPEN_FILE` reply's u64 and flags, and of the extra LOGIN reply octets.
 12. The entry encoding inside download replies, compared with the leaf records BaseCraft reads.
-13. The encoding of `QUERY` programs and of the `DOWNLOAD_LIST` id lists.
+13. The encoding of `QUERY` programs: answered for finds, portals and related finds in [find.md](find.md); date patterns with free components (finder kind 9) and the other step opcodes are still open. The `DOWNLOAD_LIST` id lists are record-id set items (commands.md §5).
