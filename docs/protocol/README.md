@@ -8,6 +8,7 @@ These pages describe the protocol that FileMaker Pro 26 uses to work with a file
 | [architecture.md](architecture.md) | server processes and ports, what data travels, sessions, locking, notifications |
 | [commands.md](commands.md) | per-opcode argument stacks and replies seen in a live session, and the order of commands for open → edit → commit |
 | [notifications.md](notifications.md) | two clients: record in use, change notifications, resumption after a lost connection |
+| [schema.md](schema.md) | schema edits: uploads, `UPDATE_TABLE`, structure steps of `QUERY`, cache checks, what the host changes itself |
 | [authentication.md](authentication.md) | how account names and passwords are protected on the wire, recovered by the host and checked against the file, with test vectors |
 | this page | the layers and the session sequence, step by step |
 

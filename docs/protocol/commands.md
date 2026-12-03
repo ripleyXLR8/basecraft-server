@@ -74,7 +74,8 @@ What the client sent, in order. "→ n" gives the reply size in octets.
 | Delete | `0x3C` LOCK on the record, then `0x46` COMMIT_RECORDS; `0x56` refreshes the found set |
 | Script workspace | `0x5A` `[23].[4]`, then `[17].[5].[1]` (the script) when it is run |
 | Run a script | no command beyond the downloads its steps need. Client-side steps run on the client (confirmed for Go to Layout, Show All Records, Go to Record) |
-| Schema change (a new script) | `0x56`, `0x3C` ×2, `0x52` HOST_TIMESTAMP, `0x3D` LOCK_UPGRADE, `0x0D` UPLOAD_TO_HOST, `0x3E` UNLOCK, then the same for the second entry |
+| Schema change | `0x3C` on `[8]` and the items, `0x0F`, `0x56` structure steps, `0x52` HOST_TIMESTAMP; on OK per item `0x3D` LOCK_UPGRADE, `0x0D` UPLOAD_TO_HOST, `0x3E` UNLOCK; `0x49` UPDATE_TABLE; `0x3E` on `[8]`. Details per edit in [schema.md](schema.md) |
+| Reopen with a cached structure | `0x4E`, `0x3F`, `0x5A [23].[1].[1]`, `0x50`, then `0x59` COMPARE_MOD_COUNTS instead of the structure downloads ([schema.md](schema.md) §3) |
 | Idle | `Tickle` after about 60 s |
 | Close the file | one `0x3E` UNLOCK, then the client resets the TCP connection. No `0x51` LOGOUT, no `Disconnect` (confirmed for "close the last window", which also quits) |
 
@@ -183,7 +184,10 @@ Same shape as LOCK, with lock type `00 09` and a u16 `00 0a` below it. Reply `00
 - Reply: 9 octets, `00 00 00 00 6c 00 00 00 01`. (to verify)
 
 ### `0x0D` UPLOAD_TO_HOST
-Writes structure entries. Seen when a script was created: the script's catalogue entries and its name. Same block shape as `0x0E`. Reply: the error-information block + `00`. (confirmed for the shape)
+Writes structure entries: removes a key, sets a value, or replaces a sub-tree. Layout and kinds in [schema.md](schema.md) §2. Reply: the error-information block + `00`. (confirmed)
+
+### `0x49` UPDATE_TABLE
+The table key; empty reply. The host carries out the pending field changes uploaded with the table's field catalogue ([schema.md](schema.md) §4). (confirmed)
 
 ### `0x52` HOST_TIMESTAMP
 - Request: an empty stack.
@@ -191,7 +195,7 @@ Writes structure entries. Seen when a script was created: the script's catalogue
 
 ## 4. Not seen in this session
 
-- `0x51` LOGOUT, `0x41` KILL_ALL_LOCKS, `0x59` COMPARE_MOD_COUNTS, `0x54`, `0x53`, `0x66`.
+- `0x51` LOGOUT, `0x41` KILL_ALL_LOCKS, `0x54`, `0x53`, `0x66`. (`0x59` COMPARE_MOD_COUNTS: see [schema.md](schema.md) §3.)
 - `Reconnect`.
 - Host→client calls: with one client there was nothing to notify. With two clients the host calls `Notify` on the client's own connection ([notifications.md](notifications.md)). (confirmed)
 - Back-channel messages in `Perform` and `Tickle` replies: always `FE` + CPU + filler, also with two clients.
@@ -207,12 +211,15 @@ FileMaker Pro 26.0.1 listed, opened, browsed, edited, extended and pruned a file
 | `0x4E` | | `open_value` may be any u32 and the u64 any value: FileMaker Pro derives the LOGIN key from what the host sends |
 | `0x50` success | | the octet after `01` is the privilege set id + 1 (2 for set 1, 3 for set 2) |
 | `0x5A` node | | the entries under the key as one stream (the node's marker `80` first, then the entries with pushes and pops relative to the key, then one pop), u32 length, 21 zero octets, u8 2, u16 0 |
-| `0x5A` value | the key names a value of its parent node | 20 zero octets, `ff ff 00`, the value, u32 length, u8 1, u16 0 |
+| `0x5A` value | the key names a value of its parent node | 20 zero octets, `ff ff 00`, the value, **u16** length, u8 1, u16 0 (a u32 length made FileMaker Pro loop on the download) |
+| `0x0F` | as `0x5A` | as `0x5A` without the final u16 error |
 | `0x5A` missing | | 20 zero octets, `ff ff`, 6 zero octets |
 | `0x5C` | the id list is a stream of record-id set items | `80`, per record a push of its id and its entries, then a pop; one more pop; u32 length, 21 zero octets |
 | `0x56` | find, projection and join steps (find.md §2) | node `[3]` as a stream: `80`, per result `20 xx 80` + record-id set item + `40`, then `40`; u32 length, 19 zero octets. Byte-identical to FileMaker Server on 80 of 87 captured programs (find.md §7) |
 | `0x3C` | | an item lock that exists: the item's modification count (key 252) as a length-prefixed integer, u8 2, u16 0; missing item: `00 00 00`; other locks: `00 00` |
-| `0x0E`, `0x0D` | above `ff ff`: a u32 (`0x82`, `0x02`), then the key | |
+| `0x0E`, `0x0D`, `0x5B` | above `ff ff`: an empty second key, a u16-length value and u8 kind (`0x82`, `0x02`: replace a sub-tree), then the key ([schema.md](schema.md) §2) | `0x5B`: the `0x0D` reply and `00 00` |
+| `0x49` | the table key | empty |
+| `0x59` | u8 0 and the cached counts as a stream, u32 file id on top | the counts that changed, as a stream; u32 length, 19 zero octets |
 | `0x0E` | the stream is the whole record (every value, and key 252) | |
 | `0x46` | `[T].[5]` key R = `01` for a new record, `03` for a deleted one; `[T].[5].[R]` holding the set of changed fields for an edit | |
 | `0x48` | the key under the table key: the serial field's id (to verify: it equalled the new record's id in both sessions) | u32 0, `text` the serial value |

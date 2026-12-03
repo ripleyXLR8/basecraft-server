@@ -22,6 +22,11 @@ pub type Index = BTreeMap<(u8, Vec<u8>), Ids>;
 const FIND: u8 = 0x0A;
 const PROJECT: u8 = 0x0B;
 const JOIN: u8 = 0x0C;
+/// Structure steps (schema.md §5).
+const INSERT: u8 = 0x28;
+const EXISTS: u8 = 0x29;
+const VALUE: u8 = 0x2A;
+const ALLOCATE: u8 = 0x2B;
 
 /// The key of the records whose value is empty.
 const EMPTY: [u8; 1] = [0x01];
@@ -30,8 +35,16 @@ const EMPTY: [u8; 1] = [0x01];
 /// reply stream: node `[3]`, where the steps write their results.
 pub fn run(st: &mut Store, program: &[Entry]) -> Vec<u8> {
     let mut out: BTreeMap<Key, (Vec<u8>, Ids)> = BTreeMap::new();
+    // Results of structure steps: key 0 of a node of `[3]`.
+    let mut vals: Vec<Entry> = Vec::new();
     for (n, step) in steps(program) {
         let path = |k: u32| step.get(&k).map(|v| store::components(v));
+        if let Some(op @ (INSERT | EXISTS | VALUE | ALLOCATE)) =
+            step.get(&0).and_then(|v| v.first().copied())
+        {
+            structure(st, program, op, &step, &mut vals);
+            continue;
+        }
         let table = step
             .get(&5)
             .and_then(|v| store::components(v).into_iter().next())
@@ -77,6 +90,7 @@ pub fn run(st: &mut Store, program: &[Entry]) -> Vec<u8> {
         path: vec![vec![3]],
         item: vec![0x80],
     }];
+    es.extend(vals);
     for (p, (_, ids)) in out.iter().filter(|(p, _)| p.len() > 1 && p[0] == [3]) {
         es.push(Entry {
             path: p.clone(),
@@ -89,7 +103,79 @@ pub fn run(st: &mut Store, program: &[Entry]) -> Vec<u8> {
             });
         }
     }
+    fmp12::write::sort(&mut es);
     store::stream(es.iter(), 1)
+}
+
+/// A structure step (schema.md §5): `0x2A` reads a value (key 1: the
+/// node's path, then the value key), `0x29` tells whether a node exists
+/// (key 1), `0x2B` allocates a catalogue id (key 10: the catalogue C, a
+/// length-prefixed integer; `[C].[1]` key 0 is the last id used; keys 13
+/// and 14: where the new id and the catalogue's modification count + 1
+/// go), `0x28` copies the program's node at key 1 into the file at key 2.
+/// A result is key 0 of its destination node.
+fn structure(
+    st: &mut Store,
+    program: &[Entry],
+    op: u8,
+    step: &BTreeMap<u32, Vec<u8>>,
+    vals: &mut Vec<Entry>,
+) {
+    let path = |k: u32| step.get(&k).map(|v| store::components(v));
+    let mut put = |dest: Option<Key>, data: Vec<u8>| {
+        let Some(dest) = dest else { return };
+        vals.push(Entry {
+            path: dest.clone(),
+            item: vec![0x80],
+        });
+        if !data.is_empty() {
+            vals.push(Entry {
+                path: dest,
+                item: fmp12::write::encode(&fmp12::write::Item::Kv { key: 0, data }),
+            });
+        }
+    };
+    let int = fmp12::save::len_int;
+    match op {
+        VALUE => {
+            let v = path(1).and_then(|p| {
+                let (last, node) = p.split_last()?;
+                st.value(node, fmp12::path_int(last)?)
+            });
+            put(path(2), v.unwrap_or_default());
+        }
+        EXISTS => {
+            let found = path(1).is_some_and(|p| st.entries.iter().any(|e| e.path.starts_with(&p)));
+            put(path(2), int(u64::from(found)));
+        }
+        ALLOCATE => {
+            let Some(c) = step.get(&10).and_then(|v| fmp12::save::read_len_int(v)) else {
+                return;
+            };
+            let catalogue = vec![fmp12::save::path_elem(c as u32), vec![1]];
+            let id = st.next_id(&catalogue);
+            let count = st.len_int(&catalogue, 252) + 1;
+            eprintln!("  query: new id {id} in catalogue {c}");
+            put(path(13), int(id.into()));
+            put(path(14), int(count));
+        }
+        _ => {
+            let (Some(src), Some(dest)) = (path(1), path(2)) else {
+                return;
+            };
+            let content: Vec<Entry> = program
+                .iter()
+                .filter(|e| e.path.len() > src.len() && e.path.starts_with(&src))
+                .map(|e| Entry {
+                    path: [&dest[..], &e.path[src.len()..]].concat(),
+                    item: e.item.clone(),
+                })
+                .collect();
+            if let Err(e) = st.insert(&dest, content) {
+                eprintln!("  query insert into {}: {e}", crate::stack::show(&dest));
+            }
+        }
+    }
 }
 
 /// The steps `[1].[n]` in order, each as key → value.
