@@ -47,7 +47,7 @@ fn write(path: &Path) -> Fixture {
     let mut indexed = FieldSpec::new("City", DataType::Text);
     indexed.storage.indexing = fmp12::schema::Indexing::All;
     let city = ok(ed.add_field(table, &indexed));
-    let file = ok(fmp12::File::from_bytes(ed.finish()));
+    let file = ok(ed.finish().and_then(fmp12::File::from_bytes));
 
     let rows = [
         ("1", "Ada", "London"),

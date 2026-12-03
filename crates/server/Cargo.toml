@@ -8,15 +8,15 @@ repository.workspace = true
 [dependencies]
 basecraft-wire = { path = "../wire" }
 # BaseCraft's .fmp12 reader and writer (MIT), pinned.
-fmp12 = { git = "https://github.com/ripleyXLR8/basecraft", rev = "02a9b0ccc52f83fb184d4831fa0de9a5988d0928" }
-fmstore = { git = "https://github.com/ripleyXLR8/basecraft", rev = "02a9b0ccc52f83fb184d4831fa0de9a5988d0928" }
+fmp12 = { git = "https://github.com/ripleyXLR8/basecraft", rev = "41a5eceda4f3e1112a114939ff0ea19eda61103d" }
+fmstore = { git = "https://github.com/ripleyXLR8/basecraft", rev = "41a5eceda4f3e1112a114939ff0ea19eda61103d" }
 # Number and date parsing for index keys (MIT), same pin; fmstore uses it.
-cal02 = { git = "https://github.com/ripleyXLR8/basecraft", rev = "02a9b0ccc52f83fb184d4831fa0de9a5988d0928" }
+cal02 = { git = "https://github.com/ripleyXLR8/basecraft", rev = "41a5eceda4f3e1112a114939ff0ea19eda61103d" }
 # Formula decoding and evaluation for calculation fields (MIT), same pin.
-fmformula = { git = "https://github.com/ripleyXLR8/basecraft", rev = "02a9b0ccc52f83fb184d4831fa0de9a5988d0928" }
-cal01 = { git = "https://github.com/ripleyXLR8/basecraft", rev = "02a9b0ccc52f83fb184d4831fa0de9a5988d0928" }
-cal15 = { git = "https://github.com/ripleyXLR8/basecraft", rev = "02a9b0ccc52f83fb184d4831fa0de9a5988d0928" }
-fmlocale = { git = "https://github.com/ripleyXLR8/basecraft", rev = "02a9b0ccc52f83fb184d4831fa0de9a5988d0928" }
+fmformula = { git = "https://github.com/ripleyXLR8/basecraft", rev = "41a5eceda4f3e1112a114939ff0ea19eda61103d" }
+cal01 = { git = "https://github.com/ripleyXLR8/basecraft", rev = "41a5eceda4f3e1112a114939ff0ea19eda61103d" }
+cal15 = { git = "https://github.com/ripleyXLR8/basecraft", rev = "41a5eceda4f3e1112a114939ff0ea19eda61103d" }
+fmlocale = { git = "https://github.com/ripleyXLR8/basecraft", rev = "41a5eceda4f3e1112a114939ff0ea19eda61103d" }
 hmac = "0.13.0"
 sha1 = "0.11.0"
 # TLS on port 5003 (NET-14): pure Rust, ring provider, no OpenSSL.

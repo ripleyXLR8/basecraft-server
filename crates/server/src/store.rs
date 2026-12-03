@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use fmp12::Chunk;
+use fmp12::save::{key_int, path_elem};
 use fmp12::security::Security;
 use fmp12::write::{self, Entry, Item};
 
@@ -157,7 +158,7 @@ impl Store {
             e.path.starts_with(base)
                 && match e.path.get(base.len()) {
                     None => e.item == [0x80],
-                    Some(c) => fmp12::path_int(c).is_some_and(|r| ids.contains(&r)),
+                    Some(c) => key_int(c).is_some_and(|r| ids.contains(&r)),
                 }
         });
         stream(es, base.len())
@@ -285,7 +286,14 @@ impl Store {
 
     /// A new record id for `table` (`[T]` key 0 is the last one used).
     pub fn new_record_id(&mut self, table: &[u8]) -> u32 {
-        self.next_id(&[table.to_vec()])
+        let node = vec![table.to_vec()];
+        let stored = self
+            .value(&node, 0)
+            .and_then(|v| fmp12::save::read_counter(&v))
+            .unwrap_or(0);
+        let a = self.allocated.entry(node).or_insert(0);
+        *a = (*a).max(stored) + 1;
+        *a
     }
 
     /// A new id after the last one used, key 0 of `node`; never handed
@@ -336,11 +344,18 @@ impl Store {
             vec![5],
             fmp12::save::path_elem(field),
         ];
+        // One item changes: written in place, else by a full rewrite.
+        let item = kv(&path, 12, fmp12::save::encode_text(&next));
+        if let Some((k, v)) = entry_item(&item) {
+            let mut bytes = self.file.bytes().to_vec();
+            let layout = fmstore::update::Layout::default();
+            match fmstore::update::put(&mut bytes, k, v, layout) {
+                Ok(_) => return self.save(bytes).map(|()| value),
+                Err(e) => eprintln!("  serial in place not possible ({e}): full rewrite"),
+            }
+        }
         let mut entries = self.entries.clone();
-        let item = write::encode(&Item::Kv {
-            key: 12,
-            data: fmp12::save::encode_text(&next),
-        });
+        let item = item.item;
         let is12 = |e: &Entry| {
             e.path == path
                 && matches!(
@@ -519,7 +534,7 @@ impl Store {
                 && let Some(values) = self.stored_calc(id, f)
             {
                 for r in &records {
-                    let Some(v) = fmp12::path_int(&r[2]).and_then(|i| values.get(&i)) else {
+                    let Some(v) = key_int(&r[2]).and_then(|i| values.get(&i)) else {
                         continue;
                     };
                     remove_values(&mut entries, r, f);
@@ -563,23 +578,132 @@ impl Store {
     /// Applies a commit: each changed record's sub-tree is replaced by its
     /// uploaded entries (absolute paths) or removed, then the record-id
     /// set, the last record id and the table's change counter follow, and
-    /// the table's indexes are rebuilt.
+    /// the table's indexes. Written in place (only the leaves that change,
+    /// the edited records' index keys), else by a full rewrite.
     pub fn commit(&mut self, uploads: &[Entry], changes: &[Change]) -> Result<()> {
+        if !self.writable {
+            return Err("file not writable: a rewrite would lose unreached data".into());
+        }
+        if let Some(c) = changes.iter().find(|c| {
+            let rec = [c.table.clone(), vec![5], path_elem(c.record)];
+            !c.delete && !uploads.iter().any(|e| e.path.starts_with(&rec))
+        }) {
+            return Err(format!("record {} was not uploaded", c.record));
+        }
+        match self.commit_in_place(uploads, changes) {
+            Ok(bytes) => self.save(bytes),
+            Err(e) => {
+                eprintln!("  commit in place not possible ({e}): full rewrite");
+                self.commit_rewrite(uploads, changes)
+            }
+        }
+    }
+
+    /// The commit's file, written in place: the changed leaf items only
+    /// (`fmstore::update::apply`), the record-id set edited entry by entry
+    /// (`fmstore::postings`), the indexes updated for the changed records
+    /// (`fmstore::index::update_indexes`).
+    fn commit_in_place(&self, uploads: &[Entry], changes: &[Change]) -> Result<Vec<u8>> {
+        use fmstore::postings as ps;
+        use fmstore::tree::{ItemKey, lookup, scan_under};
+        let b = self.file.bytes();
+        let e = |e: &dyn std::fmt::Display| e.to_string();
+        let mut ch = fmstore::update::Changes::new();
+        let put = |en: &Entry, ch: &mut fmstore::update::Changes| -> Result<()> {
+            let (k, v) = entry_item(en).ok_or("an uploaded item is not a leaf item")?;
+            ch.insert(k, Some(v));
+            Ok(())
+        };
+        let mut by_table: BTreeMap<&[u8], BTreeMap<u32, bool>> = BTreeMap::new();
+        for c in changes {
+            by_table
+                .entry(&c.table)
+                .or_default()
+                .insert(c.record, c.delete);
+        }
+        let mut edited = Vec::new();
+        for (t, recs) in by_table {
+            let id = key_int(t).ok_or("bad table key")?;
+            let p13 = vec![t.to_vec(), vec![13]];
+            let old = fmp12::save::read_record_set(b, &p13)
+                .map_err(|x| e(&x))?
+                .filter(ps::is_valid)
+                .ok_or("record-id set not in pieces")?;
+            let mut set = old.clone();
+            for (&r, &delete) in &recs {
+                let rec = vec![t.to_vec(), vec![5], path_elem(r)];
+                let items = scan_under(b, &rec).map_err(|x| e(&x))?;
+                if !items.is_empty() != ps::set_ids(&old).contains(&r) {
+                    return Err(format!("record {r} spelled otherwise"));
+                }
+                for (k, _) in items {
+                    ch.insert(k, None);
+                }
+                if delete {
+                    ps::remove_id(&mut set, r);
+                    continue;
+                }
+                for x in uploads.iter().filter(|x| x.path.starts_with(&rec)) {
+                    put(x, &mut ch)?;
+                }
+                ps::add_id(&mut set, r);
+            }
+            // The record-id set: only the entries that change.
+            if set != old {
+                let (was, now) = (ps::set_items(&old), ps::set_items(&set));
+                for (k, _) in &was {
+                    if !now.iter().any(|(n, _)| n == k) {
+                        ch.insert(
+                            ItemKey::value([&p13[..], std::slice::from_ref(k)].concat()),
+                            None,
+                        );
+                    }
+                }
+                for (k, v) in now.into_iter().filter(|x| !was.contains(x)) {
+                    ch.insert(ItemKey::value([&p13[..], &[k]].concat()), Some(v));
+                }
+            }
+            for p in [vec![t.to_vec()], vec![t.to_vec(), vec![5]], p13] {
+                ch.insert(ItemKey::marker(p), Some(Vec::new()));
+            }
+            let tp = vec![t.to_vec()];
+            let last = lookup(b, &tp, &[0]).map_err(|x| e(&x))?;
+            let last = last
+                .and_then(|v| fmp12::save::read_counter(&v))
+                .unwrap_or(0);
+            let top = ps::set_ids(&set).last().copied().unwrap_or(0);
+            put(
+                &kv(&tp, 0, fmp12::save::counter_value(last.max(top))),
+                &mut ch,
+            )?;
+            let cp = vec![vec![3], vec![16], vec![5], t.to_vec()];
+            if let Some(v) = lookup(b, &cp, &[251]).map_err(|x| e(&x))?
+                && let Ok(v) = <[u8; 4]>::try_from(v)
+            {
+                let n = u32::from_be_bytes(v).wrapping_add(1);
+                put(&kv(&cp, 251, n.to_be_bytes().to_vec()), &mut ch)?;
+            }
+            edited.push((id, recs.into_keys().collect::<BTreeSet<u32>>()));
+        }
+        let mut out = b.to_vec();
+        let layout = fmstore::update::Layout::default();
+        fmstore::update::apply(&mut out, &ch, layout).map_err(|x| e(&x))?;
+        for (t, recs) in edited {
+            fmstore::index::update_indexes(&mut out, t, &recs, layout)
+                .map_err(|x| format!("index of table {t}: {x:?}"))?;
+        }
+        Ok(out)
+    }
+
+    /// [`Store::commit`] by a full rewrite of the file.
+    fn commit_rewrite(&mut self, uploads: &[Entry], changes: &[Change]) -> Result<()> {
         let mut entries = self.entries.clone();
         let mut touched: BTreeSet<Vec<u8>> = BTreeSet::new();
         for c in changes {
-            let rec = vec![c.table.clone(), vec![5], fmp12::save::path_elem(c.record)];
+            let rec = vec![c.table.clone(), vec![5], path_elem(c.record)];
             entries.retain(|e| !e.path.starts_with(&rec));
             if !c.delete {
-                let new: Vec<Entry> = uploads
-                    .iter()
-                    .filter(|e| e.path.starts_with(&rec))
-                    .cloned()
-                    .collect();
-                if new.is_empty() {
-                    return Err(format!("record {} was not uploaded", c.record));
-                }
-                entries.extend(new);
+                entries.extend(uploads.iter().filter(|e| e.path.starts_with(&rec)).cloned());
             }
             touched.insert(c.table.clone());
         }
@@ -590,25 +714,21 @@ impl Store {
                 .filter(|e| {
                     e.path.len() == 3 && e.path[0] == *t && e.path[1] == [5] && e.item == [0x80]
                 })
-                .filter_map(|e| fmp12::path_int(&e.path[2]))
+                .filter_map(|e| key_int(&e.path[2]))
                 .collect();
             let p13 = vec![t.clone(), vec![13]];
-            entries.retain(|e| e.path != p13 || e.item == [0x80]);
-            if !entries.iter().any(|e| e.path == p13) {
-                entries.push(Entry {
-                    path: p13.clone(),
-                    item: vec![0x80],
-                });
-            }
-            if let Some(item) = fmp12::save::id_set(&ids) {
-                entries.push(Entry { path: p13, item });
-            }
+            let old =
+                fmp12::save::read_record_set(self.file.bytes(), &p13).map_err(|e| e.to_string())?;
+            let set = fmstore::postings::edit_set(old, &ids);
+            entries.retain(|e| e.path != p13);
+            entries.push(mark(&p13));
+            entries.extend(fmp12::save::id_set_entries(&p13, &set).map_err(|e| e.to_string())?);
             let last = self
                 .value(&tp, 0)
-                .and_then(|v| fmp12::save::read_len_int(&v))
+                .and_then(|v| fmp12::save::read_counter(&v))
                 .unwrap_or(0)
-                .max(ids.last().copied().unwrap_or(0).into());
-            set_kv(&mut entries, &tp, 0, fmp12::save::len_int(last));
+                .max(ids.last().copied().unwrap_or(0));
+            set_kv(&mut entries, &tp, 0, fmp12::save::counter_value(last));
             let cp = vec![vec![3], vec![16], vec![5], t.clone()];
             if let Some(v) = self
                 .value(&cp, 251)
@@ -618,7 +738,7 @@ impl Store {
                 set_kv(&mut entries, &cp, 251, n.to_be_bytes().to_vec());
             }
         }
-        let tables: Vec<u32> = touched.iter().filter_map(|t| fmp12::path_int(t)).collect();
+        let tables: Vec<u32> = touched.iter().filter_map(|t| key_int(t)).collect();
         self.rewrite(entries, &tables)
     }
 
@@ -630,10 +750,19 @@ impl Store {
         }
         write::sort(&mut entries);
         let header = &self.file.bytes()[..fmp12::SECTOR];
-        let mut bytes = write::build(header, &entries);
+        let mut bytes = write::build(header, &entries).map_err(|e| e.to_string())?;
         for &t in tables {
             fmstore::index::rebuild_indexes(&mut bytes, t, fmstore::update::Layout::default())
                 .map_err(|e| format!("index of table {t}: {e:?}"))?;
+        }
+        self.save(bytes)
+    }
+
+    /// Checks the new file, replaces the one on disk atomically (a copy
+    /// written beside it, then renamed over it) and reloads.
+    fn save(&mut self, bytes: Vec<u8>) -> Result<()> {
+        if !self.writable {
+            return Err("file not writable: it holds leaves the index does not reach".into());
         }
         let file = fmp12::File::from_bytes(bytes).map_err(|e| e.to_string())?;
         if file.unreached_leaves() != 0 {
@@ -649,6 +778,8 @@ impl Store {
         };
         write_all().map_err(|e| format!("{}: {e}", self.path.display()))?;
         self.file = file;
+        // ponytail: every entry is read again (about 0.1 s for 40 000
+        // records in release); update the changed entries only if it shows.
         self.reload()
     }
 }
@@ -709,12 +840,58 @@ fn set_kv(entries: &mut Vec<Entry>, path: &[Vec<u8>], key: u32, data: Vec<u8>) {
     });
 }
 
+/// The record ids of a set written as `items` (a table's `[T].[13]`, an
+/// index key, a found set): single ids and bitmap pieces (REC-01 v1.2).
+pub fn ids_in<'a>(items: impl IntoIterator<Item = &'a [u8]>) -> BTreeSet<u32> {
+    use fmstore::stream::Event;
+    let values: Vec<(Vec<u8>, Vec<u8>)> = items
+        .into_iter()
+        .flat_map(|b| fmstore::stream::decode(b).unwrap_or_default())
+        .filter_map(|i| match i.event {
+            Event::Value { key, value, .. } => Some((key, value)),
+            _ => None,
+        })
+        .collect();
+    fmstore::postings::parse_set(values.iter().map(|(k, v)| (k, v)))
+        .map(|s| fmstore::postings::set_ids(&s))
+        .unwrap_or_default()
+}
+
+/// The entries of the record-id set `ids` at `path`, laid out afresh.
+pub fn id_set_entries(path: &[Vec<u8>], ids: &BTreeSet<u32>) -> Vec<Entry> {
+    fmp12::save::id_set_entries(path, &fmstore::postings::grid_set(ids)).unwrap_or_default()
+}
+
 /// The union of the record-id sets held by `es`.
 fn id_sets<'a>(es: impl Iterator<Item = &'a Entry>) -> BTreeSet<u32> {
-    es.filter_map(|e| fmp12::chunk::parse(&e.item).ok())
-        .flatten()
-        .flat_map(|c| fmp12::save::read_id_set(&c))
-        .collect()
+    ids_in(es.map(|e| e.item.as_slice()))
+}
+
+/// Value `key` of the node at `path`, as an entry.
+fn kv(path: &[Vec<u8>], key: u32, data: Vec<u8>) -> Entry {
+    Entry {
+        path: path.to_vec(),
+        item: write::encode(&Item::Kv { key, data }),
+    }
+}
+
+/// The leaf item an entry holds: a marker, or one value.
+fn entry_item(e: &Entry) -> Option<(fmstore::tree::ItemKey, Vec<u8>)> {
+    use fmstore::stream::Event;
+    use fmstore::tree::ItemKey;
+    if e.item == [0x80] {
+        return Some((ItemKey::marker(e.path.clone()), Vec::new()));
+    }
+    match fmstore::stream::decode(&e.item).ok()?.as_slice() {
+        [i] => match &i.event {
+            Event::Value { key, value, .. } => Some((
+                ItemKey::value([&e.path[..], std::slice::from_ref(key)].concat()),
+                value.clone(),
+            )),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// Path components spelled as `len bytes` pairs (no total).

@@ -260,7 +260,12 @@ fn open_edit_commit_over_loopback() {
     let mut b = vec![
         0x80, 0x28, tp[0], tp[1], 0x80, 0x20, 0x05, 0x80, 0x20, 0x03, 0x80,
     ];
-    b.extend(fmp12::save::id_set(&[fx.city].into()).unwrap_or_default());
+    b.extend(
+        basecraft_server::store::id_set_entries(&[], &[fx.city].into())
+            .into_iter()
+            .flat_map(|e| e.item)
+            .collect::<Vec<u8>>(),
+    );
     b.extend([0x40, 0x40, 0x40, 0x40]);
     let mut st = Push::default();
     st.data(&b).raw(&[0; 16]).u16(0xffff).u16(1).u32(1);
@@ -389,7 +394,12 @@ fn two_clients_lock_notify_resume() {
     let mut d = vec![
         0x80, 0x28, tp[0], tp[1], 0x80, 0x20, 0x05, 0x80, 0x20, 0x02, 0x80,
     ];
-    d.extend(fmp12::save::id_set(&[fx.city].into()).unwrap_or_default());
+    d.extend(
+        basecraft_server::store::id_set_entries(&[], &[fx.city].into())
+            .into_iter()
+            .flat_map(|e| e.item)
+            .collect::<Vec<u8>>(),
+    );
     d.extend([0x40, 0x40, 0x40, 0x40]);
     let mut st = Push::default();
     st.data(&d).raw(&[0; 16]).u16(0xffff).u16(1).u32(1);
@@ -486,7 +496,7 @@ fn schema_edit_over_loopback() {
     ))));
     let spec = fmp12::schema_edit::FieldSpec::new("Note", fmp12::schema::DataType::Text);
     let note = ok(ed.add_field(fx.table, &spec));
-    let edited = ok(fmp12::File::from_bytes(ed.finish()));
+    let edited = ok(ed.finish().and_then(fmp12::File::from_bytes));
     let es: Vec<_> = ok(fmp12::write::entries(&edited))
         .into_iter()
         .filter(|e| e.path.starts_with(&catalogue))

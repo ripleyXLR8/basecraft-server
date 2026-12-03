@@ -202,7 +202,7 @@ pub(crate) mod sample {
             stored: false,
         };
         let len = ok(ed.add_field(table, &l));
-        let file = ok(fmp12::File::from_bytes(ed.finish()));
+        let file = ok(ed.finish().and_then(fmp12::File::from_bytes));
         // A new BaseCraft file reads dates day first.
         let rows = [
             ("Ada", "10/12/1815"),
