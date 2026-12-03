@@ -7,12 +7,12 @@ Last updated: 2026-12-03.
 | Measure | Count |
 |---|---|
 | Documented | 14 of 35 milestones |
-| Implemented | 8 of 35 |
+| Implemented | 7 of 35 |
 | Verified with FileMaker Pro 26 | 11 of 35 |
 
 ```
 Documented   ▓▓▓▓▓▓▓░░░░░░░░░░░░░  14/35
-Implemented  ▓▓▓▓▓░░░░░░░░░░░░░░░  8/35
+Implemented  ▓▓▓▓░░░░░░░░░░░░░░░░  7/35
 Verified     ▓▓▓▓▓▓░░░░░░░░░░░░░░  11/35
 ```
 
