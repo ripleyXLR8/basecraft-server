@@ -112,6 +112,11 @@ impl Store {
         Ok(())
     }
 
+    /// The file's formats as one of BaseCraft's locales.
+    pub fn locale(&self) -> &'static fmlocale::LocaleElements {
+        crate::calc::locale(&self.file)
+    }
+
     pub fn file_size(&self) -> u64 {
         self.file.bytes().len() as u64
     }
@@ -200,26 +205,27 @@ impl Store {
         &self.indexes[&k]
     }
 
-    /// Each record's stored value of `field` of `table` (repetition 1),
-    /// with the field's type and index language. An unstored calculation
-    /// has no stored value.
+    /// Each record's value of `field` of `table` (repetition 1), with the
+    /// field's type and index language: the stored value, or the formula's
+    /// result for an unstored calculation.
     pub fn values(&self, table: &[u8], field: u32) -> Option<Values> {
         let t = fmp12::path_int(table)?;
         let tables = fmp12::schema::tables(&self.file).ok()?;
         let tbl = tables.iter().find(|x| x.id == t)?;
         let def = tbl.fields.get(&field)?;
-        if def.kind() == fmp12::schema::FieldKind::Calculated && !def.stored() {
-            eprintln!("  field {field}: an unstored calculation, not evaluated");
-        }
         let lang = u16::try_from(def.language())
             .ok()
             .and_then(fmstore::index::Lang::from_w3)
             .unwrap_or(fmstore::index::Lang::English);
-        let out = fmp12::schema::records(&self.file, tbl)
-            .ok()?
-            .into_iter()
-            .map(|(id, mut rec)| (id, rec.remove(&field).unwrap_or_default()))
-            .collect();
+        let out = if def.kind() == fmp12::schema::FieldKind::Calculated && !def.stored() {
+            crate::calc::values(&self.file, t, field)?
+        } else {
+            fmp12::schema::records(&self.file, tbl)
+                .ok()?
+                .into_iter()
+                .map(|(id, mut rec)| (id, rec.remove(&field).unwrap_or_default()))
+                .collect()
+        };
         Some((def.data_type(), lang, out))
     }
 
