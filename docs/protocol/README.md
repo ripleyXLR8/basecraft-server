@@ -1,0 +1,196 @@
+# FileMaker hosting protocol (port 5003): overview
+
+These pages describe the protocol that FileMaker Pro 26 uses to work with a file hosted by FileMaker Server 26. The goal is to let `basecraft-server` interoperate with unmodified FileMaker Pro clients.
+
+| Page | Content |
+|---|---|
+| [interfaces.md](interfaces.md) | the remote interface, the marshalling of each operation, the command frame inside `Perform`, the opcode table |
+| [architecture.md](architecture.md) | server processes and ports, what data travels, sessions, locking, notifications |
+| this page | the layers and the session sequence, step by step |
+
+Tags used everywhere:
+- **(confirmed)**: the fact is certain.
+- **(to verify)**: an inference that still needs a live capture.
+
+Prior capture-based specs NET-01 (transport), NET-02 (handshake), NET-04 (authentication) and HOST-01 (file lifecycle) remain the reference for byte-level test vectors. These pages extend and in places correct them.
+
+## 1. The protocol in one paragraph
+
+The transport is **plain CORBA**: GIOP 1.2 over TCP port 5003, CDR-encoded, optionally inside TLS.
+- The host exposes **one object**, repository id `IDL:RCFMP12:1.0`, at a fixed 23-octet object key.
+- The client exposes the same interface on its own port 5003, for call-backs.
+- Only six operations exist: `Connect`, `Tickle`, `Disconnect`, `Perform`, `Notify` and `Reconnect`.
+- Almost all of the work goes through `Perform`. It carries an opaque octet sequence: a 20-octet big-endian header (opcode, task, transaction, session, file, idle time) followed by a **last-in-first-out argument stack**.
+- The opcodes are commands of the shared database engine: open a file, log in, download or upload entries of the file's internal B-tree, lock, commit, find, and so on.
+- Each `Perform` reply also returns a small **back channel** block, which the host uses to push pending messages.
+- Change and lock-conflict notifications travel on a separate connection that the host opens back to the client.
+
+(confirmed)
+
+## 2. Session sequence
+
+Each step lists the operations involved, then what is known about the payload.
+
+### 2.1 Connect and handshake
+
+1. **TCP and TLS.** The client first tries TLS on 5003. If the host is not configured for TLS, the host closes the connection and the client reconnects in clear (NET-01 B-18). (confirmed)
+2. **Interface check.**
+   - `_is_a("IDL:RCFMP12:1.0")`: the host must answer TRUE. (confirmed)
+   - The host must also answer `LocateRequest` for the key with OBJECT_HERE. (confirmed)
+3. **`Connect`**, with these arguments:
+   - the client's callback object reference (an IOR listing all of its addresses, port 5003);
+   - two empty strings;
+   - the client identification block (NET-02 B-2b).
+   The reply carries:
+   - the 32-bit **connection id**;
+   - the server identification block;
+   - an empty string.
+   (confirmed)
+4. **First `Connect` undone.** Without TLS, the client immediately sends `Disconnect(id)`, warns the user that the link is unencrypted, then sends a second, identical `Connect` on the same TCP connection. The host must accept this. (confirmed)
+5. **Callback connection.**
+   - About half a second later, the host opens its own TCP connection to the client, at the address given in the IOR.
+   - It sends a `LocateRequest`, then `Perform` calls carrying host→client commands. Those calls carry the CodeSets and BiDir service contexts (NET-01 B-24).
+   - (confirmed)
+   - Whether a server may skip the callback entirely is (to verify). Notifications would then be lost.
+
+### 2.2 Authentication
+
+All of these are `Perform` commands. Each one is answered with a FileMaker error code.
+
+**Listing the host's files** uses `GET_FILE_LIST` (opcode `0x4D`).
+- The client makes automatic attempts first: no credentials, then the operating-system user name.
+- It then asks the user and retries with the typed account (NET-04 B-2).
+- The reply lists only the files that account may open.
+- (confirmed)
+
+**Opening a file** uses `OPEN_FILE` (`0x4E`), then `LOGIN` (`0x50`).
+- `OPEN_FILE` carries the file name. The host answers with a file id and with which kinds of accounts the file supports: guest, OAuth, and so on. (confirmed)
+- `LOGIN` is tried automatically with `Admin` and an empty password, then with the operating-system user name, and only then with typed credentials (NET-04 B-2). (confirmed)
+
+**How the host checks an account.**
+- It searches the file's own account catalogue.
+- It checks the password verifier.
+- It checks the privilege set for `[fmapp]`.
+- It applies the lock-out after repeated failures.
+- (confirmed)
+
+**Answers.**
+- 0 means OK.
+- 211 means the password has expired. The client then sends `LOGIN` again with the new password.
+- 212 means an invalid account or password.
+- (confirmed)
+
+**On the wire.** The credentials are carried in protected form. This project does not document how they are protected.
+
+### 2.3 Open the database and fetch its structure
+
+After a successful login, the client reads the file's structure **from the file's internal tree**:
+- tables and fields;
+- relationships;
+- layouts;
+- value lists;
+- scripts;
+- privilege data;
+- and so on.
+
+It uses the download commands: `DOWNLOAD_FROM_HOST` `0x0F`, `DOWNLOAD_LIST` `0x5C` and `DOWNLOAD_FILE` `0x5F`. Each one names a key or a key range. The reply holds the matching entries (key and value). (confirmed)
+
+- There is no separate "get layout" or "get script" command. A layout is just a sub-tree of the file. (confirmed)
+- Large replies may exceed one GIOP message. The host then splits them into GIOP fragments (NET-01 B-22). (confirmed)
+- The command's `reply_capacity` argument bounds each reply. It ranges from 20 octets to 2 MiB. (confirmed)
+- Small helpers called around the open: `HOST_TIMESTAMP` `0x52`, `GET_FILE_SIZE` `0x53`, `GUEST_COUNT` `0x54`, `CHANGE_SESSION_NAME` `0x66`. (to verify: exact order)
+
+### 2.4 Read, find and sort records
+
+- **Read.** Record data is fetched like any other entries: by key or key range, with `0x0F`/`0x5C`. It is cached by the client. (confirmed)
+- **Cache refresh.** The client re-validates cached entries with `COMPARE_MOD_COUNTS` `0x59`. (confirmed)
+- **Find.**
+  - The client sends a compiled query program with `QUERY` `0x56`.
+  - The host runs it against its indexes and returns the matching record ids.
+  - `CANCEL_QUERY` `0x9B` aborts the query.
+  - (confirmed)
+  - The host builds any index the query needs, or the client asks for one with `BUILD_INDEX` `0x55`. (confirmed)
+- **Sort.** There is no sort command, so sorting appears to happen on the client, over downloaded data. (to verify)
+
+### 2.5 Create, edit and commit records
+
+1. **Edit an existing record.**
+   - The client takes a **write lock** on the record's key path, with `LOCK` `0x3C` or `DOWNLOAD_WITH_LOCK` `0x5A`.
+   - If another session holds the lock, the reply carries a lock error, and FileMaker Pro shows "record in use". (to verify: exact code)
+   - The holder receives `NOTIFY_CONFLICT` `0xBD` on its callback connection. (confirmed)
+2. **New record.** `CREATE_RECORD` `0x47` returns a new record id. Auto-enter serial numbers come from `NEXT_SERIAL` `0x48`. (confirmed)
+3. **Changes.** The changed entries are uploaded with `UPLOAD_TO_HOST` `0x0D` or `UPLOAD_WITH_LOCK` `0x5B`. (confirmed)
+4. **Commit.**
+   - `COMMIT_RECORDS` `0x46` makes the changes durable.
+   - `UNLOCK` `0x3E` or `KILL_ALL_LOCKS` `0x41` release the locks.
+   - (confirmed)
+   - The exact order of upload, commit and unlock is (to verify).
+
+### 2.6 Change notifications to other clients
+
+- A client that displays data registers interest in it with `REQUEST_NOTIFICATION` `0x3F`, which takes a "notify" lock on a key path. (confirmed)
+- When another session commits under that path:
+  - the host sends `NOTIFY` `0xC0` to every interested client over its callback connection, after a coalescing delay of about 250 ms;
+  - the client then re-reads the entries.
+  - (confirmed for the mechanism; to verify for the client-side reaction)
+- Other host→client messages are piggy-backed on every `Perform`/`Tickle` reply, in the back-channel block (interfaces.md §3.4). Examples: alerts and "the file is closing". (confirmed)
+
+### 2.7 Idle, close and disconnect
+
+- **Idle.** After 60 s without traffic the client sends `Tickle`. The host answers with a back-channel block, for example `FE 00`. (confirmed)
+- **Closing a file.** `LOGOUT` `0x51` closes the file for this session. On quit, the client sends two final `Perform` calls (NET-01 B-25), then resets the TCP connection without a GIOP CloseConnection. The host must treat the reset as a normal end. (confirmed)
+- **Disconnect.** `Disconnect(id)` drops a connection id and keeps the TCP connection. (confirmed)
+- **Transport time-out.** The host closes a connection that has been idle for at least about 140 s (NET-01 B-17). (confirmed)
+
+## 3. Minimum a BaseCraft host must implement
+
+To let FileMaker Pro open a hosted file and edit one record:
+
+**Transport.**
+- GIOP 1.2 framing, both byte orders in, little-endian out.
+- Reassembly of fragmented requests.
+- `LocateRequest`.
+- `_is_a`.
+- `OBJECT_NOT_EXIST` for unknown keys.
+
+**Interface.** `Connect`, `Disconnect`, `Tickle`, `Perform`. `Reconnect` can answer FALSE at first. (to verify)
+
+**Back channel.** Always `FE 00` until notifications are implemented.
+
+**Commands**, all (to verify) by capture as the exact set used:
+- `0x4D` GET_FILE_LIST (Hosts dialog);
+- `0x4E` OPEN_FILE;
+- `0x50` LOGIN;
+- `0x51` LOGOUT;
+- `0x52` HOST_TIMESTAMP;
+- `0x53` GET_FILE_SIZE;
+- `0x66` CHANGE_SESSION_NAME;
+- `0x0F` DOWNLOAD_FROM_HOST;
+- `0x5C` DOWNLOAD_LIST;
+- `0x59` COMPARE_MOD_COUNTS;
+- `0x3C` LOCK, `0x3E` UNLOCK, `0x41` KILL_ALL_LOCKS, `0x42` LOCK_FINISHED;
+- `0x3F` REQUEST_NOTIFICATION (may succeed without ever notifying);
+- `0x5A` DOWNLOAD_WITH_LOCK, `0x5B` UPLOAD_WITH_LOCK, `0x0D` UPLOAD_TO_HOST;
+- `0x47` CREATE_RECORD, `0x48` NEXT_SERIAL;
+- `0x46` COMMIT_RECORDS.
+
+**Store.** A key/value view of the `.fmp12` file, with the engine's own key encoding, that can be read by key range and written transactionally.
+
+**Optional for a first milestone:**
+- the callback connection and notifications (`0xC0`, `0xBD`);
+- finds on the host (`0x56`);
+- containers (`0x58`, `0x60`–`0x63`);
+- scripts on the server;
+- TLS.
+
+## 4. Open questions (need a live capture)
+
+1. Which opcodes a real open + edit session uses, in which order, and the argument stack of each one. This is the single most important capture: decode every `Perform` with the LIFO rule of interfaces.md §2.2.
+2. The status value layout in each reply (where the FileMaker error code sits on the stack), and whether the 20-octet header in the reply is changed.
+3. The key encoding used in download/upload arguments, and how it maps onto the `.fmp12` block structure that BaseCraft already reads.
+4. Whether the client needs the callback connection to proceed, and its behaviour when 5003 on the client is unreachable (NET-01 U11).
+5. Whether the client accepts unfragmented large replies (NET-01 U9).
+6. The back-channel message codes (file closing, server shutdown, alerts).
+7. When `Notify` and `Reconnect` are used.
+8. The opcodes of PERFORM_SCRIPT_ON_HOST and SEND_PASSCODE_EMAIL.
+9. The exact lock-refusal error code ("record in use"), and the pause behaviour seen from the client.

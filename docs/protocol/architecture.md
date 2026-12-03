@@ -1,0 +1,135 @@
+# FileMaker Server 26: architecture relevant to a compatible host
+
+This page describes, in our own words, how a FileMaker 26 host is organised, as far as a re-implementation needs to know. Tags as in [interfaces.md](interfaces.md): **(confirmed)** or **(to verify)**.
+
+## 1. Processes and ports
+
+| Process | Role | Port(s) | Needed by BaseCraft? |
+|---|---|---|---|
+| `fmshelper` | supervisor: starts, watches and stops the other processes; internal admin gateway | 5013 | no (systemd or our own supervisor) |
+| `fmserverd` | **database server**: hosts the files and speaks the hosting protocol to FileMaker Pro/Go | **5003** (clients), 50003 (local, internal components), 1895 (local HTTP: container streaming, OAuth) | **yes: this is what `basecraft-server` replaces** |
+| `fmsased` | script engine: schedules and "Perform Script on Server" | ephemeral | later |
+| `fmwipd` | web publishing engine (Data API, WebDirect) | 8989 local | no |
+| `fmsib` | progressive backup | 50004 | no |
+| `fmscwpc`, `fmxdbc_listener`, `fmodata` | custom web publishing, ODBC/JDBC, OData | 2399, 3001 | no |
+
+These facts are (confirmed). Port use comes from ROADMAP-SRV §1.3.
+
+- All the server processes share one database engine. That engine is the same one FileMaker Pro uses. (confirmed)
+- The script engine and the web engine connect to the database server as **clients of the same hosting protocol**. A correct port-5003 implementation therefore also serves them. (to verify)
+- The processes coordinate over a second, internal CORBA protocol. Its repository ids start with `IDL:FMS/` and `IDL:FMSTypes/`: event hub, event links, components, start/stop and progress reports, backup events. (confirmed)
+- FileMaker Pro clients never use the `IDL:FMS/` interfaces. BaseCraft does not need them. (confirmed)
+
+## 2. Layers of the hosting protocol
+
+```
+TCP 5003 (optionally TLS, NET-14)
+ └─ GIOP 1.2 / CDR                         standard OMG
+     └─ one object, IDL:RCFMP12:1.0         Connect / Tickle / Disconnect / Perform / Notify / Reconnect
+         └─ Perform octet sequence          20-octet header + LIFO argument stack (big-endian)
+             └─ engine command (opcode)     open, login, download/upload tree entries, lock, commit, query ...
+         └─ back-channel octet sequence     pending host→client messages piggy-backed on replies
+ + callback: host → client TCP 5003, same interface, host-initiated commands (notifications)
+```
+
+(confirmed)
+
+## 3. What travels: tree entries, not pages, not "records as rows"
+
+A `.fmp12` file is internally a hierarchical B-tree store. Every item lives under a hierarchical key: schema, layouts, scripts, table data, indexes, and so on.
+
+The hosting protocol exposes that store **at the level of keys and entries**.
+
+**Reads.**
+- The client asks for the entries under a key, or between two keys, with the download commands (`0x0F`, `0x5C`, `0x5A`).
+- The host packs the matching slots (key + value) into the reply.
+- The host reads them from its page cache, but it does not send raw 4 KiB file blocks.
+- (confirmed)
+
+**Writes.**
+- The client sends back modified entries with the upload commands (`0x0D`, `0x5B`).
+- It then commits with `0x46`.
+- New records get their id from `0x47`, and serial values come from `0x48`.
+- (confirmed)
+
+**Client cache.**
+- The client keeps a cache of downloaded entries.
+- It checks them for staleness with `0x59` (modification counters). (confirmed)
+- It refreshes them when it receives notifications. (to verify)
+
+**Who computes what.**
+- FileMaker Pro itself interprets everything above the store: layouts, calculations, sorting, rendering. (to verify for sort)
+- The host runs some work itself:
+  - finds (`0x56`, a compiled query program executed on the host, which returns the matching record ids);
+  - index builds (`0x55`);
+  - scripts on the server;
+  - container streaming.
+- (confirmed)
+
+**Consequence for BaseCraft.** `basecraft-server` must serve the **internal key/value structure of the .fmp12 file**, in the engine's own key encoding. The BaseCraft file-format work (the reader and writer of `.fmp12`) is therefore the foundation of the server. A server cannot translate to a relational model on the fly. (confirmed)
+
+## 4. Sessions, files and users
+
+- **Connection.** A connection is one `Connect` id plus one callback reference. It can hold several sessions and several open files. (confirmed)
+- **Session id and file id.** These two header fields route each command. The host returns the file id when it opens the file (`0x4E`). (confirmed)
+- **Account checks.** Login checks happen per file. The account catalogue and the privilege sets are stored inside the hosted file. (confirmed)
+- **Host-wide checks.**
+  - The file-list filter: each user only sees the files they can open.
+  - "Block new users".
+  - The `[fmapp]` extended privilege.
+  - These are (confirmed).
+- **Idle handling.**
+  - The client sends `Tickle` every 60 s.
+  - The host has its own 125 s keep-alive.
+  - The transport closes idle connections after about 140 s (NET-01 B-17).
+  - (confirmed)
+
+## 5. Locking and transactions
+
+Locking follows the classic **multi-granularity** model, applied to key paths of the store. (confirmed)
+
+| Mode | Meaning |
+|---|---|
+| none | no lock |
+| intent-notify, intent-read, intent-write, intent-exclusive | placed on ancestors of the item really locked |
+| notify | no access right; only asks to be told about changes (used for "watch this record/table") |
+| read | shared read |
+| read + intent-write, read + intent-exclusive | combined modes |
+| write | the record is being edited ("record in use" for others) |
+| exclusive | exclusive access (schema changes, ...) |
+| reject variants | a request that failed immediately instead of waiting |
+
+The table and its semantics are (confirmed). The compatibility matrix is assumed to be the textbook one. (to verify)
+
+Lock request outcomes: waiting, granted, notify-only, time-out, rejected, cancelled. (confirmed)
+
+**Lock commands.**
+- `0x3C` LOCK, `0x3D` LOCK_UPGRADE, `0x3E` UNLOCK, `0x41` KILL_ALL_LOCKS, `0x42` LOCK_FINISHED.
+- `0x5A` and `0x5B` combine a read or a write with a lock.
+- A refused lock comes back as a FileMaker error code in the reply. FileMaker Pro shows "record in use" (error 301) when it gets a refused write lock. (to verify: exact code path)
+
+**Conflicts.** When a session asks for a lock that another session holds, the host sends **NOTIFY_CONFLICT (`0xBD`)** to the holder over the callback connection, so that the holder can release it or warn its user. (confirmed)
+
+**Change notification.**
+- Sessions that hold notify locks (`0x3F`) on a key path receive **NOTIFY (`0xC0`)** over the callback connection when another session commits under that path.
+- The host coalesces notifications for about 250 ms.
+- (confirmed)
+- What FileMaker Pro does on receipt is (to verify): it most likely re-downloads the entries and refreshes the window.
+
+**Transactions.** Record changes are staged by the client and committed atomically by `0x46`. `0x67` queries transaction state. (confirmed)
+- The host keeps the uncommitted state per session. It discards that state when the session ends or is killed. (to verify)
+
+## 6. File lifecycle on the host
+
+Administrative states are open, paused and closed. The actions and events are in HOST-01. (confirmed)
+
+- On close, the host asks connected clients to close the file. This goes through back-channel or callback messages (§3.4 of the interface page). (to verify)
+- On pause, clients can still read but cannot commit. (to verify: probably lock refusals)
+
+## 7. Container data
+
+- Container fields are not sent through `Perform` once they pass a threshold.
+  - The host gives a streaming URL (`0x62`).
+  - The client fetches the data over the host's HTTP(S) port. On the reference server this goes through nginx to local port 1895, paths `/Streaming/...` and `/Streaming_SSL/...`.
+  - (confirmed for the URL path; to verify for the threshold)
+- Uploads use `0x58`.

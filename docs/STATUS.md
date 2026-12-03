@@ -33,14 +33,14 @@ Protocol documentation, in our own words: [docs/protocol/](protocol/).
 |---|---|---|---|---|---|
 | NET-01 Transport and framing (GIOP/CDR) | 1 | ✅ capture | 🚧 most done; fragmented replies to do | 13 | ⬜ |
 | NET-02 Handshake and version | 1 | ✅ capture | 🚧 Connect, Disconnect, Tickle done | 4 | ⬜ |
-| NET-03 List of hosted files | 1 | 🚧 | ⬜ | — | ⬜ |
+| NET-03 List of hosted files | 1 | 🟡 commands known, arguments to capture | ⬜ | — | ⬜ |
 | NET-04 Authentication | 1 | ✅ capture | 🚧 reply framing; account check against the file to do | 2 | ⬜ |
-| NET-05 Open and close a file | 1 | 🚧 | ⬜ | — | ⬜ |
+| NET-05 Open and close a file | 1 | 🟡 commands known, arguments to capture | ⬜ | — | ⬜ |
 | NET-06 Schema (tables, fields, layouts, scripts) | 1 | 🚧 | ⬜ | — | ⬜ |
-| NET-07 Read records, found sets | 1 | 🚧 | ⬜ | — | ⬜ |
-| NET-08 Edit and record locking | 1 | 🚧 | ⬜ | — | ⬜ |
-| NET-09 Create, delete, transactions | 2 | ⬜ | ⬜ | — | ⬜ |
-| NET-10 Change notifications to other clients | 2 | ⬜ | ⬜ | — | ⬜ |
+| NET-07 Read records, found sets | 1 | 🟡 commands known, arguments to capture | ⬜ | — | ⬜ |
+| NET-08 Edit and record locking | 1 | 🟡 commands known, arguments to capture | ⬜ | — | ⬜ |
+| NET-09 Create, delete, transactions | 2 | 🟡 commands known | ⬜ | — | ⬜ |
+| NET-10 Change notifications to other clients | 2 | 🟡 mechanism known | ⬜ | — | ⬜ |
 | NET-11 End of session, reconnection | 1 | ⬜ | ⬜ | — | ⬜ |
 | NET-12 Containers and streaming | 3 | ⬜ | ⬜ | — | ⬜ |
 | NET-13 Find, sort, summaries and scripts run on the server | 2 | ⬜ | ⬜ | — | ⬜ |
@@ -98,3 +98,4 @@ Protocol documentation, in our own words: [docs/protocol/](protocol/).
 |---|---|
 | 2026-12-03 | Repository created. Started the protocol documentation and the network layer (NET-01, 02, 04, HOST-01). |
 | 2026-12-03 | Network layer merged: GIOP/CDR codec, session server on port 5003, Connect/Disconnect/Tickle handshake, open-reply framing. 19 tests. |
+| 2026-12-03 | Protocol documentation published in docs/protocol: the six operations of the interface, the command frame, about 45 command codes, locking and notifications. |
