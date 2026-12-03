@@ -411,7 +411,12 @@ fn download_list(f: &Hosted, p: &mut Pop) -> Option<Vec<u8>> {
 fn query(f: &Hosted, p: &mut Pop) -> Option<Vec<u8>> {
     p.u8()?;
     let program = store::parse_stream(&[], p.block()?).ok()?;
-    let b = f.store.lock().ok()?.query(&program);
+    if std::env::var_os("BASECRAFT_LOG_QUERIES").is_some() {
+        for e in &program {
+            eprintln!("    {} {:02x?}", show(&e.path), e.item);
+        }
+    }
+    let b = f.store.lock().ok()?.query(&program)?;
     eprintln!("  query -> {}", brief(&b));
     Some(Push::default().data(&b).raw(&[0; 19]).done())
 }

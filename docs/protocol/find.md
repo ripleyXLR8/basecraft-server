@@ -49,10 +49,11 @@ Opcodes:
 | Opcode | Step | Seen when |
 |---|---|---|
 | `0a` | **find**: the records of the table that match every criterion of the request at the source | every find (confirmed) |
-| `0b` | **projection**: carries the records of the source set to the next step | a find on a related field (confirmed) |
+| `0b` | **projection**: carries the records of the source set to the next step; the source is an earlier step's result or a record-id set the client writes in `[2]` | a find on a related field; a portal two relationships away, from the first join's result (confirmed) |
 | `0c` | **join**: the records of the table whose target field matches the source's keys | portals, related finds (confirmed) |
 | `2b` | allocation of new catalogue ids, not a find | when a script is created (confirmed; [schema.md](schema.md) §5) |
-| others | combine and invert record sets, sort, summaries, lookups, value lists | (to verify) |
+| `13` | a value list built from a field's values: no source key; keys 9 to 12 name the field and table | a layout showing a pop-up menu or a list fed by a field (confirmed). Reply not captured yet: a reply without the expected result makes FileMaker Pro 26 loop at full CPU, so basecraft-server refuses the whole program with error 3, and the client shows the field without its value list |
+| others | combine and invert record sets, sort, summaries, lookups | (to verify) |
 
 ### 2.1 Find step
 

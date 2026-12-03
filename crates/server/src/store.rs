@@ -171,7 +171,7 @@ impl Store {
     }
 
     /// Runs a find program (QUERY); the reply stream (find.rs).
-    pub fn query(&mut self, program: &[Entry]) -> Vec<u8> {
+    pub fn query(&mut self, program: &[Entry]) -> Option<Vec<u8>> {
         find::run(self, program)
     }
 
