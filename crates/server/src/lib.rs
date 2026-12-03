@@ -2,6 +2,7 @@
 //! on port 5003 (NET-01, NET-02, docs/protocol).
 
 pub mod auth;
+pub mod calc;
 pub mod find;
 pub mod fm;
 pub mod hosting;
@@ -353,7 +354,8 @@ impl Connection {
                         reply.len()
                     );
                 }
-                ok(fm::perform_reply(&reply))
+                let back = std::mem::take(&mut self.session.back);
+                ok(fm::perform_reply(&reply, &back))
             }
             _ => Ok(exception("BAD_OPERATION", 0)),
         }

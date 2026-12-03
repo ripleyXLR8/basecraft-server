@@ -2,7 +2,7 @@
 
 FileMaker Pro does not send a find request as the user typed it. It compiles every request into a small **query program**: index keys, key ranges and text patterns, and sends it with `0x56` QUERY. The host runs the program over the file's indexes and answers with record-id sets. The client then does the rest (union of requests, omit, extend, sort, the 401 "no records" message).
 
-Observed between FileMaker Pro 26.0.1 and FileMaker Server 26.0.3 on a test file (tables Contacts and Orders, five records each), with finds typed in Find mode, run by `Perform Find`, `Constrain Found Set` and `Extend Found Set` script steps, and by "Find Matching Records". basecraft-server answers 76 of the 81 captured programs octet for octet like FileMaker Server (§7).
+Observed between FileMaker Pro 26.0.1 and FileMaker Server 26.0.3 on a test file (tables Contacts and Orders, five records each), with finds typed in Find mode, run by `Perform Find`, `Constrain Found Set` and `Extend Found Set` script steps, and by "Find Matching Records". basecraft-server answers all 87 captured programs octet for octet like FileMaker Server (§7).
 
 Tags: **(confirmed)** seen in the captures and consistent across them; **(to verify)** fits the bytes, needs a targeted capture.
 
@@ -51,7 +51,7 @@ Opcodes:
 | `0a` | **find**: the records of the table that match every criterion of the request at the source | every find (confirmed) |
 | `0b` | **projection**: carries the records of the source set to the next step | a find on a related field (confirmed) |
 | `0c` | **join**: the records of the table whose target field matches the source's keys | portals, related finds (confirmed) |
-| `2b` | allocation of new catalogue ids, not a find | when a script is created (confirmed; not decoded) |
+| `2b` | allocation of new catalogue ids, not a find | when a script is created (confirmed; [schema.md](schema.md) §5) |
 | others | combine and invert record sets, sort, summaries, lookups, value lists | (to verify) |
 
 ### 2.1 Find step
@@ -78,8 +78,8 @@ Opcodes:
 A field's index is the node `[T].[1].[F]`: sub-index `[0]` holds whole values, `[1]` words, then one node per key holding the record-id set. Keys are BaseCraft's index keys: `01` + collation weights for text, the number and date keys for numbers and dates, `01` alone for empty values, `fe ff` for values that do not convert. (confirmed)
 
 - FileMaker Server builds an index the first time a find needs it, and stores it in the file. (confirmed: fields indexed "automatically" had an index after the session.)
-- A stored calculation has its own index; an unstored calculation has none: the host evaluates it. (confirmed)
-- Dates are converted with the file's date format (month first in the test file); a value that does not convert is listed under `fe ff`. (confirmed)
+- A stored calculation has its own index; an unstored calculation has none: the host evaluates its formula for each record and matches the results. (confirmed: FileMaker Server found `Len = 5` and `Len > 5` for `Len = Length ( Name )`)
+- Dates stored in records are read in the file's date order (day first in the test file: the stored text `5/11/1930` is 5 November 1930, and the index key FileMaker Server built for it lies in November 1930); a value that does not convert is listed under `fe ff`. (confirmed)
 
 ## 4. Finders
 
@@ -107,7 +107,7 @@ A key is a u8 octet count, then path components `len bytes`; finders use one com
 | 3 | records under every key that contains the low key's weights | `*sin*` |
 | 7 | records sharing a key with another record (empty values excluded: to verify) | `!` |
 | 8 | records whose value matches a pattern (§4.3) | added after a kind 2 or 3 finder for `==`, `*`, `@`, `#`, quotes |
-| 9 | a date or time pattern with free components | `*/11/*` (to verify: layout) |
+| 9 | a date or time pattern with free components | `*/11/*` (§4.4) |
 | 10 | duplicates but the first of each key | (to verify) |
 | 4–6, 11, 12 | record-id match and range, index filters | (to verify) |
 
@@ -135,6 +135,25 @@ A record matches when one word (scope 0) or the whole value (scope 1, 2) matches
 
 Examples: `==Helsinki` = text `Helsinki`, scope 2; `H*i` = text `H`, any, text `i`; `Lond@es` = `Lond`, one, `es`; `"otter"` = quoted `otter`, any (no record: quotes do not reach inside a word); `Item#` = `Item`, digit. (confirmed)
 
+### 4.4 Date and time patterns (kind 9)
+
+A date with a free component, such as `*/11/*`, is sent as kind 9. A pattern that fixes the year, such as `*/11/1930`, is sent as a kind 2 key range instead (1 to 30 November 1930). (confirmed)
+
+After the common part (scope 1, rep 1), from one capture:
+
+```
+u8   1                    (to verify)
+u16  1                    (to verify)
+then per range:
+  u8   0f, u8 07 or 05, u32 0      (to verify)
+  low point, high point
+  u16  1                  (to verify)
+```
+
+A point is seven u16 (year, month, day, 0, hour, minute, second) and a u32 (microseconds). `*/11/*` gave two ranges: `07`, 1-1-1 00:00:00 to 4000-12-31 23:59:59.999999 (any date), and `05`, 1-11-1 00:00:00 to 4000-11-31 23:59:59.999999 (the month is 11). (confirmed for these bytes)
+
+FileMaker Server answered the records whose date has every component inside every range, component by component: month 11 here, any day and year. (confirmed for one pattern; other components, times and timestamps to verify)
+
 ## 5. Join step
 
 - Key 3 names a node whose value 1 is the predicate: per pair, u8 comparison (0 = equal), key of the target field (in the step's table), key of the source field. (confirmed for `=`)
@@ -146,14 +165,18 @@ Examples: `==Helsinki` = text `Helsinki`, scope 2; `H*i` = text `H`, any, text `
 
 `crates/server/src/find.rs` runs find, projection and join steps over the file's indexes. A sub-index the file lacks is computed from the records with BaseCraft's index keys and kept until the file changes; FileMaker Server writes such indexes into the file, basecraft-server keeps them in memory.
 
-Not done: date patterns with free components (kind 9), unstored calculations (the host has to evaluate them; basecraft-server does not evaluate calculations yet), comparisons other than `=` in joins, time and timestamp fields without an index, the `2b` allocation step, and opcodes not seen.
+An unstored calculation is evaluated per record with BaseCraft's formula engine (`calc.rs`, the same as for stored calculations, [schema.md](schema.md) §4.1), and its index is computed from the results. Kind 9 patterns are matched against the record values read in the file's date order.
+
+Not done: unstored calculations that read related fields, globals or summaries (they read as empty), kind 9 on timestamp fields, comparisons other than `=` in joins, time and timestamp fields without an index, and opcodes not seen.
 
 ## 7. Replay against FileMaker Server's replies
 
-The captured programs were replayed against basecraft-server on copies of the hosted file taken before and after the session (same data):
+The captured programs were replayed against basecraft-server on a copy of the hosted file taken before the session, with the session's other commands (uploads, `UPDATE_TABLE`, locks) run in order between them, so that each program meets the file in the state FileMaker Server had:
 
 | Programs | Identical | Different |
 |---|---|---|
-| 87 (finds, portals, related finds, constrain, omit, Find Matching) | 80 | 7: four `2b` allocations, two finds on an unstored calculation, one kind 9 date pattern |
+| 87 (finds, portals, related finds, constrain, omit, Find Matching, finds on stored and unstored calculations, date patterns, `2a`/`2b` structure steps) | 87 | 0 |
+
+Earlier replays on the copy taken after the session differed on the `2a` and `2b` steps: they read counters that later uploads had moved on, not a fault of the steps.
 
 The replay test (`replay_captured_queries`, run with `BASECRAFT_SERVER_REPLAY`) keeps the captures out of the repository.

@@ -170,12 +170,16 @@ pub fn parse_perform<'a>(d: &mut Decoder<'a>) -> Result<PerformArgs<'a>> {
     })
 }
 
-/// `Perform` results: the reply frame, then the back channel `FE 00`
-/// (nothing pending, interfaces.md §3.4).
-pub fn perform_reply(reply: &[u8]) -> Vec<u8> {
+/// `Perform` results: the reply frame, then the back channel: `FE 00`
+/// (nothing pending) or `FF 00` and messages (interfaces.md §3.4).
+pub fn perform_reply(reply: &[u8], messages: &[u8]) -> Vec<u8> {
     let mut e = Encoder::new(true);
     e.octets(reply);
-    e.octets(&[0xFE, 0x00]);
+    if messages.is_empty() {
+        e.octets(&[0xFE, 0x00]);
+    } else {
+        e.octets(&[&[0xFF, 0x00][..], messages].concat());
+    }
     e.into_bytes()
 }
 
@@ -258,7 +262,7 @@ mod tests {
             (0xCEC8_6496, 72, &[0x3f, 0, 0][..])
         );
         assert_eq!(
-            perform_reply(&[0, 0]),
+            perform_reply(&[0, 0], &[]),
             hex_dump("x 02000000 0000 0000 02000000 fe00")
         );
     }

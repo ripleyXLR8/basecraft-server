@@ -35,6 +35,8 @@ pub struct Session {
     pub salt: [u8; 16],
     /// The TCP connection this session currently writes to.
     pub outbox: Arc<Outbox>,
+    /// Messages for the back channel of the next `Perform` reply.
+    pub back: Vec<u8>,
     open: BTreeMap<u32, Open>,
 }
 
@@ -47,6 +49,9 @@ struct Open {
     uploaded: Vec<Key>,
     /// A structure item was notified; `[8]` is notified when it is unlocked.
     schema: bool,
+    /// Records nodes `[T].[5]` whose values `UPDATE_TABLE` computed:
+    /// announced at their UNLOCK.
+    computed: Vec<Key>,
 }
 
 static OWNERS: AtomicU64 = AtomicU64::new(1);
@@ -57,6 +62,7 @@ impl Session {
             owner: OWNERS.fetch_add(1, Ordering::Relaxed),
             salt,
             outbox: Arc::default(),
+            back: Vec::new(),
             open: BTreeMap::new(),
         }
     }
@@ -147,7 +153,7 @@ pub fn perform(host: &Host, s: &mut Session, server: &str, peer: &str, cmd: &[u8
             0x3C | 0x3D => lock(host, f, s, op, &mut p),
             0x0E => upload_temp(s, &h, &mut p),
             0x0D | 0x5B => upload(f, s, &h, &mut p),
-            0x49 => update_table(f, &mut p),
+            0x49 => update_table(f, s, &h, &mut p),
             0x46 => commit(host, f, s, &h, &mut p),
             0x67 => Some(Push::default().u32(0x15).done()),
             0x47 => create_record(f, &mut p),
@@ -570,11 +576,14 @@ fn compare_mod_counts(f: &Hosted, p: &mut Pop) -> Option<Vec<u8>> {
 }
 
 /// `0x49` UPDATE_TABLE: the table key; the reply is empty (schema.md §4).
-fn update_table(f: &Hosted, p: &mut Pop) -> Option<Vec<u8>> {
+fn update_table(f: &Hosted, s: &mut Session, h: &Header, p: &mut Pop) -> Option<Vec<u8>> {
     let table = p.key()?.into_iter().next()?;
     match f.store.lock().ok()?.update_table(&table) {
-        Ok(()) => {
-            eprintln!("  table {} updated", show(&[table]));
+        Ok(computed) => {
+            eprintln!("  table {} updated", show(std::slice::from_ref(&table)));
+            if let (true, Some(o)) = (computed, s.open.get_mut(&h.file)) {
+                o.computed.push(vec![table, vec![5]]);
+            }
             Some(Vec::new())
         }
         Err(e) => {
@@ -686,6 +695,22 @@ fn notify_unlock(host: &Host, f: &Hosted, s: &mut Session, k: &Key) {
     let Some(o) = s.open.get_mut(&f.id) else {
         return;
     };
+    // Record values computed by `UPDATE_TABLE`: `0x201` on the table's
+    // records node, to the session itself in this reply's back channel
+    // (schema.md §4), and to the others.
+    if o.computed.contains(k) {
+        o.computed.retain(|u| u != k);
+        if let Ok(subs) = host.subs.lock() {
+            for sub in subs.iter().filter(|x| x.file == f.id && x.owner == s.owner) {
+                s.back
+                    .extend(notify::message(notify::RECORD_EDIT, sub.session, sub.id, k));
+            }
+        }
+        host.notify(f.id, s.owner, |sub| {
+            notify::message(notify::RECORD_EDIT, sub.session, sub.id, k)
+        });
+        return;
+    }
     let code = if o.uploaded.contains(k) {
         o.uploaded.retain(|u| u != k);
         o.schema = true;
@@ -1158,7 +1183,8 @@ mod tests {
     /// `BASECRAFT_SERVER_REPLAY` names a folder holding the hosted file
     /// (`Test.fmp12`, a copy) and `queries.txt`: per line a label, the
     /// request stack and the reply, in hex; a label starting with `skip`
-    /// is reported, not checked. The file's accounts must include
+    /// is reported, not checked; a label `cmd-XX` is another command of
+    /// the session (opcode XX), run but not checked. The file's accounts must include
     /// Admin / test123.
     #[test]
     fn replay_captured_queries() {
@@ -1186,6 +1212,13 @@ mod tests {
         for l in lines.lines() {
             let v: Vec<&str> = l.split_whitespace().collect();
             let [label, req, rep] = v[..] else { continue };
+            // Other commands of the session, run in order so that the file
+            // goes through the states the queries saw; not compared.
+            if let Some(op) = label.strip_prefix("cmd-") {
+                let op = u8::from_str_radix(op, 16).unwrap_or(0);
+                t.run(&mut s, op, &hex(req.trim_start_matches('-')));
+                continue;
+            }
             let got = t.run(&mut s, 0x56, &hex(req));
             if got == hex(rep) {
                 same += 1;
@@ -1207,6 +1240,33 @@ mod tests {
             }
         }
         eprintln!("replay: {same} identical, {} differ", bad.len());
+        // With `want.fmp12`, FileMaker Server's file after the session: the
+        // records must end up the same (values computed by the host, such
+        // as stored calculations, included).
+        if let Ok(want) = fmp12::File::open(src.join("want.fmp12")) {
+            let records = |es: Vec<fmp12::write::Entry>| -> BTreeSet<String> {
+                es.into_iter()
+                    .filter(|e| e.path.len() >= 3 && e.path[0].len() == 2 && e.path[1] == [5])
+                    .map(|e| format!("{} {:02x?}", show(&e.path), e.item))
+                    .collect()
+            };
+            let ours = records(
+                t.host.files[0]
+                    .store
+                    .lock()
+                    .map_or_else(|_| Vec::new(), |st| st.entries.clone()),
+            );
+            let want = records(fmp12::write::entries(&want).unwrap_or_default());
+            eprintln!("records: {} values compared", want.len());
+            for l in want.difference(&ours) {
+                eprintln!("missing {l}");
+                bad.push(l.clone());
+            }
+            for l in ours.difference(&want) {
+                eprintln!("extra   {l}");
+                bad.push(l.clone());
+            }
+        }
         assert!(bad.is_empty(), "{bad:?}");
     }
 
@@ -1421,6 +1481,80 @@ mod tests {
         assert_eq!(
             st.value(&[vec![25], vec![5], vec![0x80, 5]], 3),
             Some(tahoma)
+        );
+    }
+
+    /// A stored calculation added in Manage Database: `UPDATE_TABLE`
+    /// computes it, and the UNLOCK of `[T].[5]` carries a `0x201` message on
+    /// `[T].[5]` in its back channel (schema.md §4).
+    #[test]
+    fn stored_calculation_computed_and_announced() {
+        let t = setup("storedcalc");
+        let mut a = Session::new(SALT);
+        t.open(&mut a);
+        t.login(&mut a, "Admin", "test123");
+        t.run(&mut a, 0x3F, &hex("ffffffff 00000001 00000000 06 fffffffd"));
+        let tp = t.table();
+        let catalogue = vec![tp.clone(), vec![3]];
+        let path = t.dir.join("Test.fmp12");
+        let file = fmp12::File::open(&path).unwrap_or_else(|e| panic!("{e}"));
+        let mut ed = fmp12::schema_edit::Editor::open(&file).unwrap_or_else(|e| panic!("{e}"));
+        let up = ed
+            .add_field(
+                t.fx.table,
+                &fmp12::schema_edit::FieldSpec::calculated(
+                    "Up",
+                    fmp12::schema::DataType::Text,
+                    "Upper ( Name )",
+                ),
+            )
+            .unwrap_or_else(|e| panic!("{e}"));
+        let edited = fmp12::File::from_bytes(ed.finish()).unwrap_or_else(|e| panic!("{e}"));
+        let mut es: Vec<Entry> = fmp12::write::entries(&edited)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|e| e.path.starts_with(&catalogue))
+            .collect();
+        let pending = [&catalogue[..], &[vec![1], vec![253]]].concat();
+        es.push(Entry {
+            path: pending.clone(),
+            item: vec![0x80],
+        });
+        es.push(Entry {
+            path: pending,
+            item: fmp12::write::encode(&Item::Kv {
+                key: up,
+                data: 0xc0u32.to_be_bytes().to_vec(),
+            }),
+        });
+        fmp12::write::sort(&mut es);
+        let stream = store::stream(es.iter(), catalogue.len());
+        assert_eq!(
+            t.run(&mut a, 0x0D, &upload_stack(&catalogue, 2, &[], &stream)),
+            DONE
+        );
+        let mut st = Push::default();
+        st.key(std::slice::from_ref(&tp));
+        assert_eq!(t.run(&mut a, 0x49, &st.done()), Vec::<u8>::new());
+        let values = t.host.files[0]
+            .store
+            .lock()
+            .ok()
+            .and_then(|s| s.values(&tp, up))
+            .map(|v| v.2.into_values().collect::<Vec<_>>());
+        assert_eq!(
+            values,
+            Some(vec!["ADA".into(), "GRACE".into(), "ALAN".into()])
+        );
+        assert!(a.back.is_empty());
+        let records = vec![tp.clone(), vec![5]];
+        let mut st = Push::default();
+        st.u64(0).key(&records);
+        st.u32(t.host.files[0].id).u32(4).u16(9);
+        t.run(&mut a, 0x3E, &st.done());
+        assert_eq!(
+            a.back,
+            notify::message(notify::RECORD_EDIT, 1, -3, &records)
         );
     }
 

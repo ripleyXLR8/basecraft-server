@@ -80,7 +80,7 @@ The client writes the work the host has to do into the field catalogue it upload
 
 | Flags | Seen for | What FileMaker Server did |
 |---|---|---|
-| `c0` | a field's type changed; a stored calculation added | computed the calculation for every record and stored it, adding 1 to each record's modification count (key 252); nothing for an empty data field |
+| `c0` | a field's type changed; a stored calculation added; a stored calculation's formula changed | computed the calculation for every record and stored it, adding 1 to each record's modification count (key 252); nothing for an empty data field or an unstored calculation |
 | `1e1` | a field deleted | removed the field's values from every record, adding 1 to each record's modification count |
 | `90`, `80` | the default fields of a new table (`90` for the primary key) | created `[T]`, `[T].[1]` and, for the `90` field, an empty index node `[T].[1].[F]` (key 16 = 16 zero octets) |
 
@@ -91,6 +91,14 @@ FileMaker Server also (confirmed):
 - removed the record-list cache `[TO].[7]` of the table's occurrences (`TO` = `d0 hi lo`). FileMaker rebuilds it.
 
 No other key of the file changed on the host's side in these sessions: catalogue counters, modification counts and indexes come in the client's uploads. (confirmed)
+
+### 4.1 Stored calculations
+
+- The host computes a new or changed stored calculation for the records that exist; the client does not upload these values. A value is stored as text in the record, like a typed value (`[129].[5].[1]` key 11 = `ADA` for `Upper ( Name )`); an empty result stores nothing. The new field gets no index. (confirmed)
+- Around this, the client holds `LOCK` type 9 on the table's records node `[T].[5]`. When it unlocks `[T].[5]` after `UPDATE_TABLE`, the reply's back channel carries one `0x201` message whose key is `[T].[5]` (the records node, no record id), with the client's own subscription ([notifications.md](notifications.md) §3). The client then downloads the records it shows again and displays the computed values. (confirmed)
+- Without that message, FileMaker Pro keeps showing the field empty until the record is read again. (confirmed with basecraft-server)
+- When a record is edited later, the client computes its stored calculations itself and uploads them with the record (`UPLOAD_LIST_TO_TEMP`, then `COMMIT_RECORDS`): the host stores them as they come. (confirmed)
+- Whether other clients of the file get the same message is to verify (one client in the captures); basecraft-server sends it to them too, as a `Notify`.
 
 ## 5. `QUERY` structure steps
 
@@ -109,8 +117,8 @@ The client opens every structure dialog with a `2a` + `29` pair on the catalogue
 
 | Case | FileMaker Server | basecraft-server |
 |---|---|---|
-| Pending changes (§4) | carried out | carried out, except computing stored calculations |
-| Stored calculation added or changed | values computed for every record | not computed: existing records show the field empty until they are edited |
+| Pending changes (§4) | carried out | carried out |
+| Stored calculation added or changed | values computed for every record | the same (§4.1), with BaseCraft's formula engine |
 | Field values when a field is deleted | removed | removed, only when the field is no longer defined |
 | `[TO].[7]` caches | removed | removed |
 | Value spelling | `02 fc 01 0a` | the same (BaseCraft's encoding) |
@@ -119,4 +127,8 @@ The client opens every structure dialog with a `2a` + `29` pair on the catalogue
 
 `crates/server/src/perform.rs` (`upload`, `update_table`, `compare_mod_counts`), `store.rs` (`Store::upload`, `insert`, `update_table`, `stale`) and `find.rs` (structure steps). Each upload is written to disk at once with the data-loss checks of the other writes (a file whose index does not reach every leaf is not rewritten; the new file is read back before it replaces the old one).
 
-Replayed on a copy of the test file, the uploads, `UPDATE_TABLE` calls and `QUERY` programs of all the captured edits give FileMaker Server's file except the stored calculation values (§6); the `QUERY` replies are identical. (confirmed)
+`calc.rs` reads a field's stored formula and evaluates it per record with BaseCraft's `fmformula` and `cal01` crates. Fields of the record's own table are read from the record; related fields, globals and variables read as empty (a stored calculation cannot use them).
+
+Replayed on a copy of the test file, the uploads, `UPDATE_TABLE` calls and `QUERY` programs of all the captured edits give FileMaker Server's records, the computed stored calculations included, and identical `QUERY` replies. The replay test runs the whole session in order and compares the records with FileMaker Server's copy of the file after the session. (confirmed)
+
+Not done: repeating stored calculations (only the first repetition is computed), and formulas that use functions BaseCraft does not evaluate (the value is then `?`).

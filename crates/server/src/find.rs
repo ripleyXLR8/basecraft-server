@@ -340,6 +340,11 @@ pub struct Finder {
     pub low: Vec<u8>,
     pub high: Vec<u8>,
     pub pattern: Vec<Atom>,
+    /// Kind 9: per date or time component (year, month, day, unknown,
+    /// hour, minute, second, microsecond), the lowest and highest value;
+    /// a record matches when its value is in every range, component by
+    /// component.
+    pub ranges: Vec<([u32; 8], [u32; 8])>,
 }
 
 /// One element of a match pattern (find.md §4.3).
@@ -372,6 +377,7 @@ impl Finder {
             low: Vec::new(),
             high: Vec::new(),
             pattern: Vec::new(),
+            ranges: Vec::new(),
         };
         match kind {
             8 => {
@@ -393,8 +399,18 @@ impl Finder {
                     });
                 }
             }
-            // Date and time patterns (to verify).
-            9 => return None,
+            // A date or time pattern with free components (`*/11/*`):
+            // u8, then per range u16, u8 `0f`, u8, u32, the lowest and
+            // the highest point, and a closing u16 (to verify).
+            9 => {
+                r.u8()?;
+                r.take(2)?;
+                while !r.0.is_empty() {
+                    r.take(6)?;
+                    f.ranges.push((r.point()?, r.point()?));
+                    r.take(2)?;
+                }
+            }
             _ => {
                 f.low = r.key()?;
                 f.high = r.key()?;
@@ -486,12 +502,63 @@ impl Finder {
                 }
                 out
             }
+            9 => {
+                let Some((ty, _, values)) = st.values(&self.table, self.field) else {
+                    return Ids::new();
+                };
+                let loc = st.locale();
+                values
+                    .into_iter()
+                    .filter(|(_, text)| {
+                        parts(text, ty, loc).is_some_and(|c| {
+                            self.ranges.iter().all(|(lo, hi)| {
+                                (0..8).all(|i| c[i].is_none_or(|v| lo[i] <= v && v <= hi[i]))
+                            })
+                        })
+                    })
+                    .map(|(r, _)| r)
+                    .collect()
+            }
             k => {
                 eprintln!("  finder kind {k} not supported");
                 Ids::new()
             }
         }
     }
+}
+
+/// A stored date or time value's components in kind 9 order, read in the
+/// file's date order; a component the type lacks (the date of a time) is
+/// `None` and matches any range.
+// ponytail: dates and times only; timestamps find nothing yet.
+fn parts(
+    text: &str,
+    ty: fmp12::schema::DataType,
+    loc: &'static fmlocale::LocaleElements,
+) -> Option<[Option<u32>; 8]> {
+    use fmp12::schema::DataType as D;
+    let ctx = cal15::Ctx {
+        locale: loc,
+        current_year: crate::calc::current_year(),
+    };
+    let mut c = [None; 8];
+    match ty {
+        D::Date => {
+            let (serial, _) = cal15::text::parse_date(text, &ctx)?;
+            let (y, m, d) = cal15::cal::ymd(serial);
+            c[..3].copy_from_slice(&[y, m, d].map(|v| u32::try_from(v).ok()));
+        }
+        D::Time => {
+            let (us, _) = cal15::text::parse_time(text, &ctx)?;
+            let s = us.div_euclid(1_000_000);
+            let v = [s / 3600, s / 60 % 60, s % 60, us.rem_euclid(1_000_000)];
+            for (i, x) in v.into_iter().enumerate() {
+                c[4 + i] = u32::try_from(x).ok();
+            }
+        }
+        _ => return None,
+    }
+    Some(c)
 }
 
 /// The records under the keys of sub-index `sub` that `ok` accepts.
@@ -546,6 +613,16 @@ impl<'a> Reader<'a> {
 
     fn u8(&mut self) -> Option<u8> {
         Some(self.take(1)?[0])
+    }
+
+    /// A kind 9 point: seven u16 components and a u32 (microseconds).
+    fn point(&mut self) -> Option<[u32; 8]> {
+        let mut p = [0; 8];
+        for v in p.iter_mut().take(7) {
+            *v = u32::from(u16::from_be_bytes(self.take(2)?.try_into().ok()?));
+        }
+        p[7] = u32::from_be_bytes(self.take(4)?.try_into().ok()?);
+        Some(p)
     }
 
     /// A key: u8 octet count, then `len bytes` components; the first.
@@ -620,6 +697,58 @@ mod tests {
             &units("Londres", l),
             l
         ));
+    }
+
+    /// A finder's common part: kind, scope, flags, table, field, rep 1.
+    fn head(kind: u8, table: u32, field: u32) -> Vec<u8> {
+        let mut b = vec![kind, 1, 0];
+        for k in [table, field] {
+            let c = fmp12::save::path_elem(k);
+            b.extend([c.len() as u8 + 1, c.len() as u8]);
+            b.extend(c);
+        }
+        b.extend([0, 1]);
+        b
+    }
+
+    #[test]
+    fn unstored_calculations_and_date_patterns() {
+        let s = crate::calc::sample::build("find");
+        let mut st = Store::open(&s.path).unwrap_or_else(|e| panic!("{e}"));
+        // Len = Length ( Name ) is 5: the host evaluates the formula.
+        let five = fmstore::index::typed_keys(
+            "5",
+            fmstore::fields::DataType::Number,
+            &cal02::Locale {
+                decimal: '.',
+                month_first: true,
+            },
+        );
+        let mut b = head(0, s.table, s.len);
+        b.extend([five[0].len() as u8 + 1, five[0].len() as u8]);
+        b.extend(&five[0]);
+        b.extend([1, 0]);
+        let f = Finder::parse(&b).unwrap_or_else(|| panic!());
+        assert_eq!(f.eval(&mut st), Ids::from([2]));
+
+        // Born `*/12/*`: one full range, then month 12 to 12.
+        let point = |p: [u16; 7], us: u32| {
+            let mut v: Vec<u8> = p.iter().flat_map(|x| x.to_be_bytes()).collect();
+            v.extend(us.to_be_bytes());
+            v
+        };
+        let hi = |m: u16| point([4000, m, 31, 0, 23, 59, 59], 999_999);
+        let mut b = head(9, s.table, s.born);
+        b.extend([1, 0, 1]);
+        for (c, lo_m, hi_m) in [(7, 1, 12), (5, 12, 12)] {
+            b.extend([0x0f, c, 0, 0, 0, 0]);
+            b.extend(point([1, lo_m, 1, 0, 0, 0, 0], 0));
+            b.extend(hi(hi_m));
+            b.extend([0, 1]);
+        }
+        let f = Finder::parse(&b).unwrap_or_else(|| panic!());
+        assert_eq!(f.ranges.len(), 2);
+        assert_eq!(f.eval(&mut st), Ids::from([1, 2]));
     }
 
     #[test]
