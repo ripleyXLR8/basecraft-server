@@ -1,8 +1,12 @@
 //! basecraft-server: hosts FileMaker files for FileMaker Pro clients over GIOP
-//! on port 5003 (NET-01, NET-02, NET-04).
+//! on port 5003 (NET-01, NET-02, docs/protocol).
 
+pub mod auth;
 pub mod fm;
 pub mod hosting;
+pub mod perform;
+pub mod stack;
+pub mod store;
 
 use std::hash::{BuildHasher, RandomState};
 use std::io::{self, BufReader, Write};
@@ -17,25 +21,6 @@ use basecraft_wire::giop::{self, Message, MsgType, RequestHeader};
 /// unknown; this one only stops a peer from making us buffer without bound.
 pub const MAX_MESSAGE: usize = 64 << 20;
 
-/// Checks a file-open request (NET-04).
-///
-/// How credentials are carried on the wire is permanently out of scope of
-/// NET-04, so the implementation gets the opaque command payload. It returns
-/// a FileMaker error code: 0 (accepted), 211 (password expired) or 212
-/// (invalid account or password).
-pub trait Accounts: Send + Sync {
-    fn open_file(&self, payload: &[u8]) -> u16;
-}
-
-/// Refuses every open with 212, as FileMaker Server does for O1/O2 (NET-04 B-2).
-pub struct DenyAll;
-
-impl Accounts for DenyAll {
-    fn open_file(&self, _payload: &[u8]) -> u16 {
-        212
-    }
-}
-
 pub struct Config {
     /// Close a connection idle this long (NET-01 B-17: at least 140 s).
     pub idle_timeout: Duration,
@@ -43,25 +28,27 @@ pub struct Config {
     pub server_name: String,
     /// 32 upper-case hex digits (NET-02 B-4).
     pub server_id: String,
-    pub accounts: Arc<dyn Accounts>,
+    pub host: Arc<hosting::Host>,
 }
 
 impl Config {
-    pub fn new(server_name: String, accounts: Arc<dyn Accounts>) -> Self {
+    pub fn new(server_name: String, host: Arc<hosting::Host>) -> Self {
         // ponytail: a new id per run; persist it once the server has a data folder.
         let server_id = format!("{:016X}{:016X}", random_u64(), random_u64());
         Self {
             idle_timeout: Duration::from_secs(150),
             server_name,
             server_id,
-            accounts,
+            host,
         }
     }
 }
 
 /// Not cryptographic. NET-02 B-3 leaves open whether connection ids must be
 /// unpredictable.
-fn random_u64() -> u64 {
+// ponytail: the connection salt comes from here too; it only keys the
+// credential obfuscation, real confidentiality needs TLS (authentication.md §1).
+pub fn random_u64() -> u64 {
     RandomState::new().hash_one(Instant::now())
 }
 
@@ -86,9 +73,10 @@ pub fn serve(listener: TcpListener, config: Arc<Config>) -> io::Result<()> {
                 config,
                 active: None,
                 connected_at: Instant::now(),
-                opens: 0,
+                session: perform::Session::new([0; 16]),
             };
             let end = c.run(&stream);
+            c.session.close(&c.config.host);
             eprintln!(
                 "{peer} closed: {}",
                 end.map_or_else(|e| e.to_string(), |r| r.into())
@@ -105,8 +93,7 @@ struct Connection {
     /// Connection id of the current `Connect` (NET-02 B-1).
     active: Option<u32>,
     connected_at: Instant,
-    /// Per-session open counter (NET-04 B-3).
-    opens: u8,
+    session: perform::Session,
 }
 
 type Reply = (u32, Vec<u8>);
@@ -236,6 +223,11 @@ impl Connection {
                 header[..8].copy_from_slice(&r);
                 header[8..16].copy_from_slice(&r2);
                 header[16..].copy_from_slice(&[0x22, 0x03]);
+                // The first 16 octets are the connection salt (authentication.md §1).
+                let mut salt = [0; 16];
+                salt.copy_from_slice(&header[..16]);
+                self.session.close(&self.config.host);
+                self.session = perform::Session::new(salt);
                 let block =
                     fm::server_block(&header, &self.config.server_name, &self.config.server_id);
                 eprintln!("{} -> connection id {id:08x}", self.peer);
@@ -260,30 +252,37 @@ impl Connection {
                 ok(fm::tickle_reply())
             }
             "Perform" => {
-                let c = fm::parse_command(d)?;
-                self.check_id(c.conn_id);
-                // The payload may hold credentials: only its size is logged.
-                eprintln!(
-                    "{} Perform command {:02x?} payload={}B",
-                    self.peer,
-                    c.code,
-                    c.payload.len()
-                );
-                if c.code == fm::CMD_OPEN {
-                    // NET-04 B-3.
-                    let code = self.config.accounts.open_file(c.payload);
-                    let mut counter = 0;
-                    if code == 0 || code == 211 {
-                        self.opens = self.opens.wrapping_add(1);
-                        counter = self.opens;
-                    }
-                    eprintln!("{} -> file open, code {code}", self.peer);
-                    ok(fm::open_reply(code, counter))
-                } else {
-                    // Listing (NET-04 W-1, reply format unknown: U2) and every other
-                    // command are not implemented yet.
-                    Ok(exception("BAD_OPERATION", 0))
+                let a = fm::parse_perform(d)?;
+                self.check_id(a.conn_id);
+                // interfaces.md §1.4.
+                let ok_size = |n: usize| (20..=0x20_0000).contains(&n);
+                if !ok_size(a.reply_capacity as usize) || !ok_size(a.command.len()) {
+                    return Ok(exception("BAD_PARAM", 0));
                 }
+                // The payload may hold credentials: only the opcode and size are logged.
+                eprintln!(
+                    "{} Perform {:#04x} file={} stack={}B",
+                    self.peer,
+                    a.command[0],
+                    stack::header(a.command).map_or(0, |h| h.file),
+                    a.command.len() - stack::HEADER_LEN
+                );
+                let peer = self.peer.to_string();
+                let reply = perform::perform(
+                    &self.config.host,
+                    &mut self.session,
+                    &self.config.server_name,
+                    &peer,
+                    a.command,
+                );
+                if reply.len() > a.reply_capacity as usize {
+                    eprintln!(
+                        "{} warning: reply of {} octets over capacity",
+                        self.peer,
+                        reply.len()
+                    );
+                }
+                ok(fm::perform_reply(&reply))
             }
             _ => Ok(exception("BAD_OPERATION", 0)),
         }

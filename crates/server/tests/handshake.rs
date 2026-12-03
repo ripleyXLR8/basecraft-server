@@ -6,27 +6,14 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 use std::time::Duration;
 
-use basecraft_server::{Accounts, Config, fm, serve};
+use basecraft_server::{Config, fm, hosting::Host, serve};
 use basecraft_wire::giop::{self, Message, MsgType, RequestHeader};
 use basecraft_wire::{Decoder, Encoder};
-
-/// Test policy: the opaque payload `good` opens, `old` needs a password change.
-struct TestAccounts;
-
-impl Accounts for TestAccounts {
-    fn open_file(&self, payload: &[u8]) -> u16 {
-        match payload {
-            b"good" => 0,
-            b"old" => 211,
-            _ => 212,
-        }
-    }
-}
 
 fn start(idle: Duration) -> std::net::SocketAddr {
     let l = TcpListener::bind("127.0.0.1:0").unwrap_or_else(|e| panic!("{e}"));
     let addr = l.local_addr().unwrap_or_else(|e| panic!("{e}"));
-    let mut c = Config::new("test-host".into(), Arc::new(TestAccounts));
+    let mut c = Config::new("test-host".into(), Arc::new(Host::default()));
     c.idle_timeout = idle;
     let c = Arc::new(c);
     std::thread::spawn(move || serve(l, c));
@@ -192,20 +179,26 @@ fn filemaker_session_handshake() {
     let m = c.call_ok("Tickle", &tickle);
     assert_eq!(Client::octets(&m), [0xFE, 0x01]);
 
-    // NET-04 B-3: file opens.
-    let m = c.call_ok("Perform", &Client::command(c2, fm::CMD_OPEN, b"bad"));
-    assert_eq!(Client::octets(&m), [0x00, 0x09, 0x00, 0x00, 0xD4]);
-    let m = c.call_ok("Perform", &Client::command(c2, fm::CMD_OPEN, b"old"));
-    assert_eq!(Client::octets(&m), [0x00, 0x09, 0x01, 1, 0x02, 0x00, 0xD3]);
-    let m = c.call_ok("Perform", &Client::command(c2, fm::CMD_OPEN, b"good"));
-    assert_eq!(Client::octets(&m), [0x00, 0x09, 0x01, 2, 0x02, 0x00, 0x00]);
-
-    // Unknown command and unknown operation: BAD_OPERATION, connection stays open.
-    let listing = Client::command(c2, fm::CMD_LIST, b"x");
+    // A command frame too short for its header: BAD_PARAM (interfaces.md §1.4).
+    let mut e = Encoder::new(true);
+    e.ulong(c2);
+    e.string("");
+    e.ulong(9001);
+    e.octets(&[0x52]);
     assert_eq!(
-        c.exception_id(fm::OBJECT_KEY, "Perform", &listing),
-        "IDL:omg.org/CORBA/BAD_OPERATION:1.0"
+        c.exception_id(fm::OBJECT_KEY, "Perform", &e.into_bytes()),
+        "IDL:omg.org/CORBA/BAD_PARAM:1.0"
     );
+    // An unknown opcode: error 3 in the reply, the connection stays.
+    let mut e = Encoder::new(true);
+    e.ulong(c2);
+    e.string("");
+    e.ulong(9001);
+    e.octets(&[0x7e; 20]);
+    let m = c.call_ok("Perform", &e.into_bytes());
+    assert_eq!(Client::octets(&m), [0x00, 0x03]);
+
+    // Unknown operation: BAD_OPERATION, connection stays open.
     assert_eq!(
         c.exception_id(fm::OBJECT_KEY, "Frobnicate", &[]),
         "IDL:omg.org/CORBA/BAD_OPERATION:1.0"

@@ -1,0 +1,235 @@
+//! A loopback client replays FileMaker Pro's open → edit → commit sequence
+//! (docs/protocol/commands.md §2) against a hosted test file.
+
+mod common;
+
+use std::io::Write;
+use std::net::{TcpListener, TcpStream};
+use std::sync::Arc;
+use std::time::Duration;
+
+use basecraft_server::stack::{Pop, Push};
+use basecraft_server::{Config, auth, fm, hosting::Host, serve};
+use basecraft_wire::giop::{self, RequestHeader};
+use basecraft_wire::{Decoder, Encoder};
+
+fn ok<T, E: std::fmt::Display>(r: Result<T, E>) -> T {
+    r.unwrap_or_else(|e| panic!("{e}"))
+}
+
+struct Client {
+    s: TcpStream,
+    id: u32,
+    conn: u32,
+    salt: [u8; 16],
+}
+
+impl Client {
+    fn call(&mut self, op: &str, body: &[u8]) -> Vec<u8> {
+        let h = RequestHeader {
+            request_id: self.id,
+            response_expected: true,
+            object_key: fm::OBJECT_KEY.to_vec(),
+            operation: op.into(),
+            service_contexts: vec![],
+        };
+        self.id += 2;
+        ok(self.s.write_all(&giop::encode_request(2, true, &h, body)));
+        let m = ok(giop::read_message(&mut self.s, 1 << 22)).unwrap_or_else(|| panic!("closed"));
+        let (r, d) = ok(giop::parse_reply(&m));
+        assert_eq!(r.reply_status, 0, "{op}");
+        m.data[d.position()..].to_vec()
+    }
+
+    fn connect(addr: std::net::SocketAddr) -> Client {
+        let s = ok(TcpStream::connect(addr));
+        ok(s.set_read_timeout(Some(Duration::from_secs(10))));
+        let mut c = Client {
+            s,
+            id: 2,
+            conn: 0,
+            salt: [0; 16],
+        };
+        let body = include_str!("vectors/net02_v1_connect_body.hex");
+        let hex: String = body
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .flat_map(|l| l.split_whitespace().skip(1))
+            .collect();
+        let bytes: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|i| ok(u8::from_str_radix(&hex[i..i + 2], 16)))
+            .collect();
+        let r = c.call("Connect", &bytes);
+        // The reply body starts 8-aligned in the message: decode from 0.
+        let mut d = Decoder::new(&r, 0, true);
+        c.conn = ok(d.ulong());
+        c.salt.copy_from_slice(&ok(d.octets())[..16]);
+        c
+    }
+
+    /// One command; returns the reply stack.
+    fn perform(&mut self, op: u8, file: u32, stack: &[u8]) -> Vec<u8> {
+        let mut cmd = vec![op, 0, 0, 0, 0, 0, 0, 1];
+        cmd.extend(1u32.to_be_bytes());
+        cmd.extend(file.to_be_bytes());
+        cmd.extend(0u32.to_be_bytes());
+        cmd.extend(stack);
+        let mut e = Encoder::new(true);
+        e.ulong(self.conn);
+        e.string("");
+        e.ulong(1 << 20);
+        e.octets(&cmd);
+        let r = self.call("Perform", &e.into_bytes());
+        let mut d = Decoder::new(&r, 0, true);
+        let reply = ok(d.octets()).to_vec();
+        assert_eq!(ok(d.octets()), [0xFE, 0x00]);
+        reply
+    }
+
+    fn protect(&self, text: &str, key: &[u8]) -> Vec<u8> {
+        let t = fmp12::save::encode_text(text);
+        let ks = auth::keystream(key, &self.salt, t.len());
+        let mut b: Vec<u8> = t.iter().zip(ks).map(|(a, k)| a ^ k).collect();
+        b.extend((t.len() as u32).to_be_bytes());
+        b
+    }
+}
+
+fn error(r: &[u8]) -> u16 {
+    u16::from_be_bytes([r[r.len() - 2], r[r.len() - 1]])
+}
+
+#[test]
+fn open_edit_commit_over_loopback() {
+    let (dir, fx) = common::build("loopback");
+    let host = ok(Host::open_dir(&dir, basecraft_server::random_u64));
+    let l = ok(TcpListener::bind("127.0.0.1:0"));
+    let addr = ok(l.local_addr());
+    let config = Arc::new(Config::new("test-host".into(), Arc::new(host)));
+    std::thread::spawn(move || serve(l, config));
+    let mut c = Client::connect(addr);
+
+    // List the files with the host-level key.
+    let mut st = Push::default();
+    st.raw(&[0; 16]).u32(0).u16(0xffff).raw(&[0; 3]);
+    st.raw(&c.protect("fmapp", &auth::HOST_KEY))
+        .raw(&c.protect("test123", &auth::HOST_KEY))
+        .raw(&c.protect("Admin", &auth::HOST_KEY))
+        .text("fmapp")
+        .u16(0)
+        .u16(8);
+    let r = c.perform(0x4D, 0, &st.done());
+    assert_eq!(error(&r), 0);
+
+    // Open: the file id and the LOGIN value.
+    let mut st = Push::default();
+    st.raw(&[0; 12]).text("Test.fmp12").text("127.0.0.1").u16(8);
+    let r = c.perform(0x4E, 0, &st.done());
+    let mut p = Pop::new(&r);
+    assert_eq!(p.u16(), Some(0));
+    assert_eq!(p.text().as_deref(), Some("test-host"));
+    let open_value = p.u32().unwrap_or_default();
+    p.u8();
+    let file = p.u32().unwrap_or_default();
+
+    // File information: `[2]` key 254 is the file's LOGIN value.
+    let mut st = Push::default();
+    st.raw(&[0; 20]).raw(&[0xff, 0xff, 0]).key(&[vec![2]]);
+    let r = c.perform(0x5A, file, &st.done());
+    assert_eq!(error(&r), 0);
+    let mut p = Pop::new(&r);
+    p.raw(24);
+    let stream = p.text_raw().unwrap_or_default();
+    let es = ok(basecraft_server::store::parse_stream(&[vec![2]], stream));
+    let fv = es
+        .iter()
+        .filter(|e| e.path.len() == 1)
+        .find_map(|e| match fmp12::chunk::parse(&e.item).ok()?.first() {
+            Some(fmp12::Chunk::Kv { key: 254, data }) => {
+                Some(u32::from_be_bytes((*data).try_into().ok()?))
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no file value"));
+
+    // LOGIN with the per-file key.
+    let key = auth::login_key(open_value, fv, &c.salt);
+    let mut st = Push::default();
+    st.raw(&c.protect("", &key))
+        .raw(&c.protect("test123", &key))
+        .raw(&c.protect("Admin", &key));
+    for t in [
+        "10.0",
+        "printer",
+        "English",
+        "fmnet:/127.0.0.1/Test",
+        "tester",
+    ] {
+        st.text(t);
+    }
+    st.u8(0).u32(file);
+    assert_eq!(c.perform(0x50, file, &st.done()), [0, 9, 1, 2, 2, 0, 0]);
+
+    // Edit record 3: lock, upload, commit, transaction info.
+    let tp = fmp12::save::path_elem(fx.table);
+    let rec = vec![tp.clone(), vec![5], vec![3]];
+    let mut st = Push::default();
+    st.u64(1)
+        .u32(u32::MAX)
+        .u8(1)
+        .key(&rec)
+        .u32(file)
+        .u32(file)
+        .u32(1)
+        .u16(9);
+    assert_eq!(c.perform(0x3C, file, &st.done()), [1, 0, 2, 0, 0]);
+    let kv = |f: u32, v: &str| {
+        fmp12::write::encode(&fmp12::write::Item::Kv {
+            key: f,
+            data: fmp12::save::encode_text(v),
+        })
+    };
+    let mut b = vec![0x20, 0x03, 0x80];
+    b.extend(kv(fx.id, "3"));
+    b.extend(kv(fx.name, "Alan"));
+    b.extend(kv(fx.city, "Manchester"));
+    b.extend([0x40, 0x40]);
+    let mut st = Push::default();
+    st.data(&b)
+        .raw(&[0; 16])
+        .u16(0xffff)
+        .u32(0x82)
+        .key(&[tp.clone(), vec![5]]);
+    let done = [&[0; 20][..], &[0xff, 0xff, 0]].concat();
+    assert_eq!(c.perform(0x0E, file, &st.done()), done);
+    let mut b = vec![
+        0x80, 0x28, tp[0], tp[1], 0x80, 0x20, 0x05, 0x80, 0x20, 0x03, 0x80,
+    ];
+    b.extend(fmp12::save::id_set(&[fx.city].into()).unwrap_or_default());
+    b.extend([0x40, 0x40, 0x40, 0x40]);
+    let mut st = Push::default();
+    st.data(&b).raw(&[0; 16]).u16(0xffff).u16(1).u32(1);
+    assert_eq!(c.perform(0x46, file, &st.done()), done);
+    let mut st = Push::default();
+    st.u32(file).u32(1).u32(1);
+    assert_eq!(c.perform(0x67, file, &st.done()), [0, 0, 0, 0x15]);
+
+    // The new value is served back, and is on disk.
+    let mut st = Push::default();
+    st.raw(&[0; 20]).raw(&[0xff, 0xff, 0]).key(&rec);
+    let r = c.perform(0x5A, file, &st.done());
+    let m = fmp12::save::encode_text("Manchester");
+    assert!(r.windows(m.len()).any(|w| w == m));
+    let f = ok(fmp12::File::open(dir.join("Test.fmp12")));
+    let tables = ok(fmp12::schema::tables(&f));
+    let t = tables
+        .iter()
+        .find(|t| t.id == fx.table)
+        .unwrap_or_else(|| panic!());
+    assert_eq!(
+        ok(fmp12::schema::records(&f, t))[&3][&fx.city],
+        "Manchester"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}

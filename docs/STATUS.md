@@ -7,13 +7,13 @@ Last updated: 2026-12-03.
 | Measure | Count |
 |---|---|
 | Documented | 14 of 35 milestones |
-| Implemented | 0 of 35 |
-| Verified with FileMaker Pro 26 | 0 of 35 |
+| Implemented | 7 of 35 |
+| Verified with FileMaker Pro 26 | 10 of 35 |
 
 ```
 Documented   ▓▓▓▓▓▓▓░░░░░░░░░░░░░  14/35
-Implemented  ░░░░░░░░░░░░░░░░░░░░  0/35
-Verified     ░░░░░░░░░░░░░░░░░░░░  0/35
+Implemented  ▓▓▓▓░░░░░░░░░░░░░░░░  7/35
+Verified     ▓▓▓▓▓▓░░░░░░░░░░░░░░  10/35
 ```
 
 ## What each column means
@@ -31,29 +31,29 @@ Protocol documentation, in our own words: [docs/protocol/](protocol/).
 
 | Milestone | Prio | Documented | Code | Tests | FileMaker Pro |
 |---|---|---|---|---|---|
-| NET-01 Transport and framing (GIOP/CDR) | 1 | ✅ capture | 🚧 most done; fragmented replies to do | 13 | ⬜ |
-| NET-02 Handshake and version | 1 | ✅ capture | 🚧 Connect, Disconnect, Tickle done | 4 | ⬜ |
-| NET-03 List of hosted files | 1 | ✅ capture | ⬜ | — | ⬜ |
-| NET-04 Authentication | 1 | ✅ capture, with test vectors | 🚧 reply framing; account check against the file to do | 2 | ⬜ |
-| NET-05 Open and close a file | 1 | ✅ capture | ⬜ | — | ⬜ |
-| NET-06 Schema (tables, fields, layouts, scripts) | 1 | 🟡 capture; entry encoding to finish | ⬜ | — | ⬜ |
-| NET-07 Read records, found sets | 1 | ✅ capture | ⬜ | — | ⬜ |
-| NET-08 Edit and record locking | 1 | ✅ capture | ⬜ | — | ⬜ |
-| NET-09 Create, delete, transactions | 2 | ✅ capture | ⬜ | — | ⬜ |
+| NET-01 Transport and framing (GIOP/CDR) | 1 | ✅ capture | 🚧 most done; fragmented replies to do | 13 | ✅ |
+| NET-02 Handshake and version | 1 | ✅ capture | 🚧 Connect, Disconnect, Tickle, Perform done; Notify, Reconnect to do | 5 | ✅ |
+| NET-03 List of hosted files | 1 | ✅ capture | ✅ | 1 | ✅ |
+| NET-04 Authentication | 1 | ✅ capture, with test vectors | ✅ host-level and per-file keys, check against the file's accounts and `fmapp`; lock-out after failures to do | 4 | ✅ |
+| NET-05 Open and close a file | 1 | ✅ capture | ✅ | 2 | ✅ |
+| NET-06 Schema (tables, fields, layouts, scripts) | 1 | ✅ capture | ✅ tree entries served as the file stores them | 4 | ✅ |
+| NET-07 Read records, found sets | 1 | ✅ capture | 🚧 records, lists, all-records and index-match queries; other finds return nothing | 2 | ✅ |
+| NET-08 Edit and record locking | 1 | ✅ capture | ✅ per-key locks across connections; intent locks on ancestors to do | 2 | ✅ |
+| NET-09 Create, delete, transactions | 2 | ✅ capture | ✅ indexes rebuilt, atomic save | 1 | ✅ |
 | NET-10 Change notifications to other clients | 2 | 🟡 mechanism known | ⬜ | — | ⬜ |
-| NET-11 End of session, reconnection | 1 | 🟡 capture (close) | ⬜ | — | ⬜ |
+| NET-11 End of session, reconnection | 1 | 🟡 capture (close) | 🚧 close and connection loss release locks; Reconnect to do | 1 | ✅ close |
 | NET-12 Containers and streaming | 3 | ⬜ | ⬜ | — | ⬜ |
 | NET-13 Find, sort, summaries and scripts run on the server | 2 | ⬜ | ⬜ | — | ⬜ |
 | NET-14 TLS | 2 | ⬜ | ⬜ | — | ⬜ |
 | NET-15 HTTPS tunnel | 3 | ⬜ | ⬜ | — | ⬜ |
 | NET-16 Persistent client cache | 3 | ⬜ | ⬜ | — | ⬜ |
-| **NET-17 Reference session (first goal)** | 1 | ⬜ | ⬜ | — | ⬜ |
+| **NET-17 Reference session (first goal)** | 1 | ✅ commands.md §2 | ✅ | 1 | ✅ |
 
 ## Hosting
 
 | Milestone | Prio | Documented | Code | Tests | FileMaker Pro |
 |---|---|---|---|---|---|
-| HOST-01 File lifecycle (open, close, folders) | 1 | ✅ capture + public doc | 🚧 states and actions; not yet tied to the network | 1 | ⬜ |
+| HOST-01 File lifecycle (open, close, folders) | 1 | ✅ capture + public doc | 🚧 `--databases`: files open at start, closed files not listed, paused files refuse commits; no admin commands yet | 1 | ⬜ |
 | HOST-02 Backups | 3 | ⬜ | ⬜ | — | ⬜ |
 | HOST-03 Schedules | 3 | ⬜ | ⬜ | — | ⬜ |
 | HOST-04 Server-side script engine | 2 | ⬜ | ⬜ | — | ⬜ |
@@ -100,3 +100,4 @@ Protocol documentation, in our own words: [docs/protocol/](protocol/).
 | 2026-12-03 | Network layer merged: GIOP/CDR codec, session server on port 5003, Connect/Disconnect/Tickle handshake, open-reply framing. 19 tests. |
 | 2026-12-03 | Protocol documentation published in docs/protocol: the six operations of the interface, the command frame, about 45 command codes, locking and notifications. |
 | 2026-12-03 | Live sessions between FileMaker Pro 26 and FileMaker Server 26 captured: per-command layouts (commands.md), authentication with test vectors (authentication.md). |
+| 2026-12-03 | First goal reached: FileMaker Pro 26 lists the files hosted by basecraft-server, logs in, opens a file, browses records with a portal, edits and commits, creates and deletes a record. The saved file opens on FileMaker Server 26. |
