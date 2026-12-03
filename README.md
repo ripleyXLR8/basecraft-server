@@ -24,11 +24,9 @@ The details, area by area, are in [docs/STATUS.md](docs/STATUS.md).
 | Work on a file already hosted by FileMaker Server | [BaseCraft](https://github.com/ripleyXLR8/basecraft#remote-files-filemaker-server-data-api), via **File › Open Remote…** (Data API) |
 | Share a file with several users over the network | **basecraft-server** (this project), once it is usable |
 
-The two projects are separate. BaseCraft is written clean-room and never uses this repository's code.
+The two projects are separate and share no code.
 
 ## Method
-
-Unlike BaseCraft, this project is **not clean-room**.
 
 **Its behaviour comes from these sources:**
 - protocol captures;
