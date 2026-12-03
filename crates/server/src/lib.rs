@@ -249,17 +249,27 @@ impl Connection {
             if h.response_expected { "" } else { " oneway" },
             body.remaining()
         );
+        let start = std::time::Instant::now();
         let (status, out) = if h.object_key != fm::OBJECT_KEY {
             // NET-01 B-11, whatever the operation.
             exception("OBJECT_NOT_EXIST", 0x4F4D_0001)
         } else {
+            let args = body.clone().rest();
             self.dispatch(&h, &mut body).unwrap_or_else(|e| {
                 eprintln!("{} {}: bad arguments: {e}", self.peer, h.operation);
+                // Perform arguments may hold credentials.
+                if h.operation != "Perform" {
+                    eprintln!("  args {args:02x?}");
+                }
                 exception("MARSHAL", 0)
             })
         };
         if status != giop::REPLY_NO_EXCEPTION {
             eprintln!("{} -> system exception for id={}", self.peer, h.request_id);
+        }
+        let took = start.elapsed();
+        if took.as_millis() >= 500 {
+            eprintln!("{} slow reply id={}: {took:?}", self.peer, h.request_id);
         }
         Ok(h.response_expected
             .then(|| giop::encode_reply(msg.header.minor, h.request_id, status, &out)))

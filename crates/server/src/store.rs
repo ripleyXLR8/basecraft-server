@@ -171,7 +171,7 @@ impl Store {
     }
 
     /// Runs a find program (QUERY); the reply stream (find.rs).
-    pub fn query(&mut self, program: &[Entry]) -> Vec<u8> {
+    pub fn query(&mut self, program: &[Entry]) -> Option<Vec<u8>> {
         find::run(self, program)
     }
 
@@ -590,8 +590,12 @@ impl Store {
         }) {
             return Err(format!("record {} was not uploaded", c.record));
         }
+        let t = std::time::Instant::now();
         match self.commit_in_place(uploads, changes) {
-            Ok(bytes) => self.save(bytes),
+            Ok(bytes) => {
+                eprintln!("  commit in place built in {:?}", t.elapsed());
+                self.save(bytes)
+            }
             Err(e) => {
                 eprintln!("  commit in place not possible ({e}): full rewrite");
                 self.commit_rewrite(uploads, changes)
@@ -764,6 +768,7 @@ impl Store {
         if !self.writable {
             return Err("file not writable: it holds leaves the index does not reach".into());
         }
+        let t = std::time::Instant::now();
         let file = fmp12::File::from_bytes(bytes).map_err(|e| e.to_string())?;
         if file.unreached_leaves() != 0 {
             return Err("rebuilt file does not reach all its leaves".into());
@@ -776,11 +781,18 @@ impl Store {
             f.sync_all()?;
             std::fs::rename(&tmp, &self.path)
         };
+        let checked = t.elapsed();
         write_all().map_err(|e| format!("{}: {e}", self.path.display()))?;
+        let written = t.elapsed();
         self.file = file;
         // ponytail: every entry is read again (about 0.1 s for 40 000
         // records in release); update the changed entries only if it shows.
-        self.reload()
+        let r = self.reload();
+        eprintln!(
+            "  save: checked {checked:?}, written {written:?}, reloaded {:?}",
+            t.elapsed()
+        );
+        r
     }
 }
 

@@ -32,8 +32,9 @@ const ALLOCATE: u8 = 0x2B;
 const EMPTY: [u8; 1] = [0x01];
 
 /// Runs `program` (its entries, as the client sent them) and returns the
-/// reply stream: node `[3]`, where the steps write their results.
-pub fn run(st: &mut Store, program: &[Entry]) -> Vec<u8> {
+/// reply stream: node `[3]`, where the steps write their results; `None`
+/// when a step is not supported, for the command to be refused.
+pub fn run(st: &mut Store, program: &[Entry]) -> Option<Vec<u8>> {
     let mut out: BTreeMap<Key, (Vec<u8>, Ids)> = BTreeMap::new();
     // Results of structure steps: key 0 of a node of `[3]`.
     let mut vals: Vec<Entry> = Vec::new();
@@ -54,8 +55,12 @@ pub fn run(st: &mut Store, program: &[Entry]) -> Vec<u8> {
             path(1),
             path(2),
         ) else {
-            eprintln!("  query step {n}: no opcode, source or destination");
-            continue;
+            let op = step.get(&0).and_then(|v| v.first().copied());
+            eprintln!("  query step {n}: opcode {op:02x?} without source or destination");
+            for e in program {
+                eprintln!("    {} {:02x?}", crate::stack::show(&e.path), e.item);
+            }
+            return None;
         };
         let ids = match op {
             FIND => {
@@ -68,10 +73,11 @@ pub fn run(st: &mut Store, program: &[Entry]) -> Vec<u8> {
                 };
                 find(st, program, &src, master)
             }
+            // The source is an earlier step's result or a set the client sent.
             PROJECT => out
                 .get(&src)
                 .map(|(_, ids)| ids.clone())
-                .unwrap_or_default(),
+                .unwrap_or_else(|| ids_at(program, &src)),
             JOIN => {
                 // One pair per value 1, 2, … (find.md §5).
                 let pred: Vec<Pair> = path(3)
@@ -86,7 +92,7 @@ pub fn run(st: &mut Store, program: &[Entry]) -> Vec<u8> {
             }
             _ => {
                 eprintln!("  query step {n}: opcode {op:#04x} not supported");
-                continue;
+                return None;
             }
         };
         out.insert(dest, (table, ids));
@@ -104,7 +110,7 @@ pub fn run(st: &mut Store, program: &[Entry]) -> Vec<u8> {
         es.extend(store::id_set_entries(p, ids));
     }
     fmp12::write::sort(&mut es);
-    store::stream(es.iter(), 1)
+    Some(store::stream(es.iter(), 1))
 }
 
 /// A structure step (schema.md §5): `0x2A` reads a value (key 1: the
@@ -818,6 +824,48 @@ mod tests {
         // A range from two pairs (type-ahead portals): with sources Ada and
         // Alan, Ada ≤ name ≤ Alan holds for one key of each record.
         assert_eq!(run(&[1, 3], &[5, 3]), Ids::from([1, 3]));
+    }
+
+    #[test]
+    fn projection_of_a_set_the_client_sent() {
+        let s = crate::calc::sample::build("project");
+        let mut st = Store::open(&s.path).unwrap_or_else(|e| panic!("{e}"));
+        let t = fmp12::save::path_elem(s.table);
+        let at = |p: &[u8]| p.iter().map(|&c| vec![c]).collect::<Key>();
+        let mut table = vec![0x06, 0x05, t.len() as u8 + 1, t.len() as u8];
+        table.extend(&t);
+        let mut program: Vec<Entry> = ["01 00 0b", "03 01 01 02 01 01", "03 02 01 03 01 01"]
+            .iter()
+            .map(|h| hex(h))
+            .chain([table])
+            .map(|item| Entry {
+                path: at(&[1, 1]),
+                item,
+            })
+            .collect();
+        let ids = Ids::from([1, 3]);
+        program.extend(store::id_set_entries(&at(&[2, 1]), &ids));
+        let out = st.query(&program).unwrap_or_else(|| panic!("refused"));
+        let want = store::id_set_entries(&at(&[3, 1]), &ids);
+        assert!(!want.is_empty());
+        for e in want {
+            assert!(out.windows(e.item.len()).any(|w| w == e.item), "{out:02x?}");
+        }
+    }
+
+    #[test]
+    fn unsupported_steps_refuse_the_program() {
+        let s = crate::calc::sample::build("unsupported");
+        let mut st = Store::open(&s.path).unwrap_or_else(|e| panic!("{e}"));
+        let step = |item: &str| Entry {
+            path: vec![vec![1], vec![1]],
+            item: hex(item),
+        };
+        // Opcode 0x13 with a destination and no source.
+        let program = [step("01 00 13"), step("03 02 01 03 01 01")];
+        assert_eq!(st.query(&program), None);
+        // An empty program still answers an empty node [3].
+        assert!(st.query(&[]).is_some());
     }
 
     #[test]

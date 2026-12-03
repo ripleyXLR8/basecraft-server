@@ -411,9 +411,22 @@ fn download_list(f: &Hosted, p: &mut Pop) -> Option<Vec<u8>> {
 fn query(f: &Hosted, p: &mut Pop) -> Option<Vec<u8>> {
     p.u8()?;
     let program = store::parse_stream(&[], p.block()?).ok()?;
-    let b = f.store.lock().ok()?.query(&program);
-    eprintln!("  query -> {b:02x?}");
+    if std::env::var_os("BASECRAFT_LOG_QUERIES").is_some() {
+        for e in &program {
+            eprintln!("    {} {:02x?}", show(&e.path), e.item);
+        }
+    }
+    let b = f.store.lock().ok()?.query(&program)?;
+    eprintln!("  query -> {}", brief(&b));
     Some(Push::default().data(&b).raw(&[0; 19]).done())
+}
+
+/// A reply for the log: in full when short, else its size and first octets.
+fn brief(b: &[u8]) -> String {
+    match b.len() {
+        0..=32 => format!("{b:02x?}"),
+        n => format!("{n} octets {:02x?}...", &b[..16]),
+    }
 }
 
 /// `0x52`: a length-prefixed timestamp key (UTC), its size on top.

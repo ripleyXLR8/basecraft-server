@@ -130,10 +130,10 @@ pub struct Command<'a> {
 
 pub fn parse_command<'a>(d: &mut Decoder<'a>) -> Result<Command<'a>> {
     let conn_id = d.ulong()?;
-    d.ulong()?; // `1` (🔸 U7)
-    if d.take(4)? != CFM {
-        return Err(Error("missing \\0CFM header"));
-    }
+    // An empty string: its padding octets are often `CFM`, sometimes zero.
+    let n = d.ulong()? as usize;
+    d.take(n)?;
+    d.align(4);
     let code = d.take(4)?.try_into().map_err(|_| Error("short"))?;
     Ok(Command {
         conn_id,
@@ -250,6 +250,14 @@ mod tests {
         assert_eq!(c.code, [10, 0, 0, 0]);
         assert_eq!(c.payload.len(), 10);
         assert_eq!(tickle_reply(), hex_dump("x 02000000 fe01"));
+    }
+
+    #[test]
+    fn tickle_with_zero_padding() {
+        let b = hex_dump("x f812a50c 01000000 00000000 0a000000 00000001 00000006 0000");
+        let c = parse_command(&mut Decoder::new(&b, 0, true)).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!((c.conn_id, c.code), (0x0CA5_12F8, [10, 0, 0, 0]));
+        assert_eq!(c.payload.len(), 10);
     }
 
     #[test]
