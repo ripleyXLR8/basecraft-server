@@ -73,9 +73,14 @@ pub fn run(st: &mut Store, program: &[Entry]) -> Vec<u8> {
                 .map(|(_, ids)| ids.clone())
                 .unwrap_or_default(),
             JOIN => {
-                let pred = path(3)
-                    .and_then(|p| kv(program, &p).remove(&1))
-                    .map(|v| predicate(&v))
+                // One pair per value 1, 2, … (find.md §5).
+                let pred: Vec<Pair> = path(3)
+                    .map(|p| {
+                        kv(program, &p)
+                            .values()
+                            .flat_map(|v| predicate(v))
+                            .collect()
+                    })
                     .unwrap_or_default();
                 join(st, program, &out, &src, &table, &pred)
             }
@@ -233,6 +238,22 @@ struct Pair {
     source: u32,
 }
 
+/// Comparison code of a pair that matches every record (`×`).
+const CARTESIAN: u8 = 6;
+
+/// `source op target` on index keys, which sort as the values do. Codes as
+/// in the file's relationships: 1 `≠`, 2 `<`, 3 `≤`, 4 `>`, 5 `≥` (find.md §5).
+fn compare(op: u8, source: &[u8], target: &[u8]) -> bool {
+    match op {
+        1 => source != target,
+        2 => source < target,
+        3 => source <= target,
+        4 => source > target,
+        5 => source >= target,
+        _ => source == target,
+    }
+}
+
 fn predicate(b: &[u8]) -> Vec<Pair> {
     let mut r = Reader(b);
     let mut out = Vec::new();
@@ -258,9 +279,7 @@ fn join(
     table: &[u8],
     pred: &[Pair],
 ) -> Ids {
-    // ponytail: equality joins only; `<`, `>`, `≠` and `×` predicates
-    // find nothing.
-    if pred.is_empty() || pred.iter().any(|p| p.op != 0) {
+    if pred.is_empty() || pred.iter().any(|p| p.op > CARTESIAN) {
         eprintln!("  join predicate {pred:?} not supported");
         return Ids::new();
     }
@@ -301,16 +320,41 @@ fn join(
     let mut found = Ids::new();
     for g in groups.values() {
         let mut hit: Option<Ids> = None;
-        for p in pred {
-            let idx = st.index(table, p.target);
-            let ids: Ids = g
-                .get(&p.source)
-                .into_iter()
-                .flatten()
-                .filter_map(|k| idx.get(&(0, k.clone())))
-                .flatten()
-                .copied()
+        // Pairs on one target field must hold for the same key of that
+        // field: `≥ a` and `≤ b` make a range (type-ahead portals), not two
+        // tests that different values of a multi-line field could pass.
+        let fields: BTreeSet<u32> = pred.iter().map(|p| p.target).collect();
+        for field in fields {
+            let pairs: Vec<(u8, BTreeSet<Vec<u8>>)> = pred
+                .iter()
+                .filter(|p| p.target == field && p.op != CARTESIAN)
+                .map(|p| (p.op, g.get(&p.source).cloned().unwrap_or_default()))
                 .collect();
+            let ids: Ids = match pairs.as_slice() {
+                [] => st.all_records(table),
+                [(0, keys)] => {
+                    let idx = st.index(table, field);
+                    keys.iter()
+                        .filter_map(|k| idx.get(&(0, k.clone())))
+                        .flatten()
+                        .copied()
+                        .collect()
+                }
+                // ponytail: scans the whole target index; a range lookup on
+                // the smallest and largest source key if it gets slow.
+                _ => st
+                    .index(table, field)
+                    .iter()
+                    .filter(|((sub, t), _)| {
+                        *sub == 0
+                            && t[..] != EMPTY
+                            && pairs
+                                .iter()
+                                .all(|(op, keys)| keys.iter().any(|s| compare(*op, s, t)))
+                    })
+                    .flat_map(|(_, r)| r.iter().copied())
+                    .collect(),
+            };
             hit = Some(match hit {
                 Some(h) => h.intersection(&ids).copied().collect(),
                 None => ids,
@@ -743,6 +787,37 @@ mod tests {
         let f = Finder::parse(&b).unwrap_or_else(|| panic!());
         assert_eq!(f.ranges.len(), 2);
         assert_eq!(f.eval(&mut st), Ids::from([1, 2]));
+    }
+
+    #[test]
+    fn comparative_and_cartesian_joins() {
+        let s = crate::calc::sample::build("join");
+        let mut st = Store::open(&s.path).unwrap_or_else(|e| panic!("{e}"));
+        let t = fmp12::save::path_elem(s.table);
+        let src: Key = vec![vec![9]];
+        // Names: 1 Ada, 2 Grace, 3 Alan. `source op target` on Name.
+        let mut run = |from: &[u32], ops: &[u8]| {
+            let out = BTreeMap::from([(src.clone(), (t.clone(), from.iter().copied().collect()))]);
+            let pred: Vec<Pair> = ops
+                .iter()
+                .map(|&op| Pair {
+                    op,
+                    target: s.name,
+                    source: s.name,
+                })
+                .collect();
+            join(&mut st, &[], &out, &src, &t, &pred)
+        };
+        assert_eq!(run(&[2], &[0]), Ids::from([2]));
+        assert_eq!(run(&[1], &[1]), Ids::from([2, 3]));
+        assert_eq!(run(&[2], &[2]), Ids::new());
+        assert_eq!(run(&[2], &[3]), Ids::from([2]));
+        assert_eq!(run(&[2], &[4]), Ids::from([1, 3]));
+        assert_eq!(run(&[2], &[5]), Ids::from([1, 2, 3]));
+        assert_eq!(run(&[1], &[6]), Ids::from([1, 2, 3]));
+        // A range from two pairs (type-ahead portals): with sources Ada and
+        // Alan, Ada ≤ name ≤ Alan holds for one key of each record.
+        assert_eq!(run(&[1, 3], &[5, 3]), Ids::from([1, 3]));
     }
 
     #[test]
