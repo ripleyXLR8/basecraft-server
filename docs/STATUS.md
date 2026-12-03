@@ -7,12 +7,12 @@ Last updated: 2026-12-03.
 | Measure | Count |
 |---|---|
 | Documented | 17 of 35 milestones |
-| Implemented | 11 of 35 |
+| Implemented | 12 of 35 |
 | Verified with FileMaker Pro 26 | 13 of 35 |
 
 ```
 Documented   ▓▓▓▓▓▓▓▓▓▓░░░░░░░░░░  17/35
-Implemented  ▓▓▓▓▓▓░░░░░░░░░░░░░░  11/35
+Implemented  ▓▓▓▓▓▓▓░░░░░░░░░░░░░  12/35
 Verified     ▓▓▓▓▓▓▓░░░░░░░░░░░░░  13/35
 ```
 
@@ -44,7 +44,7 @@ Protocol documentation, in our own words: [docs/protocol/](protocol/).
 | NET-11 End of session, reconnection | 1 | ✅ capture | ✅ close and connection loss release locks; a session resumes on a new TCP connection with its connection id; `Reconnect` | 2 | ✅ |
 | NET-12 Containers and streaming | 3 | ⬜ | ⬜ | — | ⬜ |
 | NET-13 Find, sort, summaries and scripts run on the server | 2 | 🟡 capture: finds ([find.md](protocol/find.md)); sort is client side | 🚧 find, projection and join steps over the indexes (missing indexes computed); date patterns, unstored calculations, summaries and server scripts to do | 6 | ✅ finds |
-| NET-14 TLS | 2 | ⬜ | ⬜ | — | ⬜ |
+| NET-14 TLS | 2 | 🟡 capture + public doc ([tls.md](protocol/tls.md)): TLS first on 5003, client offer, fallback to clear; a trusted certificate to check | ✅ TLS 1.2/1.3 and clear on one port, chosen by the first octet | 1 | ⬜ handshake reached; FileMaker Pro refused the self-signed certificate and went on in clear |
 | NET-15 HTTPS tunnel | 3 | ⬜ | ⬜ | — | ⬜ |
 | NET-16 Persistent client cache | 3 | ⬜ | ⬜ | — | ⬜ |
 | **NET-17 Reference session (first goal)** | 1 | ✅ commands.md §2 | ✅ | 1 | ✅ |
@@ -82,7 +82,7 @@ Protocol documentation, in our own words: [docs/protocol/](protocol/).
 | Milestone | Prio | Documented | Code | Tests | FileMaker Pro |
 |---|---|---|---|---|---|
 | SEC-01 Network access privileges, IP filtering | 2 | ⬜ | ⬜ | — | ⬜ |
-| SEC-02 Server certificates and TLS | 2 | ⬜ | ⬜ | — | ⬜ |
+| SEC-02 Server certificates and TLS | 2 | 🟡 public doc + capture ([tls.md](protocol/tls.md) §3) | 🚧 `--tls-cert`/`--tls-key` (PEM), `--tls-self-signed`; certificate requests, import and renewal to do | 1 | ⬜ |
 | SEC-03 External accounts (LDAP/AD, OAuth) | 4 | ⬜ | ⬜ | — | ⬜ |
 | SEC-04 Hosting encrypted files | 4 | ⬜ | ⬜ | — | ⬜ |
 | SEC-05 Administrator accounts | 3 | ⬜ | ⬜ | — | ⬜ |
@@ -104,3 +104,4 @@ Protocol documentation, in our own words: [docs/protocol/](protocol/).
 | 2026-12-03 | Finds on the host: QUERY programs decoded from 87 captured programs (find.md); basecraft-server runs find, projection and join steps and answers 80 of them octet for octet like FileMaker Server. FileMaker Pro 26 finds text, number ranges, dates, wildcards and related fields on basecraft-server. |
 | 2026-12-03 | Two FileMaker Pro clients on one file (NET-08, NET-10, NET-11, [notifications.md](protocol/notifications.md)): "record in use" names the other user (error 8003); the host calls `Notify` on each client's own connection after a commit, and the other client's window refreshes; a client that lost its TCP connection resumes with its connection id. Same messages as FileMaker Server, checked with two FileMaker Pro 26 clients on basecraft-server. |
 | 2026-12-03 | Schema edits on a hosted file ([schema.md](protocol/schema.md)): FileMaker Pro 26 adds, renames, retypes and deletes fields, changes field options, adds a table and a relationship, edits a layout, creates and edits a script and a value list on basecraft-server; the file reopens in FileMaker Pro and on FileMaker Server 26. Fixed: the `0x0F` reply carried an extra error code, value uploads and `UPDATE_TABLE` were refused, the `QUERY` structure steps and `COMPARE_MOD_COUNTS` were not answered, and value downloads used a u32 length. |
+| 2026-12-03 | TLS on port 5003 ([tls.md](protocol/tls.md), NET-14, SEC-02): the client opens with a TLS ClientHello and the host either answers it or closes; basecraft-server serves TLS 1.2/1.3 and clear on the same port, with a PEM certificate or a self-signed one made at start. FileMaker Pro 26 completes the handshake up to the certificate check, refuses a self-signed certificate and continues in clear with an orange padlock. |

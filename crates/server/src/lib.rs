@@ -9,17 +9,20 @@ pub mod notify;
 pub mod perform;
 pub mod stack;
 pub mod store;
+pub mod tls;
 
 use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
 use std::io::{self, BufReader};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use basecraft_wire::Decoder;
 use basecraft_wire::giop::{self, Message, MsgType, RequestHeader};
 use basecraft_wire::ior::read_ior;
+
+use tls::Link;
 
 /// Largest message body accepted. NET-01 U2: FileMaker Server's own limit is
 /// unknown; this one only stops a peer from making us buffer without bound.
@@ -37,6 +40,9 @@ pub struct Config {
     /// `idle_timeout`: FileMaker Pro resumes them on a new TCP connection
     /// (notifications.md §5).
     pub parked: Mutex<HashMap<u32, (Instant, perform::Session)>>,
+    /// Set: clients that open with a TLS handshake get TLS, the others are
+    /// served in clear (NET-14, tls.md).
+    pub tls: Option<Arc<rustls::ServerConfig>>,
 }
 
 impl Config {
@@ -49,6 +55,7 @@ impl Config {
             server_id,
             host,
             parked: Mutex::default(),
+            tls: None,
         }
     }
 }
@@ -76,31 +83,37 @@ pub fn serve(listener: TcpListener, config: Arc<Config>) -> io::Result<()> {
             let peer = stream
                 .peer_addr()
                 .unwrap_or(SocketAddr::from(([0, 0, 0, 0], 0)));
-            eprintln!("{peer} connected");
-            let writer = match stream.try_clone() {
-                Ok(w) => w,
+            let link = stream
+                .set_read_timeout(Some(config.idle_timeout))
+                .and_then(|()| Link::accept(stream, config.tls.as_ref()));
+            let link = match link {
+                Ok(l) => l,
                 Err(e) => {
                     eprintln!("{peer}: {e}");
                     return;
                 }
             };
+            eprintln!(
+                "{peer} connected{}",
+                if link.is_tls() { " (TLS)" } else { "" }
+            );
             let session = perform::Session::new([0; 16]);
-            session.outbox.attach(writer, 0);
+            session.outbox.attach(link.clone(), 0);
             let mut c = Connection {
                 peer,
                 config,
-                stream: stream.try_clone().ok(),
+                stream: link.clone(),
                 active: None,
                 connected_at: Instant::now(),
                 session,
             };
-            let end = c.run(&stream);
+            let end = c.run(&link);
             c.end();
             eprintln!(
                 "{peer} closed: {}",
                 end.map_or_else(|e| e.to_string(), |r| r.into())
             );
-            let _ = stream.shutdown(std::net::Shutdown::Both);
+            let _ = link.socket().shutdown(std::net::Shutdown::Both);
         });
     }
     Ok(())
@@ -110,7 +123,7 @@ struct Connection {
     peer: SocketAddr,
     config: Arc<Config>,
     /// Handed to the session's outbox at `Connect` or on a resumption.
-    stream: Option<TcpStream>,
+    stream: Link,
     /// Connection id of the current `Connect` (NET-02 B-1).
     active: Option<u32>,
     connected_at: Instant,
@@ -157,8 +170,7 @@ impl Connection {
         self.session.outbox.send(b)
     }
 
-    fn run(&mut self, stream: &TcpStream) -> io::Result<&'static str> {
-        stream.set_read_timeout(Some(self.config.idle_timeout))?;
+    fn run(&mut self, stream: &Link) -> io::Result<&'static str> {
         let mut r = BufReader::new(stream);
         // NET-01 B-17: CloseConnection uses the last request's version, 1.0 if none.
         let mut last_minor = 0;
@@ -279,9 +291,7 @@ impl Connection {
                 salt.copy_from_slice(&header[..16]);
                 self.session.close(&self.config.host);
                 self.session = perform::Session::new(salt);
-                if let Some(w) = self.stream.as_ref().and_then(|s| s.try_clone().ok()) {
-                    self.session.outbox.attach(w, id);
-                }
+                self.session.outbox.attach(self.stream.clone(), id);
                 let block =
                     fm::server_block(&header, &self.config.server_name, &self.config.server_id);
                 eprintln!("{} -> connection id {id:08x}", self.peer);
@@ -371,9 +381,7 @@ impl Connection {
                 eprintln!("{} resumes connection id {id:08x}", self.peer);
                 self.session.close(&self.config.host);
                 self.session = s;
-                if let Some(w) = self.stream.as_ref().and_then(|s| s.try_clone().ok()) {
-                    self.session.outbox.attach(w, id);
-                }
+                self.session.outbox.attach(self.stream.clone(), id);
                 self.active = Some(id);
                 return;
             }

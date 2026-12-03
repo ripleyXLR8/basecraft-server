@@ -14,6 +14,10 @@ fmstore = { git = "https://github.com/ripleyXLR8/basecraft", rev = "02a9b0ccc52f
 cal02 = { git = "https://github.com/ripleyXLR8/basecraft", rev = "02a9b0ccc52f83fb184d4831fa0de9a5988d0928" }
 hmac = "0.13.0"
 sha1 = "0.11.0"
+# TLS on port 5003 (NET-14): pure Rust, ring provider, no OpenSSL.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# Self-signed certificate for --tls-self-signed (SEC-02).
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 
 [lints]
 workspace = true

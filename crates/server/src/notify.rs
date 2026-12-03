@@ -5,7 +5,6 @@
 //! bidirectionally); there is no separate callback connection.
 
 use std::io::{self, Write};
-use std::net::TcpStream;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -13,6 +12,7 @@ use basecraft_wire::Encoder;
 use basecraft_wire::giop::{self, RequestHeader};
 
 use crate::fm;
+use crate::tls::Link;
 
 /// Message codes (notifications.md §3).
 pub const RECORD_NEW: u32 = 0x101;
@@ -67,7 +67,7 @@ pub struct Outbox(Mutex<State>);
 
 #[derive(Default)]
 struct State {
-    stream: Option<TcpStream>,
+    stream: Option<Link>,
     conn: u32,
     /// Host-initiated request ids are odd (GIOP 1.2 bidirectional).
     next_id: u32,
@@ -78,7 +78,7 @@ struct State {
 
 impl Outbox {
     /// A (new) TCP connection now carries this logical connection.
-    pub fn attach(&self, stream: TcpStream, conn: u32) {
+    pub fn attach(&self, stream: Link, conn: u32) {
         if let Ok(mut s) = self.0.lock() {
             *s = State {
                 stream: Some(stream),
@@ -96,9 +96,9 @@ impl Outbox {
     }
 
     pub fn send(&self, b: &[u8]) -> io::Result<()> {
-        let mut s = self.0.lock().map_err(|_| io::ErrorKind::Other)?;
-        match s.stream.as_mut() {
-            Some(w) => w.write_all(b),
+        let s = self.0.lock().map_err(|_| io::ErrorKind::Other)?;
+        match s.stream.as_ref() {
+            Some(mut w) => w.write_all(b),
             None => Err(io::ErrorKind::NotConnected.into()),
         }
     }
@@ -134,7 +134,7 @@ impl Outbox {
         }
         out.extend(notify_request(s.next_id, s.conn, &data));
         s.next_id += 2;
-        if let Some(w) = s.stream.as_mut()
+        if let Some(mut w) = s.stream.as_ref()
             && let Err(e) = w.write_all(&out)
         {
             eprintln!("notify: {e}");

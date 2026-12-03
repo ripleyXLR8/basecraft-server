@@ -9,6 +9,7 @@ These pages describe the protocol that FileMaker Pro 26 uses to work with a file
 | [commands.md](commands.md) | per-opcode argument stacks and replies seen in a live session, and the order of commands for open → edit → commit |
 | [notifications.md](notifications.md) | two clients: record in use, change notifications, resumption after a lost connection |
 | [schema.md](schema.md) | schema edits: uploads, `UPDATE_TABLE`, structure steps of `QUERY`, cache checks, what the host changes itself |
+| [tls.md](tls.md) | TLS on port 5003: when it starts, what the client offers, certificates, fallback to clear |
 | [authentication.md](authentication.md) | how account names and passwords are protected on the wire, recovered by the host and checked against the file, with test vectors |
 | this page | the layers and the session sequence, step by step |
 
@@ -37,7 +38,7 @@ Each step lists the operations involved, then what is known about the payload.
 
 ### 2.1 Connect and handshake
 
-1. **TCP and TLS.** The client first tries TLS on 5003. If the host is not configured for TLS, the host closes the connection and the client reconnects in clear (NET-01 B-18). (confirmed)
+1. **TCP and TLS.** The client first tries TLS on 5003. If the host is not configured for TLS, the host closes the connection and the client reconnects in clear (NET-01 B-18, [tls.md](tls.md)). (confirmed)
 2. **Interface check.**
    - `_is_a("IDL:RCFMP12:1.0")`: the host must answer TRUE. (confirmed)
    - The host must also answer `LocateRequest` for the key with OBJECT_HERE. (confirmed)
@@ -181,7 +182,7 @@ To let FileMaker Pro open a hosted file and edit one record:
 - finds on the host (`0x56`);
 - containers (`0x58`, `0x60`–`0x63`);
 - scripts on the server;
-- TLS.
+- TLS ([tls.md](tls.md)).
 
 ## 4. Open questions
 
