@@ -6,14 +6,14 @@ Last updated: 2026-12-03.
 
 | Measure | Count |
 |---|---|
-| Documented | 17 of 35 milestones |
+| Documented | 18 of 35 milestones |
 | Implemented | 12 of 35 |
-| Verified with FileMaker Pro 26 | 13 of 35 |
+| Verified with FileMaker Pro 26 | 15 of 35 |
 
 ```
-Documented   ▓▓▓▓▓▓▓▓▓▓░░░░░░░░░░  17/35
+Documented   ▓▓▓▓▓▓▓▓▓▓░░░░░░░░░░  18/35
 Implemented  ▓▓▓▓▓▓▓░░░░░░░░░░░░░  12/35
-Verified     ▓▓▓▓▓▓▓░░░░░░░░░░░░░  13/35
+Verified     ▓▓▓▓▓▓▓▓▓░░░░░░░░░░░  15/35
 ```
 
 ## What each column means
@@ -44,7 +44,7 @@ Protocol documentation, in our own words: [docs/protocol/](protocol/).
 | NET-11 End of session, reconnection | 1 | ✅ capture | ✅ close and connection loss release locks; a session resumes on a new TCP connection with its connection id; `Reconnect` | 2 | ✅ |
 | NET-12 Containers and streaming | 3 | ⬜ | ⬜ | — | ⬜ |
 | NET-13 Find, sort, summaries and scripts run on the server | 2 | 🟡 capture: finds ([find.md](protocol/find.md)); sort is client side | 🚧 find, projection and join steps over the indexes (missing indexes computed), unstored calculations evaluated on the host, date patterns; all 87 captured programs answered like FileMaker Server; summaries and server scripts to do | 7 | ✅ finds |
-| NET-14 TLS | 2 | 🟡 capture + public doc ([tls.md](protocol/tls.md)): TLS first on 5003, client offer, fallback to clear; a trusted certificate to check | ✅ TLS 1.2/1.3 and clear on one port, chosen by the first octet | 1 | ⬜ handshake reached; FileMaker Pro refused the self-signed certificate and went on in clear |
+| NET-14 TLS | 2 | ✅ capture + public doc ([tls.md](protocol/tls.md)); `Notify` over TLS to check | ✅ TLS 1.2/1.3 and clear on one port, chosen by the first octet | 1 | ✅ trusted certificate and host name: green padlock, login, edit, commit |
 | NET-15 HTTPS tunnel | 3 | ⬜ | ⬜ | — | ⬜ |
 | NET-16 Persistent client cache | 3 | ⬜ | ⬜ | — | ⬜ |
 | **NET-17 Reference session (first goal)** | 1 | ✅ commands.md §2 | ✅ | 1 | ✅ |
@@ -82,7 +82,7 @@ Protocol documentation, in our own words: [docs/protocol/](protocol/).
 | Milestone | Prio | Documented | Code | Tests | FileMaker Pro |
 |---|---|---|---|---|---|
 | SEC-01 Network access privileges, IP filtering | 2 | ⬜ | ⬜ | — | ⬜ |
-| SEC-02 Server certificates and TLS | 2 | 🟡 public doc + capture ([tls.md](protocol/tls.md) §3) | 🚧 `--tls-cert`/`--tls-key` (PEM), `--tls-self-signed`; certificate requests, import and renewal to do | 1 | ⬜ |
+| SEC-02 Server certificates and TLS | 2 | 🟡 public doc + capture ([tls.md](protocol/tls.md) §3) | 🚧 `--tls-cert`/`--tls-key` (PEM), `--tls-self-signed`; certificate requests, import and renewal to do | 1 | ✅ PEM certificate trusted by Windows |
 | SEC-03 External accounts (LDAP/AD, OAuth) | 4 | ⬜ | ⬜ | — | ⬜ |
 | SEC-04 Hosting encrypted files | 4 | ⬜ | ⬜ | — | ⬜ |
 | SEC-05 Administrator accounts | 3 | ⬜ | ⬜ | — | ⬜ |
@@ -107,3 +107,4 @@ Protocol documentation, in our own words: [docs/protocol/](protocol/).
 | 2026-12-03 | TLS on port 5003 ([tls.md](protocol/tls.md), NET-14, SEC-02): the client opens with a TLS ClientHello and the host either answers it or closes; basecraft-server serves TLS 1.2/1.3 and clear on the same port, with a PEM certificate or a self-signed one made at start. FileMaker Pro 26 completes the handshake up to the certificate check, refuses a self-signed certificate and continues in clear with an orange padlock. |
 | 2026-12-03 | Stored calculations on a hosted file (NET-06, [schema.md](protocol/schema.md) §4.1): after FileMaker Pro adds a stored calculation or changes its formula, basecraft-server computes it for every record with BaseCraft's formula engine and announces the records node, as FileMaker Server does; FileMaker Pro 26 shows the values at once, and the file reopens. Record edits carry their own calculation values from the client. The session replay now matches FileMaker Server's records, calculations included. |
 | 2026-12-03 | Finds (NET-13, [find.md](protocol/find.md)): finds on unstored calculations (the host evaluates the formula for each record) and date patterns such as `*/11/*`. Replayed in session order, all 87 captured `QUERY` programs get FileMaker Server's reply octet for octet. FileMaker Pro 26 finds `Len = 5` on an unstored calculation and `*/11/*` on a date on basecraft-server. |
+| 2026-12-03 | TLS checked with FileMaker Pro 26 ([tls.md](protocol/tls.md) §3.4, §4): with a certificate trusted by Windows and the host opened by name, the session stays in TLS 1.3 (green padlock), and login, edit and commit work. Opened by IP address, the same certificate is refused and the client falls back to clear. |

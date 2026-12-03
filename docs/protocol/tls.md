@@ -41,13 +41,17 @@ So any modern TLS 1.2/1.3 server stack is accepted. basecraft-server negotiates 
    - the login dialog and the document window show an **orange padlock**; clicking it opens the Windows certificate viewer on the host's certificate ("this root certificate is not trusted");
    - login, browsing and editing work, in clear.
 3. **No TLS at all.** Against a host that closes the ClientHello, FileMaker Pro sends `Connect`, then `Disconnect`, and shows the dialog *The connection to "host:5003" is not encrypted… Connect anyway?* with a checkbox *Always permit connection to this host*. The same dialog has a variant *FileMaker Pro cannot verify the identity of "host:5003"* with a *Show certificate* button. (confirmed) It did not appear for a self-signed certificate; when it does is (to verify).
-4. **Trusted certificate.** With a certificate that Windows trusts (signed by a trusted authority, or a test root added to the user's trust store), the session should stay in TLS with a closed padlock. (to verify: needs a trusted certificate on the test machine)
+4. **Trusted certificate, host name.** With the RSA test certificate added to the Windows user's trusted root store (confirmed):
+   - opened as `fmp://127.0.0.3/…`, FileMaker Pro still ended the handshake with `certificate_unknown` and fell back to clear, although the certificate has an IP SAN `127.0.0.3` and CN `127.0.0.3`, and Windows now shows it as valid. An IP address in the URL is not matched against the certificate;
+   - opened as `fmp://localhost/…` (DNS SAN `localhost`), the handshake completed in TLS 1.3, the session stayed on that one TLS connection with no fallback, and the login dialog and the document window show a **green padlock**.
+
+   So the client trusts the Windows root store and checks the host name against the certificate's DNS names; a TLS session needs a host name, not an IP address. Whether a trusted certificate for an IP address can ever pass is (to verify).
 5. **"Always permit".** Where the client stores the *Always permit connection to this host* choice is (to verify); it is not under the FileMaker Pro `Preferences` key of the Windows registry.
 
 ## 4. Inside TLS
 
-- GIOP inside TLS is the same as in clear: same messages, same object key, same `Connect` and `Perform`. (confirmed with a test client; with FileMaker Pro, (to verify), see §3.4)
-- The credential protection of [authentication.md](authentication.md) still applies inside TLS. (to verify)
+- GIOP inside TLS is the same as in clear: same messages, same object key, same `_is_a`, single `Connect` (no `Disconnect` and second `Connect`, no warning) and `Perform`. FileMaker Pro 26 logged in, browsed, edited a field and committed it (`LOCK`, `UPLOAD`, `COMMIT_RECORDS`) over TLS; the change was in the hosted file afterwards. (confirmed)
+- The credential protection of [authentication.md](authentication.md) still applies inside TLS: the host recovered the account and password with the same scheme. (confirmed)
 - `Notify` calls from the host go over the same TLS connection. (to verify with FileMaker Pro)
 
 ## 5. basecraft-server
@@ -58,6 +62,6 @@ basecraft-server --databases DIR --tls-self-signed
 ```
 
 - `--tls-cert` takes a PEM file with the certificate chain (leaf first) and `--tls-key` a PEM private key (PKCS#8, PKCS#1 or SEC1).
-- `--tls-self-signed` makes a new ECDSA P-256 certificate at each start. Its common name is the server name; its alternative names are the server name, `localhost` and the bound address. The certificate is printed on standard error. FileMaker Pro will not trust it (§3.2), so it only serves tests.
+- `--tls-self-signed` makes a new ECDSA P-256 certificate at each start. Its common name is the server name; its alternative names are the server name, `localhost` and the bound address. The certificate is printed on standard error. FileMaker Pro will not trust it (§3.2), so it only serves tests. For a TLS session, use a certificate for a host name that the client's Windows trusts (§3.4).
 - With either option, a connection that starts with a TLS handshake gets TLS; any other is served in clear. Without them, TLS handshakes are closed with nothing sent, like FileMaker Server without a custom certificate.
 - TLS 1.2 and 1.3 only, through rustls with the ring provider.
