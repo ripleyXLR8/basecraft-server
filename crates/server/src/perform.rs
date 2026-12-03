@@ -374,7 +374,7 @@ fn download(f: &Hosted, s: &Session, h: &Header, p: &mut Pop) -> Option<Vec<u8>>
     let mut r = Push::default();
     match &found {
         Found::Node(b, marks) => {
-            let (piece, next) = piece(b, marks, from, s.cap.saturating_sub(64));
+            let (piece, next) = piece(b, marks, from, room(s.cap));
             let mut pos = [0u8; 21];
             if let Some(n) = next {
                 pos[..8].copy_from_slice(&(n as u64).to_be_bytes());
@@ -396,6 +396,14 @@ fn download(f: &Hosted, s: &Session, h: &Header, p: &mut Pop) -> Option<Vec<u8>>
     };
     eprintln!("  download {} from {from} -> {size} octets", show(&key));
     Some(r.done())
+}
+
+/// Room for a piece of a long download: the reply's capacity, but no
+/// more than the 1 MiB a command stack may hold (interfaces.md §2.2: a
+/// larger reply made FileMaker Pro report a lack of memory), less the
+/// reply's own fields.
+fn room(cap: usize) -> usize {
+    cap.min(0x10_0000).saturating_sub(512)
 }
 
 /// Where a continued download resumes: the reply's position block (its

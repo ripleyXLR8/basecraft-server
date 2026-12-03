@@ -96,7 +96,7 @@ It then reads the file with `DOWNLOAD_FILE` `0x5F` (confirmed for files of a few
 | u32 | largest reply: `00 0f ff fa` |
 | u32 | 0 |
 | u64 | 0, read as the offset (to verify with a larger file) |
-| text | the folder under the base directory, each component followed by U+E000 (`Contacts⁅E000⁆PicOpen⁅E000⁆`, `Secure⁅E000⁆1⁅E000⁆C2C5…⁅E000⁆`) |
+| text | the folder under the base directory, each component followed by U+E000 (`Contacts`, U+E000, `PicOpen`, U+E000) |
 | text | the file name (`pic.png`; `547F_129` for secure storage) |
 | text | the MD5 in hexadecimal (of the file as stored: encrypted for secure storage) |
 | key | the table |
