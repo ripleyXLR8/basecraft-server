@@ -179,6 +179,17 @@ fn filemaker_session_handshake() {
     let m = c.call_ok("Tickle", &tickle);
     assert_eq!(Client::octets(&m), [0xFE, 0x01]);
 
+    // A connection id this host never issued (or that was disconnected) is
+    // refused with BAD_PARAM, like FileMaker Server: the client then makes a
+    // fresh Connect instead of logging in on an empty session.
+    for id in [c2 ^ 1, c1] {
+        let stale = Client::command(id, [10, 0, 0, 0], &hex("00000001 0000003d 0000"));
+        assert_eq!(
+            c.exception_id(fm::OBJECT_KEY, "Tickle", &stale),
+            "IDL:omg.org/CORBA/BAD_PARAM:1.0"
+        );
+    }
+
     // A command frame too short for its header: BAD_PARAM (interfaces.md §1.4).
     let mut e = Encoder::new(true);
     e.ulong(c2);
