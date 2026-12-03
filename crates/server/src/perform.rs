@@ -107,8 +107,20 @@ const DONE: [u8; 23] = {
     b
 };
 
-fn has_fmapp(s: &fmp12::security::Session) -> bool {
+/// FileMaker network access: the account's set has `fmapp`, or the file
+/// shares `fmapp` with all users (key 02 = `01 00`; with `01 01` only the
+/// listed sets have it).
+fn has_fmapp(st: &store::Store, s: &fmp12::security::Session) -> bool {
     s.extended().iter().any(|k| k.eq_ignore_ascii_case("fmapp"))
+        || st
+            .security
+            .extended
+            .iter()
+            .filter(|e| e.keyword.eq_ignore_ascii_case("fmapp"))
+            .any(|e| {
+                let at = [vec![23], vec![3], vec![5], fmp12::save::path_elem(e.id)];
+                st.value(&at, 2).as_deref() == Some(&[1, 0][..])
+            })
 }
 
 fn code(e: u16) -> Vec<u8> {
@@ -206,7 +218,7 @@ fn file_list(host: &Host, s: &Session, server: &str, p: &mut Pop) -> Vec<u8> {
     for f in host.files.iter().filter(|f| f.state() != FileState::Closed) {
         let Ok(st) = f.store.lock() else { continue };
         match st.security.login(&account, &password) {
-            Ok(sess) if has_fmapp(&sess) => listed.push((f, st.value(&[vec![2]], 24))),
+            Ok(sess) if has_fmapp(&st, &sess) => listed.push((f, st.value(&[vec![2]], 24))),
             Err(LoginError::Invalid) if st.security.account_named(&account).is_some() => {
                 bad_password = true
             }
@@ -317,11 +329,14 @@ fn login(host: &Host, f: &Hosted, s: &mut Session, p: &mut Pop) -> Option<Vec<u8
         return refuse(err::INVALID_LOGIN);
     };
     // ponytail: no lock-out after repeated failures (authentication.md §4.3 step 5).
-    let result = st.security.login(&account, &password);
+    let result = st
+        .security
+        .login(&account, &password)
+        .map(|sess| (has_fmapp(&st, &sess), sess));
     drop(st);
     let open = s.open.entry(f.id).or_default();
     match result {
-        Ok(sess) if has_fmapp(&sess) => {
+        Ok((true, sess)) => {
             let set = sess.privileges().id;
             eprintln!("  login to {:?} ok, privilege set {set}", f.name);
             open.login = Some(sess);
@@ -888,6 +903,46 @@ mod tests {
         assert_eq!(list("Admin", "wrong1"), 212);
         assert_eq!(list("nofmapp", "test123"), 9);
         assert_eq!(list("nobody", "x"), 9);
+    }
+
+    #[test]
+    fn fmapp_for_all_users() {
+        let t = setup("fmapp-all");
+        let Ok(mut st) = t.host.files[0].store.lock() else {
+            panic!("store lock")
+        };
+        let sess = st
+            .security
+            .login("nofmapp", "test123")
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        assert!(!has_fmapp(&st, &sess));
+        let Some(id) = st
+            .security
+            .extended
+            .iter()
+            .find(|e| e.keyword == "fmapp")
+            .map(|e| e.id)
+        else {
+            panic!("no fmapp")
+        };
+        let at = |v: [u8; 2]| {
+            let k = vec![
+                vec![23],
+                vec![3],
+                vec![5],
+                fmp12::save::path_elem(id),
+                fmp12::save::path_elem(2),
+            ];
+            (k, Upload::Put(v.to_vec()))
+        };
+        // Key 02 = 01 00: every account has network access.
+        let (k, u) = at([1, 0]);
+        st.upload(&k, u).unwrap_or_else(|e| panic!("{e}"));
+        assert!(has_fmapp(&st, &sess));
+        // 01 01: only the listed sets.
+        let (k, u) = at([1, 1]);
+        st.upload(&k, u).unwrap_or_else(|e| panic!("{e}"));
+        assert!(!has_fmapp(&st, &sess));
     }
 
     #[test]
