@@ -30,7 +30,7 @@ The two projects are separate and share no code.
 
 **Its behaviour comes from these sources:**
 - protocol captures;
-- the public Claris documentation;
+- the public Claris documentation.
 
 **What the repository contains:**
 - Rust code written for this project;
