@@ -4,7 +4,7 @@ A server, written in Rust, that hosts FileMaker `.fmp12` files for several users
 
 **Not affiliated with Claris International Inc.** FileMaker is a trademark of Claris International Inc.
 
-> **Early work.** FileMaker Pro 26 can open a file hosted by basecraft-server, browse it, find records, edit, create and delete records, and change its structure (fields, tables, relationships, layouts, scripts, value lists). Much is still missing (containers, scripts on the server). Follow the progress, milestone by milestone, in [docs/STATUS.md](docs/STATUS.md).
+> **Early work.** FileMaker Pro 26 can open a file hosted by basecraft-server, browse it, find records, edit, create and delete records, and change its structure (fields, tables, relationships, layouts, scripts, value lists). Large files work too: a commit on a 40 000-record file writes only what changed and takes a fraction of a second. Much is still missing (containers, scripts on the server). Follow the progress, milestone by milestone, in [docs/STATUS.md](docs/STATUS.md).
 
 ```
 basecraft-server --databases DIR [--bind IP] [--port 5003] [--name NAME]

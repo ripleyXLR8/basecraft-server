@@ -5,7 +5,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use fmp12::Chunk;
 use fmp12::security::LoginError;
 use fmp12::write::{Entry, Item};
 
@@ -383,11 +382,7 @@ fn download_list(f: &Hosted, p: &mut Pop) -> Option<Vec<u8>> {
     let base = p.key()?;
     p.u8()?;
     let list = p.block()?;
-    let ids: BTreeSet<u32> = fmp12::chunk::parse(list)
-        .ok()?
-        .iter()
-        .flat_map(fmp12::save::read_id_set)
-        .collect();
+    let ids = store::ids_in([list]);
     let b = f.store.lock().ok()?.download_list(&base, &ids);
     eprintln!(
         "  download list {} {ids:?} -> {} octets",
@@ -599,47 +594,16 @@ fn commit(host: &Host, f: &Hosted, s: &mut Session, h: &Header, p: &mut Pop) -> 
     p.u32()?;
     p.u16()?;
     let list = store::parse_stream(&[], p.block()?).ok()?;
-    let mut changes = Vec::new();
-    let mut codes = Vec::new();
-    for e in &list {
-        let int = |i: usize| e.path.get(i).and_then(|c| fmp12::path_int(c));
-        if int(1) != Some(5) || e.item == [0x80] {
-            continue;
-        }
-        let item = fmp12::chunk::parse(&e.item).ok()?;
-        let table = e.path[0].clone();
-        match (e.path.len(), item.first()) {
-            (2, Some(Chunk::Kv { key, data })) => {
-                let delete = *data == [3];
-                codes.push(if delete {
-                    notify::RECORD_DELETE
-                } else {
-                    notify::RECORD_NEW
-                });
-                changes.push(Change {
-                    table,
-                    record: *key,
-                    delete,
-                })
-            }
-            (3, Some(_)) => {
-                codes.push(notify::RECORD_EDIT);
-                changes.push(Change {
-                    table,
-                    record: int(2)?,
-                    delete: false,
-                })
-            }
-            _ => {}
-        }
-    }
+    let (changes, codes): (Vec<Change>, Vec<u32>) = listed(&list)?.into_iter().unzip();
     if f.state() == FileState::Paused {
         eprintln!("  commit refused: file paused");
         return Some(code(err::FILE_LOCKED));
     }
     let open = s.open.get_mut(&h.file)?;
     let mut st = f.store.lock().ok()?;
+    let t = std::time::Instant::now();
     let result = st.commit(&open.uploads, &changes);
+    let took = t.elapsed();
     let recs: Vec<Key> = changes
         .iter()
         .map(|c| vec![c.table.clone(), vec![5], fmp12::save::path_elem(c.record)])
@@ -651,7 +615,7 @@ fn commit(host: &Host, f: &Hosted, s: &mut Session, h: &Header, p: &mut Pop) -> 
         .retain(|k, (o, _)| *o != s.owner || !recs.contains(k));
     match result {
         Ok(()) => {
-            eprintln!("  commit {changes:?}: saved");
+            eprintln!("  commit {changes:?}: saved in {took:?}");
             drop(st);
             for (code, key) in codes.into_iter().zip(&recs) {
                 host.notify(f.id, s.owner, |sub| {
@@ -665,6 +629,44 @@ fn commit(host: &Host, f: &Hosted, s: &mut Session, h: &Header, p: &mut Pop) -> 
             Some(code(err::FILE_LOCKED))
         }
     }
+}
+
+/// The records a `COMMIT_RECORDS` list names, with their notification:
+/// `[T].[5]` key R = 1 (new) or 3 (deleted), or `[T].[5].[R]` (edited).
+/// R is a key number: 2 octets past 127, 3 past 16 511.
+fn listed(list: &[Entry]) -> Option<Vec<(Change, u32)>> {
+    let mut out = Vec::new();
+    for e in list {
+        let int = |i: usize| e.path.get(i).and_then(|c| fmp12::save::key_int(c));
+        if int(1) != Some(5) || e.item == [0x80] {
+            continue;
+        }
+        let (record, what) = match e.path.len() {
+            2 => match fmstore::stream::decode(&e.item).ok()?.as_slice() {
+                [i] => match &i.event {
+                    fmstore::stream::Event::Value { key, value, .. } => {
+                        let what = if *value == [3] {
+                            notify::RECORD_DELETE
+                        } else {
+                            notify::RECORD_NEW
+                        };
+                        (fmp12::save::key_int(key)?, what)
+                    }
+                    _ => continue,
+                },
+                _ => continue,
+            },
+            3 => (int(2)?, notify::RECORD_EDIT),
+            _ => continue,
+        };
+        let change = Change {
+            table: e.path[0].clone(),
+            record,
+            delete: what == notify::RECORD_DELETE,
+        };
+        out.push((change, what));
+    }
+    Some(out)
 }
 
 /// `0x3F`: the session watches the file; its subscription id is on top
@@ -966,6 +968,33 @@ mod tests {
     }
 
     #[test]
+    fn commit_lists_large_record_ids() {
+        let t = vec![0x80, 1];
+        let item = |id: u32, v: u8| {
+            let key = fmp12::save::path_elem(id);
+            let ev = fmstore::stream::Event::Value {
+                key,
+                value: vec![v],
+                flags: 0,
+            };
+            fmstore::stream::encode(&[ev]).unwrap_or_default()
+        };
+        let list: Vec<Entry> = [(5, 1), (300, 3), (40_001, 1)]
+            .into_iter()
+            .map(|(id, v)| Entry {
+                path: vec![t.clone(), vec![5]],
+                item: item(id, v),
+            })
+            .collect();
+        let got: Vec<(u32, bool)> = listed(&list)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(c, _)| (c.record, c.delete))
+            .collect();
+        assert_eq!(got, [(5, false), (300, true), (40_001, false)]);
+    }
+
+    #[test]
     fn edit_create_delete_commit() {
         let t = setup("commit");
         let mut s = Session::new(SALT);
@@ -1008,7 +1037,10 @@ mod tests {
             2,
             &[(fx.id, "2"), (fx.name, "Grace"), (fx.city, "Cambridge")],
         );
-        let set = fmp12::save::id_set(&[fx.city].into()).unwrap_or_default();
+        let set = store::id_set_entries(&[], &[fx.city].into())
+            .into_iter()
+            .flat_map(|e| e.item)
+            .collect::<Vec<u8>>();
         let mut list = vec![0x20, 0x02, 0x80];
         list.extend(set);
         list.push(0x40);
@@ -1313,7 +1345,10 @@ mod tests {
             .unwrap_or_else(|e| panic!("{e}"));
         ed.delete_field(fx.table, fx.city)
             .unwrap_or_else(|e| panic!("{e}"));
-        let edited = fmp12::File::from_bytes(ed.finish()).unwrap_or_else(|e| panic!("{e}"));
+        let edited = ed
+            .finish()
+            .and_then(fmp12::File::from_bytes)
+            .unwrap_or_else(|e| panic!("{e}"));
         let mut es: Vec<Entry> = fmp12::write::entries(&edited)
             .unwrap_or_default()
             .into_iter()
@@ -1509,7 +1544,10 @@ mod tests {
                 ),
             )
             .unwrap_or_else(|e| panic!("{e}"));
-        let edited = fmp12::File::from_bytes(ed.finish()).unwrap_or_else(|e| panic!("{e}"));
+        let edited = ed
+            .finish()
+            .and_then(fmp12::File::from_bytes)
+            .unwrap_or_else(|e| panic!("{e}"));
         let mut es: Vec<Entry> = fmp12::write::entries(&edited)
             .unwrap_or_default()
             .into_iter()

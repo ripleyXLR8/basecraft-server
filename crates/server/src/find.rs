@@ -96,12 +96,7 @@ pub fn run(st: &mut Store, program: &[Entry]) -> Vec<u8> {
             path: p.clone(),
             item: vec![0x80],
         });
-        if let Some(item) = fmp12::save::id_set(ids) {
-            es.push(Entry {
-                path: p.clone(),
-                item,
-            });
-        }
+        es.extend(store::id_set_entries(p, ids));
     }
     fmp12::write::sort(&mut es);
     store::stream(es.iter(), 1)
@@ -208,13 +203,12 @@ fn kv(program: &[Entry], path: &[Vec<u8>]) -> BTreeMap<u32, Vec<u8>> {
 
 /// The record-id set the client wrote at `path`.
 fn ids_at(program: &[Entry], path: &[Vec<u8>]) -> Ids {
-    program
-        .iter()
-        .filter(|e| e.path == path)
-        .filter_map(|e| fmp12::chunk::parse(&e.item).ok())
-        .flatten()
-        .flat_map(|c| fmp12::save::read_id_set(&c))
-        .collect()
+    store::ids_in(
+        program
+            .iter()
+            .filter(|e| e.path == path)
+            .map(|e| e.item.as_slice()),
+    )
 }
 
 /// `0x0A`: the records of `master` that every finder of the request at
