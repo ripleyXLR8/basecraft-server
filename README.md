@@ -4,20 +4,21 @@ A server, written in Rust, that hosts FileMaker `.fmp12` files for several users
 
 **Not affiliated with Claris International Inc.** FileMaker is a trademark of Claris International Inc.
 
-> **Early work.** FileMaker Pro 26 can open a file hosted by basecraft-server, browse it, find records, edit, create and delete records, and change its structure (fields, tables, relationships, layouts, scripts, value lists). Much is still missing (TLS, containers, scripts on the server). Follow the progress, milestone by milestone, in [docs/STATUS.md](docs/STATUS.md).
+> **Early work.** FileMaker Pro 26 can open a file hosted by basecraft-server, browse it, find records, edit, create and delete records, and change its structure (fields, tables, relationships, layouts, scripts, value lists). Much is still missing (containers, scripts on the server; TLS is in, but not yet checked with a certificate FileMaker Pro trusts). Follow the progress, milestone by milestone, in [docs/STATUS.md](docs/STATUS.md).
 
 ```
 basecraft-server --databases DIR [--bind IP] [--port 5003] [--name NAME]
+                 [--tls-cert PEM --tls-key PEM | --tls-self-signed]
 ```
 
-Every `.fmp12` file at the top of `DIR` is hosted. Back up the folder first: commits are written to the files.
+Every `.fmp12` file at the top of `DIR` is hosted. With a TLS option, clients that open with a TLS handshake get TLS on the same port and the others are served in clear ([docs/protocol/tls.md](docs/protocol/tls.md)); FileMaker Pro only stays in TLS with a certificate it trusts. Back up the folder first: commits are written to the files.
 
 ## Progress
 
 | Measure | Count |
 |---|---|
 | Documented | 17 of 35 milestones |
-| Implemented | 11 of 35 |
+| Implemented | 12 of 35 |
 | Verified with FileMaker Pro 26 | 13 of 35 |
 
 The details, area by area, are in [docs/STATUS.md](docs/STATUS.md).
