@@ -2,6 +2,7 @@
 //! on port 5003 (NET-01, NET-02, docs/protocol).
 
 pub mod auth;
+pub mod find;
 pub mod fm;
 pub mod hosting;
 pub mod perform;

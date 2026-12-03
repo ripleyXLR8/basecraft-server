@@ -9,6 +9,7 @@ use fmp12::Chunk;
 use fmp12::security::Security;
 use fmp12::write::{self, Entry, Item};
 
+use crate::find;
 use crate::stack::Key;
 
 /// What a download finds under a key.
@@ -42,7 +43,17 @@ pub struct Store {
     allocated: BTreeMap<Vec<u8>, u32>,
     /// Locks held, by key: owner (a connection) and lock type.
     pub locks: BTreeMap<Key, (u64, u16)>,
+    /// Field indexes read or computed for finds, by (table, field); cleared
+    /// when the file changes.
+    indexes: BTreeMap<(Vec<u8>, u32), find::Index>,
 }
+
+/// A field's type, index language and stored texts by record id.
+pub type Values = (
+    fmp12::schema::DataType,
+    fmstore::index::Lang,
+    BTreeMap<u32, String>,
+);
 
 /// A parse error, a refused write, or an I/O error, as text for the log.
 pub type Result<T> = std::result::Result<T, String>;
@@ -59,6 +70,7 @@ impl Store {
             writable: false,
             allocated: BTreeMap::new(),
             locks: BTreeMap::new(),
+            indexes: BTreeMap::new(),
         };
         s.reload()?;
         Ok(s)
@@ -67,6 +79,7 @@ impl Store {
     fn reload(&mut self) -> Result<()> {
         self.entries = write::entries(&self.file).map_err(|e| e.to_string())?;
         self.writable = self.file.unreached_leaves() == 0;
+        self.indexes.clear();
         self.security = Security::load(&self.file).map_err(|e| e.to_string())?;
         self.file_value = self
             .value(&[vec![2]], 254)
@@ -127,56 +140,106 @@ impl Store {
         id_sets(self.entries.iter().filter(|e| e.path == p13))
     }
 
-    /// Runs a find program (QUERY): `[1].[1]` key 5 names the table,
-    /// `[2].[request].[…].[…]` holds index keys to match exactly.
-    /// A program without criteria finds all records.
-    // ponytail: a key matches in any stored index of the table (what
-    // relationship lookups need); finds compiled otherwise return nothing.
-    pub fn query(&self, program: &[Entry]) -> BTreeSet<u32> {
-        let Some(table) = program
-            .iter()
-            .filter(|e| e.path == [vec![1], vec![1]])
-            .find_map(|e| match fmp12::chunk::parse(&e.item).ok()?.first() {
-                Some(Chunk::Kv { key: 5, data }) => components(data).into_iter().next(),
-                _ => None,
-            })
-        else {
-            return BTreeSet::new();
-        };
-        let mut requests: BTreeMap<&[u8], Vec<Option<BTreeSet<u32>>>> = BTreeMap::new();
-        let mut any = false;
-        for e in program.iter().filter(|e| e.path.first() == Some(&vec![2])) {
-            any = true;
-            let Ok(chunks) = fmp12::chunk::parse(&e.item) else {
-                continue;
-            };
-            if let ([_, req, _, _], Some(Chunk::Data(k))) = (e.path.as_slice(), chunks.first()) {
-                let ix = |p: &&Entry| {
-                    p.path.len() == 5 && p.path[0] == table && p.path[1] == [1] && p.path[4] == *k
-                };
-                let hit = id_sets(self.entries.iter().filter(ix));
-                requests.entry(req).or_default().push(Some(hit));
-            }
-        }
-        if !any {
-            return self.all_records(&table);
-        }
-        let mut out = BTreeSet::new();
-        for crit in requests.values() {
-            let mut sets = crit.iter();
-            let Some(Some(first)) = sets.next() else {
-                continue;
-            };
-            let mut found = first.clone();
-            for s in sets {
-                match s {
-                    Some(s) => found.retain(|r| s.contains(r)),
-                    None => found.clear(),
+    /// Runs a find program (QUERY); the reply stream (find.rs).
+    pub fn query(&mut self, program: &[Entry]) -> Vec<u8> {
+        find::run(self, program)
+    }
+
+    /// The index of `field` of `table` (`[T].[1].[F].[sub].[key]`): the
+    /// file's, or computed from the records when the file has none (a
+    /// field never indexed yet, an unstored calculation).
+    pub fn index(&mut self, table: &[u8], field: u32) -> &find::Index {
+        let k = (table.to_vec(), field);
+        if !self.indexes.contains_key(&k) {
+            let node = [table.to_vec(), vec![1], fmp12::save::path_elem(field)];
+            let mut idx = find::Index::new();
+            for e in self.entries.iter().filter(|e| e.path.len() == 5) {
+                if e.path[..3] == node && e.path[3].len() == 1 {
+                    let ids = id_sets(std::iter::once(e));
+                    idx.entry((e.path[3][0], e.path[4].clone()))
+                        .or_default()
+                        .extend(ids);
                 }
             }
-            out.extend(found);
+            // A sub-index the file lacks (never indexed, words only, an
+            // unstored calculation) is computed from the records.
+            let have: BTreeSet<u8> = idx.keys().map(|(s, _)| *s).collect();
+            if have.len() < 2 {
+                for (k, ids) in self.computed_index(table, field) {
+                    if !have.contains(&k.0) {
+                        idx.insert(k, ids);
+                    }
+                }
+            }
+            self.indexes.insert(k.clone(), idx);
         }
-        out
+        &self.indexes[&k]
+    }
+
+    /// Each record's stored value of `field` of `table` (repetition 1),
+    /// with the field's type and index language. An unstored calculation
+    /// has no stored value.
+    pub fn values(&self, table: &[u8], field: u32) -> Option<Values> {
+        let t = fmp12::path_int(table)?;
+        let tables = fmp12::schema::tables(&self.file).ok()?;
+        let tbl = tables.iter().find(|x| x.id == t)?;
+        let def = tbl.fields.get(&field)?;
+        if def.kind() == fmp12::schema::FieldKind::Calculated && !def.stored() {
+            eprintln!("  field {field}: an unstored calculation, not evaluated");
+        }
+        let lang = u16::try_from(def.language())
+            .ok()
+            .and_then(fmstore::index::Lang::from_w3)
+            .unwrap_or(fmstore::index::Lang::English);
+        let out = fmp12::schema::records(&self.file, tbl)
+            .ok()?
+            .into_iter()
+            .map(|(id, mut rec)| (id, rec.remove(&field).unwrap_or_default()))
+            .collect();
+        Some((def.data_type(), lang, out))
+    }
+
+    /// Index keys of every record, as FileMaker builds them: words and
+    /// whole values for text, typed keys read in the file's formats for
+    /// numbers, dates and times.
+    fn computed_index(&self, table: &[u8], field: u32) -> find::Index {
+        use fmp12::schema::DataType as D;
+        use fmstore::fields::DataType as T;
+        use fmstore::index as ix;
+        let mut idx = find::Index::new();
+        let (Some((ty, lang, values)), Ok(loc)) =
+            (self.values(table, field), fmp12::schema::locale(&self.file))
+        else {
+            return idx;
+        };
+        let loc = cal02::Locale {
+            decimal: loc.decimal,
+            // ponytail: year-first files read as day-first.
+            month_first: loc.date_order == fmp12::schema::DateOrder::Mdy,
+        };
+        for (id, text) in values {
+            let typed = |t| {
+                ix::typed_keys(&text, t, &loc)
+                    .into_iter()
+                    .map(|k| (0, k))
+                    .collect()
+            };
+            let keys: Vec<(u8, Vec<u8>)> = match ty {
+                D::Text if text.is_empty() => vec![(0, ix::EMPTY_KEY.to_vec())],
+                D::Text => ix::value_keys(&text, lang)
+                    .map(|ks| ks.into_iter().map(|(s, k)| (s.byte(), k)).collect())
+                    .unwrap_or_default(),
+                D::Number => typed(T::Number),
+                D::Date => typed(T::Date),
+                D::Time => typed(T::Time),
+                D::Timestamp => typed(T::Timestamp),
+                _ => Vec::new(),
+            };
+            for k in keys {
+                idx.entry(k).or_default().insert(id);
+            }
+        }
+        idx
     }
 
     /// A new record id for `table` (`[T]` key 0 is the last one used).

@@ -18,6 +18,7 @@ name = "basecraft-server"
 version = "0.1.0"
 dependencies = [
  "basecraft-wire",
+ "cal02",
  "fmp12",
  "fmstore",
  "hmac",

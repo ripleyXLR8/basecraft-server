@@ -231,5 +231,37 @@ fn open_edit_commit_over_loopback() {
         ok(fmp12::schema::records(&f, t))[&3][&fx.city],
         "Manchester"
     );
+
+    // A find on the new value (docs/protocol/find.md): City starts with
+    // "manchester", a word range of City's index; the reply is node [3].
+    let k = fmstore::index::index_key(
+        "Manchester",
+        fmstore::index::Lang::English,
+        fmstore::index::Sub::Words,
+    )
+    .unwrap_or_default()
+    .remove(0)
+    .key;
+    let key = |c: &[u8]| [&[c.len() as u8 + 1, c.len() as u8][..], c].concat();
+    let mut finder = vec![2, 0, 1];
+    finder.extend(key(&tp));
+    finder.extend(key(&fmp12::save::path_elem(fx.city)));
+    finder.extend([0, 1]);
+    finder.extend(key(&k));
+    finder.extend(key(&[&k[..], &[0xff, 0xfe]].concat()));
+    let kv = |key: u32, data: Vec<u8>| fmp12::write::encode(&fmp12::write::Item::Kv { key, data });
+    let mut b = vec![0x80, 0x20, 0x01, 0x80, 0x20, 0x01, 0x80];
+    b.extend(kv(0, vec![0x0A]));
+    b.extend(kv(1, vec![1, 2, 1, 1]));
+    b.extend(kv(2, vec![1, 3, 1, 2]));
+    b.extend(kv(5, key(&tp)[1..].to_vec()));
+    b.extend([0x40, 0x40, 0x20, 0x02, 0x80, 0x20, 0x01, 0x80]);
+    b.extend(kv(1, finder));
+    b.extend([0x40, 0x40, 0x40]);
+    let mut st = Push::default();
+    st.data(&b).raw(&[0; 16]).u16(0xffff).u8(0);
+    let r = c.perform(0x56, file, &st.done());
+    assert_eq!(r[..6], [0x80, 0x20, 0x02, 0x80, 0x00, 0x03]);
+    assert_eq!(error(&r), 0);
     let _ = std::fs::remove_dir_all(dir);
 }

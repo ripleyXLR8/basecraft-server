@@ -358,15 +358,12 @@ fn download_list(f: &Hosted, p: &mut Pop) -> Option<Vec<u8>> {
     Some(Push::default().data(&b).raw(&[0; 21]).done())
 }
 
-/// `0x56`: a find program; the reply is the matching record-id set.
+/// `0x56`: a query program (find.md); the reply is its node `[3]`.
 fn query(f: &Hosted, p: &mut Pop) -> Option<Vec<u8>> {
     p.u8()?;
     let program = store::parse_stream(&[], p.block()?).ok()?;
-    let ids = f.store.lock().ok()?.query(&program);
-    eprintln!("  query -> {ids:?}");
-    let mut b = vec![0x80, 0x20, 0x02, 0x80];
-    b.extend(fmp12::save::id_set(&ids).unwrap_or_default());
-    b.extend([0x40, 0x40]);
+    let b = f.store.lock().ok()?.query(&program);
+    eprintln!("  query -> {b:02x?}");
     Some(Push::default().data(&b).raw(&[0; 19]).done())
 }
 
@@ -869,63 +866,188 @@ mod tests {
         assert_eq!(recs[&4][&fx.name], "Barbara");
         assert_eq!(table.fields[&fx.id].serial_next, "5");
         assert_eq!(fmp12::save::last_record_id(&f, fx.table).ok(), Some(4));
-        // The record-id set and the index follow: an all-records query and
-        // a match on City's index.
-        let q = |s: &mut Session, crit: &[u8]| {
-            let mut b = vec![0x80, 0x20, 0x01, 0x80, 0x20, 0x01, 0x80];
-            b.extend(fmp12::write::encode(&Item::Kv {
-                key: 5,
-                data: [&[tp.len() as u8][..], &tp].concat(),
-            }));
-            b.extend([0x40, 0x40]);
-            b.extend(crit);
-            b.push(0x40);
+        // The rebuilt index answers finds (find.md): a word range on
+        // City, and a join on City's values as a portal sends it.
+        let boston = fmstore::index::index_key(
+            "Boston",
+            fmstore::index::Lang::English,
+            fmstore::index::Sub::Words,
+        )
+        .unwrap_or_default()
+        .remove(0)
+        .key;
+        let city = fmp12::save::path_elem(fx.city);
+        type Step = (u32, Vec<(u32, Vec<u8>)>);
+        let q = |s: &mut Session, steps: &[Step], input: &[Entry]| {
+            let mut es = vec![Entry {
+                path: vec![],
+                item: vec![0x80],
+            }];
+            let mark = |p: Vec<Vec<u8>>| Entry {
+                path: p,
+                item: vec![0x80],
+            };
+            es.push(mark(vec![vec![1]]));
+            for (n, kvs) in steps {
+                let p = vec![vec![1], fmp12::save::path_elem(*n)];
+                es.push(mark(p.clone()));
+                for (k, v) in kvs {
+                    es.push(Entry {
+                        path: p.clone(),
+                        item: fmp12::write::encode(&Item::Kv {
+                            key: *k,
+                            data: v.clone(),
+                        }),
+                    });
+                }
+            }
+            es.extend(input.iter().cloned());
+            let b = store::stream(es.iter(), 0);
             let mut st = Push::default();
             st.data(&b).raw(&[0; 16]).u16(0xffff).u8(0);
             let r = t.run(s, 0x56, &st.done());
             let n =
                 u32::from_be_bytes(r[r.len() - 23..r.len() - 19].try_into().unwrap_or_default());
-            let body = &r[..n as usize];
-            fmp12::chunk::parse(&body[4..body.len() - 2])
+            store::parse_stream(&[vec![3]], &r[..n as usize])
                 .unwrap_or_default()
                 .iter()
-                .flat_map(fmp12::save::read_id_set)
-                .collect::<Vec<_>>()
+                .filter_map(|e| fmp12::chunk::parse(&e.item).ok())
+                .flatten()
+                .flat_map(|c| fmp12::save::read_id_set(&c))
+                .collect::<Vec<u32>>()
         };
-        assert_eq!(q(&mut s, &[]), [2, 3, 4]);
-        // Each key of City's rebuilt index finds its record.
-        let keys: Vec<Vec<u8>> = t.host.files[0]
-            .store
-            .lock()
-            .map(|st| {
-                st.entries
-                    .iter()
-                    .filter(|e| {
-                        e.path.len() == 5
-                            && e.path[0] == tp
-                            && e.path[2] == fmp12::save::path_elem(fx.city)
-                    })
-                    .map(|e| e.path[4].clone())
-                    .collect()
-            })
-            .unwrap_or_default();
-        let mut found: Vec<Vec<u32>> = keys
-            .iter()
-            .map(|k| {
-                let mut crit = vec![
-                    0x20, 0x02, 0x80, 0x20, 0x01, 0x80, 0x20, 0x01, 0x80, 0x20, 0x06, 0x80,
-                ];
-                crit.extend(fmp12::write::encode(&Item::Data(k.clone())));
-                crit.extend([0x40, 0x40, 0x40, 0x40]);
-                q(&mut s, &crit)
-            })
-            .collect();
-        found.dedup();
-        assert!(
-            found.contains(&vec![2]) && found.contains(&vec![4]),
-            "{found:?}"
+        let path = |p: &[u8]| p.iter().flat_map(|c| [1, *c]).collect::<Vec<u8>>();
+        let table_kv = (5, [&[tp.len() as u8][..], &tp].concat());
+        let step = |op: u8, more: Vec<(u32, Vec<u8>)>| {
+            let mut kvs = vec![
+                (0, vec![op]),
+                (1, path(&[2, 1])),
+                (2, path(&[3, 2])),
+                table_kv.clone(),
+            ];
+            kvs.extend(more);
+            kvs
+        };
+        let key = |k: &[u8]| [&[k.len() as u8 + 1, k.len() as u8][..], k].concat();
+        let mut finder = vec![2, 0, 1];
+        finder.extend(key(&tp));
+        finder.extend(key(&city));
+        finder.extend([0, 1]);
+        finder.extend(key(&boston));
+        finder.extend(key(&[&boston[..], &[0xff, 0xfe]].concat()));
+        let input = |p: Vec<Vec<u8>>, item: Item| {
+            vec![
+                Entry {
+                    path: vec![vec![2]],
+                    item: vec![0x80],
+                },
+                Entry {
+                    path: p.clone(),
+                    item: vec![0x80],
+                },
+                Entry {
+                    path: p,
+                    item: fmp12::write::encode(&item),
+                },
+            ]
+        };
+        let req = vec![vec![2], vec![1]];
+        assert_eq!(
+            q(
+                &mut s,
+                &[(1, step(0x0A, vec![]))],
+                &input(
+                    req.clone(),
+                    Item::Kv {
+                        key: 1,
+                        data: finder
+                    }
+                )
+            ),
+            [4]
         );
-        assert!(!found.iter().flatten().any(|r| *r == 1), "{found:?}");
+        // A portal: City = the value index key of "Cambridge".
+        let cam = fmstore::index::index_key(
+            "Cambridge",
+            fmstore::index::Lang::English,
+            fmstore::index::Sub::Whole,
+        )
+        .unwrap_or_default()
+        .remove(0)
+        .key;
+        let mut pred = vec![0];
+        pred.extend(key(&city));
+        pred.extend(key(&city));
+        let mut es = input(
+            vec![vec![2], vec![1], vec![1], city.clone()],
+            Item::Data(cam),
+        );
+        es.extend(
+            input(vec![vec![2], vec![3]], Item::Kv { key: 1, data: pred })
+                .into_iter()
+                .skip(1),
+        );
+        assert_eq!(
+            q(&mut s, &[(1, step(0x0C, vec![(3, path(&[2, 3]))]))], &es),
+            [2]
+        );
+    }
+
+    /// Replays QUERY requests captured between FileMaker Pro and FileMaker
+    /// Server and compares the replies octet for octet. Runs when
+    /// `BASECRAFT_SERVER_REPLAY` names a folder holding the hosted file
+    /// (`Test.fmp12`, a copy) and `queries.txt`: per line a label, the
+    /// request stack and the reply, in hex; a label starting with `skip`
+    /// is reported, not checked. The file's accounts must include
+    /// Admin / test123.
+    #[test]
+    fn replay_captured_queries() {
+        let Ok(src) = std::env::var("BASECRAFT_SERVER_REPLAY") else {
+            return;
+        };
+        let src = std::path::Path::new(&src);
+        let dir = std::env::temp_dir().join(format!("bcsrv-replay-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        std::fs::copy(src.join("Test.fmp12"), dir.join("Test.fmp12"))
+            .unwrap_or_else(|e| panic!("{e}"));
+        let host = Host::open_dir(&dir, || 0x8786_5d2f).unwrap_or_else(|e| panic!("{e}"));
+        let fx = common::Fixture {
+            table: 0,
+            id: 0,
+            name: 0,
+            city: 0,
+        };
+        let t = T { host, fx, dir };
+        let mut s = Session::new(SALT);
+        t.open(&mut s);
+        assert_eq!(t.login(&mut s, "Admin", "test123")[2], 1);
+        let lines = std::fs::read_to_string(src.join("queries.txt")).unwrap_or_default();
+        let (mut same, mut bad) = (0, Vec::new());
+        for l in lines.lines() {
+            let v: Vec<&str> = l.split_whitespace().collect();
+            let [label, req, rep] = v[..] else { continue };
+            let got = t.run(&mut s, 0x56, &hex(req));
+            if got == hex(rep) {
+                same += 1;
+            } else {
+                let tag = if label.starts_with("skip") {
+                    "skipped"
+                } else {
+                    "DIFFERS"
+                };
+                eprintln!(
+                    "{tag} {label}
+  host {rep}
+  ours {}",
+                    got.iter().map(|b| format!("{b:02x}")).collect::<String>()
+                );
+                if tag == "DIFFERS" {
+                    bad.push(label.to_string());
+                }
+            }
+        }
+        eprintln!("replay: {same} identical, {} differ", bad.len());
+        assert!(bad.is_empty(), "{bad:?}");
     }
 
     #[test]

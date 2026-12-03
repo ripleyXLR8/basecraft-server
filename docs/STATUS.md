@@ -7,13 +7,13 @@ Last updated: 2026-12-03.
 | Measure | Count |
 |---|---|
 | Documented | 14 of 35 milestones |
-| Implemented | 7 of 35 |
-| Verified with FileMaker Pro 26 | 10 of 35 |
+| Implemented | 8 of 35 |
+| Verified with FileMaker Pro 26 | 11 of 35 |
 
 ```
 Documented   ▓▓▓▓▓▓▓░░░░░░░░░░░░░  14/35
-Implemented  ▓▓▓▓░░░░░░░░░░░░░░░░  7/35
-Verified     ▓▓▓▓▓▓░░░░░░░░░░░░░░  10/35
+Implemented  ▓▓▓▓▓░░░░░░░░░░░░░░░  8/35
+Verified     ▓▓▓▓▓▓░░░░░░░░░░░░░░  11/35
 ```
 
 ## What each column means
@@ -37,13 +37,13 @@ Protocol documentation, in our own words: [docs/protocol/](protocol/).
 | NET-04 Authentication | 1 | ✅ capture, with test vectors | ✅ host-level and per-file keys, check against the file's accounts and `fmapp`; lock-out after failures to do | 4 | ✅ |
 | NET-05 Open and close a file | 1 | ✅ capture | ✅ | 2 | ✅ |
 | NET-06 Schema (tables, fields, layouts, scripts) | 1 | ✅ capture | ✅ tree entries served as the file stores them | 4 | ✅ |
-| NET-07 Read records, found sets | 1 | ✅ capture | 🚧 records, lists, all-records and index-match queries; other finds return nothing | 2 | ✅ |
+| NET-07 Read records, found sets | 1 | ✅ capture | ✅ records, lists, found sets from QUERY programs (find.md) | 3 | ✅ |
 | NET-08 Edit and record locking | 1 | ✅ capture | ✅ per-key locks across connections; intent locks on ancestors to do | 2 | ✅ |
 | NET-09 Create, delete, transactions | 2 | ✅ capture | ✅ indexes rebuilt, atomic save | 1 | ✅ |
 | NET-10 Change notifications to other clients | 2 | 🟡 mechanism known | ⬜ | — | ⬜ |
 | NET-11 End of session, reconnection | 1 | 🟡 capture (close) | 🚧 close and connection loss release locks; Reconnect to do | 1 | ✅ close |
 | NET-12 Containers and streaming | 3 | ⬜ | ⬜ | — | ⬜ |
-| NET-13 Find, sort, summaries and scripts run on the server | 2 | ⬜ | ⬜ | — | ⬜ |
+| NET-13 Find, sort, summaries and scripts run on the server | 2 | 🟡 capture: finds ([find.md](protocol/find.md)); sort is client side | 🚧 find, projection and join steps over the indexes (missing indexes computed); date patterns, unstored calculations, summaries and server scripts to do | 6 | ✅ finds |
 | NET-14 TLS | 2 | ⬜ | ⬜ | — | ⬜ |
 | NET-15 HTTPS tunnel | 3 | ⬜ | ⬜ | — | ⬜ |
 | NET-16 Persistent client cache | 3 | ⬜ | ⬜ | — | ⬜ |
@@ -101,3 +101,4 @@ Protocol documentation, in our own words: [docs/protocol/](protocol/).
 | 2026-12-03 | Protocol documentation published in docs/protocol: the six operations of the interface, the command frame, about 45 command codes, locking and notifications. |
 | 2026-12-03 | Live sessions between FileMaker Pro 26 and FileMaker Server 26 captured: per-command layouts (commands.md), authentication with test vectors (authentication.md). |
 | 2026-12-03 | First goal reached: FileMaker Pro 26 lists the files hosted by basecraft-server, logs in, opens a file, browses records with a portal, edits and commits, creates and deletes a record. The saved file opens on FileMaker Server 26. |
+| 2026-12-03 | Finds on the host: QUERY programs decoded from 87 captured programs (find.md); basecraft-server runs find, projection and join steps and answers 80 of them octet for octet like FileMaker Server. FileMaker Pro 26 finds text, number ranges, dates, wildcards and related fields on basecraft-server. |
