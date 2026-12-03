@@ -4,15 +4,21 @@ A server, written in Rust, that hosts FileMaker `.fmp12` files for several users
 
 **Not affiliated with Claris International Inc.** FileMaker is a trademark of Claris International Inc.
 
-> **Early work: not usable yet.** The first goal is for FileMaker Pro 26 to open a hosted file and edit a record. Follow the progress, milestone by milestone, in [docs/STATUS.md](docs/STATUS.md).
+> **Early work.** FileMaker Pro 26 can open a file hosted by basecraft-server, browse it, edit, create and delete records. Much is still missing (finds on the server, notifications, TLS). Follow the progress, milestone by milestone, in [docs/STATUS.md](docs/STATUS.md).
+
+```
+basecraft-server --databases DIR [--bind IP] [--port 5003] [--name NAME]
+```
+
+Every `.fmp12` file at the top of `DIR` is hosted. Back up the folder first: commits are written to the files.
 
 ## Progress
 
 | Measure | Count |
 |---|---|
 | Documented | 14 of 35 milestones |
-| Implemented | 0 of 35 |
-| Verified with FileMaker Pro 26 | 0 of 35 |
+| Implemented | 7 of 35 |
+| Verified with FileMaker Pro 26 | 10 of 35 |
 
 The details, area by area, are in [docs/STATUS.md](docs/STATUS.md).
 
@@ -22,9 +28,9 @@ The details, area by area, are in [docs/STATUS.md](docs/STATUS.md).
 |---|---|
 | Open, design, browse or script a `.fmp12` file on your own computer, or in the browser | [**BaseCraft**](https://github.com/ripleyXLR8/basecraft), the desktop app |
 | Work on a file already hosted by FileMaker Server | [BaseCraft](https://github.com/ripleyXLR8/basecraft#remote-files-filemaker-server-data-api), via **File › Open Remote…** (Data API) |
-| Share a file with several users over the network | **basecraft-server** (this project), once it is usable |
+| Share a file with several users over the network | **basecraft-server** (this project), early stage |
 
-The two projects are separate and share no code.
+basecraft-server reads and writes `.fmp12` files with BaseCraft's `fmp12` crate.
 
 ## Method
 

@@ -90,6 +90,8 @@ impl Store {
             })
     }
 
+    // ponytail: a linear scan of the entries per request; index them by
+    // path when hosted files grow large.
     pub fn download(&self, key: &Key) -> Found {
         let under: Vec<&Entry> = self
             .entries
@@ -193,12 +195,24 @@ impl Store {
     pub fn next_serial(&mut self, table: &[u8], field: u32) -> Result<String> {
         let t = fmp12::path_int(table).ok_or("bad table key")?;
         let tables = fmp12::schema::tables(&self.file).map_err(|e| e.to_string())?;
-        let f = tables
+        let serials: Vec<(u32, &fmp12::schema::Field)> = tables
             .iter()
             .find(|x| x.id == t)
-            .and_then(|x| x.fields.get(&field))
-            .filter(|f| f.auto_serial())
-            .ok_or("no such serial field")?;
+            .map(|x| {
+                x.fields
+                    .iter()
+                    .filter(|(_, f)| f.auto_serial())
+                    .map(|(i, f)| (*i, f))
+                    .collect()
+            })
+            .unwrap_or_default();
+        // The request names the field (commands.md §5, to verify); a table
+        // with one serial field needs no guess.
+        let (field, f) = match serials.iter().find(|(i, _)| *i == field) {
+            Some(x) => *x,
+            None if serials.len() == 1 => serials[0],
+            None => return Err("no such serial field".into()),
+        };
         let value = f.serial_next.clone();
         let next = increment(&value, f.serial_increment());
         let path = vec![

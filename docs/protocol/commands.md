@@ -191,3 +191,27 @@ Writes structure entries. Seen when a script was created: the script's catalogue
 - `Notify`, `Reconnect`.
 - Any host→client call. The host never opened the callback connection, even though the client advertised its address in `Connect`. (confirmed for a host behind NAT)
 - Back-channel messages: the back channel was always `FE` + CPU + filler.
+
+## 5. Confirmed by a session hosted by basecraft-server
+
+FileMaker Pro 26.0.1 listed, opened, browsed, edited, extended and pruned a file hosted by basecraft-server with these layouts (confirmed). Stacks are written bottom → top, as they travel.
+
+| Opcode | Request detail | Reply |
+|---|---|---|
+| `0x4D` refused | | `80 40`, u32 2, 21 zero octets, `text` host name, u16 error |
+| `0x4D` | | a stream: per file `[i]` holding key 1 = u32 file id, `[7]` (folder: key 0 = two u32 sizes, key 1 = text), key 16 = file name, `[0x1898]` key 24 = the file's `[2]` key 24; then u32 length, 20 zero octets, u8 1, `text` host name, u16 0 |
+| `0x4E` | | `open_value` may be any u32 and the u64 any value: FileMaker Pro derives the LOGIN key from what the host sends |
+| `0x50` success | | the octet after `01` is the privilege set id + 1 (2 for set 1, 3 for set 2) |
+| `0x5A` node | | the entries under the key as one stream (the node's marker `80` first, then the entries with pushes and pops relative to the key, then one pop), u32 length, 21 zero octets, u8 2, u16 0 |
+| `0x5A` value | the key names a value of its parent node | 20 zero octets, `ff ff 00`, the value, u32 length, u8 1, u16 0 |
+| `0x5A` missing | | 20 zero octets, `ff ff`, 6 zero octets |
+| `0x5C` | the id list is a stream of record-id set items | `80`, per record a push of its id and its entries, then a pop; one more pop; u32 length, 21 zero octets |
+| `0x56` | `[1].[1]` key 5 names the table; criteria are index keys at depth 4 under `[2]` | `80 20 02 80`, a record-id set item, `40 40`; u32 length, 19 zero octets |
+| `0x3C` | | an item lock that exists: the item's modification count (key 252) as a length-prefixed integer, u8 2, u16 0; missing item: `00 00 00`; other locks: `00 00` |
+| `0x0E`, `0x0D` | above `ff ff`: a u32 (`0x82`, `0x02`), then the key | |
+| `0x0E` | the stream is the whole record (every value, and key 252) | |
+| `0x46` | `[T].[5]` key R = `01` for a new record, `03` for a deleted one; `[T].[5].[R]` holding the set of changed fields for an edit | |
+| `0x48` | the key under the table key: the serial field's id (to verify: it equalled the new record's id in both sessions) | u32 0, `text` the serial value |
+| `0x52` | | u8 8, an 8-octet timestamp index key (date, then seconds of the day), u8 9 |
+
+Every list or program block has the same shape: the data, a u32 length, 16 zero octets, `ff ff` (the error-information block of §1.3).
