@@ -2,6 +2,7 @@
 //! on port 5003 (NET-01, NET-02, docs/protocol).
 
 pub mod auth;
+pub mod backup;
 pub mod calc;
 pub mod containers;
 pub mod dataapi;
@@ -11,6 +12,7 @@ pub mod hosting;
 pub mod http;
 pub mod notify;
 pub mod perform;
+pub mod schedule;
 pub mod scripts;
 pub mod stack;
 pub mod store;

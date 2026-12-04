@@ -6,13 +6,13 @@ Last updated: 2026-12-04.
 
 | Measure | Count |
 |---|---|
-| Documented | 21 of 35 milestones |
-| Implemented | 16 of 35 |
+| Documented | 23 of 35 milestones |
+| Implemented | 18 of 35 |
 | Verified with FileMaker Pro 26 | 18 of 35 |
 
 ```
-Documented   ▓▓▓▓▓▓▓▓▓▓▓▓░░░░░░░░  21/35
-Implemented  ▓▓▓▓▓▓▓▓▓░░░░░░░░░░░  16/35
+Documented   ▓▓▓▓▓▓▓▓▓▓▓▓▓░░░░░░░  23/35
+Implemented  ▓▓▓▓▓▓▓▓▓▓░░░░░░░░░░  18/35
 Verified     ▓▓▓▓▓▓▓▓▓▓░░░░░░░░░░  18/35
 ```
 
@@ -54,8 +54,8 @@ Protocol documentation, in our own words: [docs/protocol/](protocol/).
 | Milestone | Prio | Documented | Code | Tests | FileMaker Pro |
 |---|---|---|---|---|---|
 | HOST-01 File lifecycle (open, close, folders) | 1 | ✅ capture + public doc | 🚧 `--databases`: files open at start, closed files not listed, paused files refuse commits; no admin commands yet | 1 | ⬜ |
-| HOST-02 Backups | 3 | ⬜ | ⬜ | — | ⬜ |
-| HOST-03 Schedules | 3 | ⬜ | ⬜ | — | ⬜ |
+| HOST-02 Backups | 3 | ✅ public doc + a running FileMaker Server's log ([backups.md](admin/backups.md)); a backup run's folder not observed | ✅ copy under the store lock while files stay open, `<name>_<date>_<time>` folders (`_InProgress` while running), keep N, hard links for unchanged files, container folders, verify (reopen + BaseCraft's consistency check), clone; `backup` command line, on-demand backup from the server console. Not yet: progressive backups, cancel | 4 | ⬜ |
+| HOST-03 Schedules | 3 | ✅ public doc ([backups.md](admin/backups.md) §1.3) | ✅ JSON schedule file (`--schedules`, read again when it changes): backup and script schedules, daily, weekly, every N minutes between two times, enable/disable, run now; script schedules run as an account with HOST-04's engine, time limit with abort (changes dropped); runs logged in the `Event.log` layout. Not yet: once-only, verify, system-script and message schedules | 3 | ⬜ |
 | HOST-04 Server-side script engine | 2 | ✅ capture + public doc: Perform Script on Server `0x1E` with and without wait, parameter, result, last error, record messages and end-of-script message ([scripts.md](protocol/scripts.md)); schedules (HOST-03) and Data API runs separate | ✅ Perform Script on Server: the script runs in its own session with BaseCraft's script engine, logged in as the caller; steps not supported on FileMaker Server return 3; changed records saved and announced to every session; wait and no wait. Not yet: the file's start layout, the index message `0x205`, nested Perform Script on Server | 2 | ✅ result, parameter, error codes, unsupported steps, new and edited records shown, wait and no wait, a four-second script: same values as on FileMaker Server |
 | HOST-05 Server plug-ins | 4 | ⬜ | ⬜ | — | ⬜ |
 
@@ -117,3 +117,4 @@ Protocol documentation, in our own words: [docs/protocol/](protocol/).
 | 2026-12-04 | Data API (API-01, [data-api.md](protocol/data-api.md)): `/fmi/data/v1`, `v2` and `vLatest` on the HTTPS port, from the public Claris documentation and recorded replies of FileMaker Server 26. Log in with an account whose set has `fmrest`, then layouts, scripts, metadata, records, finds, edits with `modId`, scripts before and after a request, globals and containers. Each call loads the file as its account and saves through the Perform Script on Server path: a record a FileMaker Pro client has open gets 301, and saved changes are announced to the FileMaker Pro clients. Checked with FileMaker Pro 26: an edit through the Data API shows at once in its window. BaseCraft's own Data API client (File › Open Remote) works against basecraft-server. |
 | 2026-12-04 | Perform Script on Server (HOST-04, [scripts.md](protocol/scripts.md)): captured with and without "Wait for completion", with a parameter, an `Exit Script` result, a failing find, steps FileMaker Server does not run, record changes and a four-second script. The host runs the script in a session of its own with BaseCraft's script engine (pinned to its current main), saves the records it changed and announces them; the caller gets the result and the server error in the reply, the changes and an end-of-script message `0x2000` in the back channel, or as a `Notify` when it does not wait. Checked with FileMaker Pro 26: the same `Get ( ScriptResult )`, `Get ( LastError )`, records and timings as on FileMaker Server. |
 | 2026-12-04 | Containers, leftovers (NET-12, [containers.md](protocol/containers.md) §2, §5, §6): captured clearing a container field (Set Field with `""`, the Delete key), replacing and deleting records on open, secure and embedded storage, and FileMaker Server's container folder between the steps. The client keeps the use counts (a replace sends +1 then −1, and one more −1 at the commit; a record delete one −1 per value); at 0 FileMaker Server deletes the item and its external file. basecraft-server now does the same, names a second file of the same name `<name>_1`, keeps HTTPS uploads under the `X-FMS-Rename` name, and removes uploads a session never named when it ends and at start (FileMaker Server: at start). Checked with FileMaker Pro 26 on basecraft-server: Set Field and Delete key clears, replace and record delete removed the open and secure files; a 5.9 MB and a 3.2 MB insert went through the HTTPS port. |
+| 2026-12-04 | Backups and schedules (HOST-02, HOST-03, [admin/backups.md](admin/backups.md)), from the public Claris documentation and a running FileMaker Server's event log: a backup copies each hosted file while holding its store lock, so files stay open and no commit is half in the copy, into `<schedule>_<YYYY-MM-DD>_<HHMM>` folders of the backup folder (`_InProgress` while running), with the container folders, hard links for unchanged files, keep N, verify (reopened and checked with BaseCraft's consistency check) and clone. `basecraft-server backup` backs up a folder offline; `--backups` and the console's `backup` make an on-demand one. A JSON schedule file runs backups and scripts daily, weekly or every N minutes; a script schedule runs as an account with the server's script engine and announces its changes to the clients. Writes and deletes stay inside the backup folder. Progressive backups documented, not implemented. |

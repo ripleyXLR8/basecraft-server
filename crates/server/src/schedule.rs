@@ -1,0 +1,640 @@
+//! Schedules (HOST-03, docs/admin/backups.md): backups and FileMaker
+//! scripts run by the server at set times, read from a JSON file.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+use serde_json::Value as Json;
+
+use crate::backup;
+use crate::hosting::{FileState, Host};
+
+/// Local date and time, to the minute.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalTime {
+    pub year: i64,
+    pub month: u32,
+    pub day: u32,
+    /// 0 = Sunday.
+    pub weekday: u32,
+    /// Minutes since midnight.
+    pub minute: u32,
+    /// Minutes since 1970-01-01 00:00 local: one value per minute.
+    pub serial: i64,
+}
+
+impl LocalTime {
+    pub fn now() -> LocalTime {
+        let utc = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        LocalTime::from_secs(utc + ::calc::functions::utc_offset_secs())
+    }
+
+    /// From seconds since 1970-01-01 00:00 local time.
+    pub fn from_secs(secs: i64) -> LocalTime {
+        let days = secs.div_euclid(86_400);
+        // Civil date from a day count (H. Hinnant's algorithm).
+        let z = days + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = z - era * 146_097;
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+        let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+        LocalTime {
+            year: yoe + era * 400 + i64::from(month <= 2),
+            month,
+            day,
+            weekday: (days + 4).rem_euclid(7) as u32,
+            minute: (secs.rem_euclid(86_400) / 60) as u32,
+            serial: secs.div_euclid(60),
+        }
+    }
+}
+
+/// What a schedule runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Task {
+    Backup {
+        /// None: the server's backup folder (`--backups`).
+        to: Option<PathBuf>,
+        /// Empty: every hosted file.
+        databases: Vec<String>,
+        options: backup::Options,
+    },
+    Script {
+        database: String,
+        script: String,
+        parameter: String,
+        account: String,
+        password: String,
+        /// Minutes; 0 for none.
+        time_limit: u32,
+        /// Past the time limit, the script's changes are not saved.
+        abort: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Schedule {
+    pub name: String,
+    pub enabled: bool,
+    /// First (or only) run of the day, minutes since midnight.
+    pub at: u32,
+    /// Days it runs, bit 0 = Sunday; all days when every bit is set.
+    pub days: u8,
+    /// Repeat every this many minutes from `at` to `until`; 0: once a day.
+    pub every: u32,
+    pub until: u32,
+    pub task: Task,
+}
+
+impl Schedule {
+    pub fn due(&self, t: &LocalTime) -> bool {
+        self.enabled
+            && self.days & (1 << t.weekday) != 0
+            && match self.every {
+                0 => t.minute == self.at,
+                n => t.minute >= self.at && t.minute <= self.until && (t.minute - self.at).is_multiple_of(n),
+            }
+    }
+}
+
+const DAYS: [&str; 7] = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
+
+fn hhmm(s: &str) -> Option<u32> {
+    let (h, m) = s.split_once(':')?;
+    let (h, m): (u32, u32) = (h.trim().parse().ok()?, m.trim().parse().ok()?);
+    (h < 24 && m < 60).then_some(h * 60 + m)
+}
+
+/// Reads the schedule file (docs/admin/backups.md §3).
+pub fn parse(text: &str) -> Result<Vec<Schedule>, String> {
+    let j: Json = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    let list = j["schedules"].as_array().ok_or("no \"schedules\" array")?;
+    let mut out: Vec<Schedule> = Vec::new();
+    for s in list {
+        let name = s["name"]
+            .as_str()
+            .ok_or("a schedule has no name")?
+            .to_string();
+        let err = |m: &str| format!("schedule {name:?}: {m}");
+        if out.iter().any(|o| o.name == name) {
+            return Err(err("two schedules have this name"));
+        }
+        let time = |k: &str, d: u32| match &s[k] {
+            Json::Null => Ok(d),
+            v => v
+                .as_str()
+                .and_then(hhmm)
+                .ok_or_else(|| err(&format!("{k} is not HH:MM"))),
+        };
+        let at = time("at", 0)?;
+        let until = time("until", 23 * 60 + 59)?;
+        let days = match &s["days"] {
+            Json::Null => 0x7F,
+            v => {
+                let mut bits = 0u8;
+                for d in v.as_array().ok_or_else(|| err("days is not a list"))? {
+                    let d = d.as_str().unwrap_or("").to_lowercase();
+                    let i = DAYS
+                        .iter()
+                        .position(|x| d.starts_with(x))
+                        .ok_or_else(|| err(&format!("unknown day {d:?}")))?;
+                    bits |= 1 << i;
+                }
+                bits
+            }
+        };
+        let every = match &s["every_minutes"] {
+            Json::Null => 0,
+            v => v
+                .as_u64()
+                .filter(|n| (1..=1440).contains(n))
+                .ok_or_else(|| err("every_minutes is not 1 to 1440"))? as u32,
+        };
+        let text = |o: &Json, k: &str| o[k].as_str().map(str::to_string);
+        let task = match (&s["backup"], &s["script"]) {
+            (b @ Json::Object(_), Json::Null) => {
+                let options = backup::Options {
+                    keep: b["keep"].as_u64().unwrap_or(0) as usize,
+                    verify: b["verify"].as_bool().unwrap_or(false),
+                    clone: b["clone"].as_bool().unwrap_or(false),
+                };
+                if !backup::valid_label(&name) {
+                    return Err(err(
+                        "a backup schedule's name is a folder name: letters, digits, space, - _ .",
+                    ));
+                }
+                Task::Backup {
+                    to: text(b, "to").map(PathBuf::from),
+                    databases: b["databases"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|d| d.as_str().map(str::to_string))
+                        .collect(),
+                    options,
+                }
+            }
+            (Json::Null, x @ Json::Object(_)) => Task::Script {
+                database: text(x, "database").ok_or_else(|| err("script: no database"))?,
+                script: text(x, "script").ok_or_else(|| err("script: no script"))?,
+                parameter: text(x, "parameter").unwrap_or_default(),
+                account: text(x, "account").ok_or_else(|| err("script: no account"))?,
+                password: text(x, "password").unwrap_or_default(),
+                time_limit: x["time_limit_minutes"].as_u64().unwrap_or(0) as u32,
+                abort: x["abort"].as_bool().unwrap_or(false),
+            },
+            _ => return Err(err("needs exactly one of \"backup\" and \"script\"")),
+        };
+        out.push(Schedule {
+            enabled: s["enabled"].as_bool().unwrap_or(true),
+            name,
+            at,
+            days,
+            every,
+            until,
+            task,
+        });
+    }
+    Ok(out)
+}
+
+/// A line in the layout of FileMaker Server's `Event.log`: local time
+/// with its offset, level, event id, host name, message. Ids other than
+/// those quoted in docs/admin/backups.md §4 are 0.
+pub fn event(level: &str, id: u32, message: &str) {
+    let off = ::calc::functions::utc_offset_secs();
+    let t = LocalTime::now();
+    let secs = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() % 60);
+    let host = std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_default();
+    eprintln!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{secs:02} {}{:02}{:02}\t{level}\t{id}\t{host}\t{message}",
+        t.year,
+        t.month,
+        t.day,
+        t.minute / 60,
+        t.minute % 60,
+        if off < 0 { '-' } else { '+' },
+        off.abs() / 3600,
+        off.abs() % 3600 / 60,
+    );
+}
+
+/// "Command is unavailable".
+const UNAVAILABLE: u32 = 3;
+/// "Script not found" (FileMaker error 104).
+const NO_SCRIPT: u32 = 104;
+/// Our code for a run past its time limit with abort set: nothing saved.
+pub const TIME_LIMIT: u32 = 0xFFFF;
+
+/// Runs `script` of a hosted file as `account`, saves the records it
+/// changed and announces them to every session of the file. Returns the
+/// script result and its last error.
+pub fn run_script(host: &Host, task: &Task) -> Result<(String, u32), u32> {
+    let Task::Script {
+        database,
+        script,
+        parameter,
+        account,
+        password,
+        time_limit,
+        abort,
+    } = task
+    else {
+        return Err(UNAVAILABLE);
+    };
+    let f = host.by_name(database).ok_or(UNAVAILABLE)?;
+    if f.state() != FileState::Open {
+        return Err(UNAVAILABLE);
+    }
+    // A session of its own: no client owns its locks.
+    let owner = crate::perform::new_owner();
+    let limit = (*time_limit > 0).then(|| Duration::from_secs(u64::from(*time_limit) * 60));
+    let start = Instant::now();
+    let mut st = f.store.lock().map_err(|_| UNAVAILABLE)?;
+    // ponytail: the engine has no stop hook, so a script past its limit
+    // runs to its end and abort only drops its changes.
+    let (out, saved) = crate::scripts::transact(&mut st, owner, account, password, |db, file| {
+        let id = fmp12::scripts::scripts(file)
+            .map_err(|_| UNAVAILABLE)?
+            .iter()
+            .find(|s| s.name == *script && !s.is_folder() && !s.is_separator())
+            .map(|s| s.id)
+            .ok_or(NO_SCRIPT)?;
+        let mut eng = crate::scripts::engine(file)?;
+        let window = script::Window::new(db, crate::scripts::first_layout(db));
+        let (out, _) = crate::scripts::perform(db, &mut eng, window, id, parameter);
+        match limit {
+            Some(l) if *abort && start.elapsed() > l => Err(TIME_LIMIT),
+            _ => Ok(out),
+        }
+    })?;
+    drop(st);
+    for (c, k) in &saved.changes {
+        host.notify(f.id, owner, |sub| {
+            crate::notify::message(*c, sub.session, sub.id, k)
+        });
+    }
+    if limit.is_some_and(|l| start.elapsed() > l) {
+        event(
+            "Warning",
+            0,
+            &format!("Schedule script {script:?} ran past its time limit."),
+        );
+    }
+    Ok((
+        out.result.to_text(),
+        if saved.error != 0 {
+            saved.error
+        } else {
+            out.last_error
+        },
+    ))
+}
+
+/// The server's schedules and where backups go by default.
+pub struct Scheduler {
+    pub host: Arc<Host>,
+    /// The schedule file; None when only on-demand backups are used.
+    pub file: Option<PathBuf>,
+    /// `--backups`: the default backup folder.
+    pub backups: Option<PathBuf>,
+    pub schedules: Mutex<Vec<Schedule>>,
+    /// One task at a time.
+    running: Mutex<()>,
+}
+
+impl Scheduler {
+    pub fn new(host: Arc<Host>, file: Option<PathBuf>, backups: Option<PathBuf>) -> Scheduler {
+        Scheduler {
+            host,
+            file,
+            backups,
+            schedules: Mutex::new(Vec::new()),
+            running: Mutex::new(()),
+        }
+    }
+
+    /// Reads the schedule file again; on error the old schedules stay.
+    pub fn reload(&self) {
+        let Some(path) = &self.file else { return };
+        match std::fs::read_to_string(path)
+            .map_err(|e| e.to_string())
+            .and_then(|t| parse(&t))
+        {
+            Ok(list) => {
+                for s in &list {
+                    event(
+                        "Information",
+                        0,
+                        &format!(
+                            "Schedule \"{}\" loaded: {}.",
+                            s.name,
+                            if s.enabled { "enabled" } else { "disabled" }
+                        ),
+                    );
+                }
+                if let Ok(mut l) = self.schedules.lock() {
+                    *l = list;
+                }
+            }
+            Err(e) => event(
+                "Error",
+                0,
+                &format!("Schedule file {}: {e}", path.display()),
+            ),
+        }
+    }
+
+    /// Runs schedule `name` now, enabled or not; false when there is none.
+    pub fn run_named(&self, name: &str) -> bool {
+        let s = self
+            .schedules
+            .lock()
+            .ok()
+            .and_then(|l| l.iter().find(|s| s.name == name).cloned());
+        match s {
+            Some(s) => {
+                self.run(&s);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// An on-demand backup of every hosted file, kept (FileMaker Server's
+    /// Back Up Now).
+    pub fn backup_now(&self) -> Result<backup::Report, String> {
+        let root = self
+            .backups
+            .as_deref()
+            .ok_or("no backup folder: start with --backups DIR")?;
+        let _one = self.running.lock();
+        backup::hosted(&self.host, root, "Backup", &[], backup::Options::default())
+    }
+
+    /// Runs one schedule and logs how it went; true when it succeeded.
+    pub fn run(&self, s: &Schedule) -> bool {
+        let _one = self.running.lock();
+        event(
+            "Information",
+            0,
+            &format!("Schedule \"{}\" running.", s.name),
+        );
+        let ok = match &s.task {
+            Task::Backup {
+                to,
+                databases,
+                options,
+            } => match to.as_deref().or(self.backups.as_deref()) {
+                None => {
+                    event(
+                        "Error",
+                        0,
+                        &format!("Schedule \"{}\": no backup folder.", s.name),
+                    );
+                    false
+                }
+                Some(root) => {
+                    match backup::hosted(&self.host, root, &s.name, databases, *options) {
+                        Ok(r) => {
+                            for f in &r.failed {
+                                event(
+                                    "Error",
+                                    0,
+                                    &format!("Backup of \"{f}\" failed the consistency check."),
+                                );
+                            }
+                            for d in &r.removed {
+                                event(
+                                    "Information",
+                                    0,
+                                    &format!("Removed old backup {}.", d.display()),
+                                );
+                            }
+                            event(
+                                "Information",
+                                0,
+                                &format!(
+                                    "Schedule \"{}\": {} file(s) backed up to {}.",
+                                    s.name,
+                                    r.files.len(),
+                                    r.dir.display()
+                                ),
+                            );
+                            r.failed.is_empty()
+                        }
+                        Err(e) => {
+                            event("Error", 0, &format!("Schedule \"{}\": {e}", s.name));
+                            false
+                        }
+                    }
+                }
+            },
+            Task::Script { script, .. } => match run_script(&self.host, &s.task) {
+                Ok((result, error)) => {
+                    event(
+                        "Information",
+                        0,
+                        &format!(
+                            "Schedule \"{}\": script {script:?} ended, error {error}, result {result:?}.",
+                            s.name
+                        ),
+                    );
+                    error == 0
+                }
+                Err(TIME_LIMIT) => {
+                    event(
+                        "Warning",
+                        0,
+                        &format!(
+                            "Schedule \"{}\" aborted: time limit reached, changes not saved.",
+                            s.name
+                        ),
+                    );
+                    false
+                }
+                Err(e) => {
+                    event(
+                        "Error",
+                        0,
+                        &format!(
+                            "Schedule \"{}\": script {script:?} not run, error {e}.",
+                            s.name
+                        ),
+                    );
+                    false
+                }
+            },
+        };
+        event(
+            "Information",
+            0,
+            &format!(
+                "Schedule \"{}\" {}.",
+                s.name,
+                if ok { "completed" } else { "failed" }
+            ),
+        );
+        ok
+    }
+
+    /// The scheduler thread: reloads the schedule file when it changes and
+    /// runs each due schedule once in its minute.
+    pub fn spawn(self: &Arc<Self>) {
+        let me = self.clone();
+        std::thread::spawn(move || {
+            let mut seen: Option<SystemTime> = None;
+            let mut last = LocalTime::now().serial;
+            loop {
+                let m = me
+                    .file
+                    .as_deref()
+                    .and_then(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
+                if m != seen {
+                    seen = m;
+                    me.reload();
+                }
+                let now = LocalTime::now();
+                // The minutes since the last tick (a long task or a sleep
+                // may skip some, up to a day): each due schedule runs once.
+                let minutes = (last + 1).max(now.serial - 1440)..=now.serial;
+                let due: Vec<Schedule> = me
+                    .schedules
+                    .lock()
+                    .map(|l| {
+                        l.iter()
+                            .filter(|s| {
+                                minutes
+                                    .clone()
+                                    .any(|m| s.due(&LocalTime::from_secs(m * 60)))
+                            })
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for s in due {
+                    me.run(&s);
+                }
+                last = last.max(now.serial);
+                std::thread::sleep(Duration::from_secs(5));
+            }
+        });
+    }
+
+    /// The server console: `backup` makes an on-demand backup, `run NAME`
+    /// runs a schedule now, `reload` reads the schedule file again.
+    pub fn console(self: &Arc<Self>) {
+        let me = self.clone();
+        std::thread::spawn(move || {
+            for line in std::io::stdin().lines() {
+                let Ok(line) = line else { break };
+                let line = line.trim();
+                match line
+                    .split_once(' ')
+                    .map_or((line, ""), |(a, b)| (a, b.trim()))
+                {
+                    ("backup", "") => match me.backup_now() {
+                        Ok(r) => event(
+                            "Information",
+                            0,
+                            &format!("Backup: {} file(s) to {}.", r.files.len(), r.dir.display()),
+                        ),
+                        Err(e) => event("Error", 0, &format!("Backup: {e}")),
+                    },
+                    ("run", name) if !name.is_empty() => {
+                        if !me.run_named(name) {
+                            eprintln!("no schedule {name:?}");
+                        }
+                    }
+                    ("reload", "") => me.reload(),
+                    ("", _) => {}
+                    _ => eprintln!("commands: backup | run SCHEDULE | reload"),
+                }
+            }
+        });
+    }
+}
+
+/// Reads a schedule file (for `basecraft-server` start-up checks).
+pub fn load(path: &Path) -> Result<Vec<Schedule>, String> {
+    parse(&std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn civil_time() {
+        // 2026-12-04 15:25 is a Friday.
+        let t = LocalTime::from_secs(1_796_397_900);
+        assert_eq!(
+            (t.year, t.month, t.day, t.weekday, t.minute),
+            (2026, 12, 4, 5, 15 * 60 + 25)
+        );
+        let t = LocalTime::from_secs(951_782_400); // 2000-02-29 00:00, Tuesday
+        assert_eq!(
+            (t.year, t.month, t.day, t.weekday, t.minute),
+            (2000, 2, 29, 2, 0)
+        );
+    }
+
+    #[test]
+    fn schedule_file_and_due_times() {
+        let list = parse(
+            r#"{"schedules": [
+                {"name": "Daily", "at": "00:00", "backup": {"keep": 7, "verify": true}},
+                {"name": "Hourly", "at": "08:00", "until": "18:00", "every_minutes": 60,
+                 "days": ["Mon", "tue", "Friday"], "backup": {"to": "B", "databases": ["Test"]}},
+                {"name": "Nightly script", "enabled": false, "at": "02:30",
+                 "script": {"database": "Test", "script": "Clean", "account": "Admin",
+                            "password": "x", "time_limit_minutes": 5, "abort": true}}
+            ]}"#,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(list.len(), 3);
+        let at = |wd: u32, h: u32, m: u32| LocalTime {
+            year: 2026,
+            month: 12,
+            day: 4,
+            weekday: wd,
+            minute: h * 60 + m,
+            serial: 0,
+        };
+        assert!(list[0].due(&at(0, 0, 0)));
+        assert!(!list[0].due(&at(0, 0, 1)));
+        assert!(list[1].due(&at(5, 9, 0)));
+        assert!(list[1].due(&at(1, 18, 0)));
+        assert!(!list[1].due(&at(5, 9, 30)));
+        assert!(!list[1].due(&at(5, 19, 0)));
+        assert!(!list[1].due(&at(3, 9, 0)));
+        assert!(!list[2].due(&at(5, 2, 30)), "disabled");
+        assert!(matches!(
+            &list[2].task,
+            Task::Script {
+                time_limit: 5,
+                abort: true,
+                ..
+            }
+        ));
+        for bad in [
+            r#"{"schedules": [{"name": "x"}]}"#,
+            r#"{"schedules": [{"name": "../x", "backup": {}}]}"#,
+            r#"{"schedules": [{"name": "x", "at": "25:00", "backup": {}}]}"#,
+            r#"{"schedules": [{"name": "x", "days": ["Moon"], "backup": {}}]}"#,
+            r#"{"schedules": [{"name": "x", "backup": {}}, {"name": "x", "backup": {}}]}"#,
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+    }
+}

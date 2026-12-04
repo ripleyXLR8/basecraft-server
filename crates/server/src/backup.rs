@@ -1,0 +1,311 @@
+//! Backups of hosted files (HOST-02, docs/admin/backups.md).
+//!
+//! A run writes every file into `<root>/<label>_<YYYY-MM-DD>_<HHMM>_InProgress/`,
+//! then renames the folder without the suffix. A hosted file is copied
+//! while its store lock is held, so no commit lands half-way through the
+//! copy: the copy is the file as of its last commit. Its external
+//! container folder (`RC_Data_FMS/<file>/`) is copied under the same lock.
+//!
+//! Every write and delete of a run stays inside `root`: the label cannot
+//! name another folder, and rotation only removes folders of `root` whose
+//! name is `<label>_<date>_<time>[_n]`.
+
+use std::io;
+use std::path::{Path, PathBuf};
+
+use crate::hosting::{FileState, Host};
+
+/// What a run does besides the copy.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Options {
+    /// Runs of this label to keep, this one included; 0 keeps them all.
+    pub keep: usize,
+    /// Reopen each copy and run the consistency check on it.
+    pub verify: bool,
+    /// Also write a clone (no records) of each file into `Clones/`.
+    pub clone: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct Report {
+    /// The run's folder.
+    pub dir: PathBuf,
+    /// The files copied.
+    pub files: Vec<String>,
+    /// Files whose copy did not pass the check (with `verify`).
+    pub failed: Vec<String>,
+    /// Older runs removed by rotation.
+    pub removed: Vec<PathBuf>,
+}
+
+/// A label is a folder name prefix: letters, digits, space, `-`, `_`, `.`;
+/// no separators, not starting with a dot.
+pub fn valid_label(label: &str) -> bool {
+    !label.is_empty()
+        && !label.starts_with('.')
+        && label.len() <= 100
+        && label
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.'))
+}
+
+/// Backs up the open and paused files of `host` (all of them, or those
+/// named in `only`, by name with or without the extension).
+pub fn hosted(
+    host: &Host,
+    root: &Path,
+    label: &str,
+    only: &[String],
+    opts: Options,
+) -> Result<Report, String> {
+    run(root, &host.dir, label, opts, |dir, prev| {
+        let mut names = Vec::new();
+        for f in &host.files {
+            let wanted = only.is_empty()
+                || only
+                    .iter()
+                    .any(|o| host.by_name(o).is_some_and(|h| h.id == f.id));
+            if !wanted || f.state() == FileState::Closed {
+                continue;
+            }
+            let st = f
+                .store
+                .lock()
+                .map_err(|_| io::Error::other("store lock poisoned"))?;
+            copy_one(dir, prev, &host.dir, &f.name, st.file.bytes())?;
+            drop(st);
+            names.push(f.name.clone());
+        }
+        Ok(names)
+    })
+}
+
+/// Backs up the `.fmp12` files of `dbdir` as they are on disk (the server
+/// not running, or for files it does not host).
+pub fn offline(dbdir: &Path, root: &Path, label: &str, opts: Options) -> Result<Report, String> {
+    run(root, dbdir, label, opts, |dir, prev| {
+        let mut names = Vec::new();
+        for (name, _) in crate::hosting::scan(dbdir)? {
+            let bytes = std::fs::read(dbdir.join(&name))?;
+            copy_one(dir, prev, dbdir, &name, &bytes)?;
+            names.push(name);
+        }
+        Ok(names)
+    })
+}
+
+/// Writes `bytes` as `dir/name`, a hard link to the previous run's copy
+/// when it is the same, and copies the file's container folder.
+fn copy_one(
+    dir: &Path,
+    prev: Option<&Path>,
+    dbdir: &Path,
+    name: &str,
+    bytes: &[u8],
+) -> io::Result<()> {
+    let to = dir.join(name);
+    let same = prev
+        .map(|p| p.join(name))
+        .filter(|p| std::fs::read(p).is_ok_and(|b| b == bytes));
+    match same {
+        Some(p) if std::fs::hard_link(&p, &to).is_ok() => {}
+        _ => std::fs::write(&to, bytes)?,
+    }
+    let rc = crate::containers::hosting_dir(&dbdir.join(name));
+    if rc.is_dir() {
+        let stem = rc.file_name().unwrap_or_default();
+        // ponytail: container files are copied every run; hard-link them
+        // like the database files if backup folders grow too large.
+        copy_tree(&rc, &dir.join("RC_Data_FMS").join(stem))?;
+    }
+    Ok(())
+}
+
+fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for e in std::fs::read_dir(from)? {
+        let e = e?;
+        let t = e.file_type()?;
+        if t.is_dir() {
+            copy_tree(&e.path(), &to.join(e.file_name()))?;
+        } else if t.is_file() {
+            std::fs::copy(e.path(), to.join(e.file_name()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Local date and time now as `YYYY-MM-DD_HHMM`.
+pub fn stamp() -> String {
+    let t = crate::schedule::LocalTime::now();
+    format!(
+        "{:04}-{:02}-{:02}_{:02}{:02}",
+        t.year,
+        t.month,
+        t.day,
+        t.minute / 60,
+        t.minute % 60
+    )
+}
+
+/// `<label>_<YYYY-MM-DD>_<HHMM>` with an optional `_n`.
+fn is_run_of(name: &str, label: &str) -> bool {
+    let Some(rest) = name.strip_prefix(label).and_then(|r| r.strip_prefix('_')) else {
+        return false;
+    };
+    let b = rest.as_bytes();
+    let digits =
+        |r: std::ops::Range<usize>| b.get(r).is_some_and(|d| d.iter().all(u8::is_ascii_digit));
+    b.len() >= 15
+        && digits(0..4)
+        && b[4] == b'-'
+        && digits(5..7)
+        && b[7] == b'-'
+        && digits(8..10)
+        && b[10] == b'_'
+        && digits(11..15)
+        && (b.len() == 15 || (b[15] == b'_' && b.len() > 16 && digits(16..b.len())))
+}
+
+/// The runs of `label` in `root`, oldest first.
+fn runs(root: &Path, label: &str) -> Vec<PathBuf> {
+    let mut v: Vec<(String, PathBuf)> = std::fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|e| {
+            let n = e.file_name().into_string().ok()?;
+            is_run_of(&n, label).then(|| (n, e.path()))
+        })
+        .collect();
+    // `_n` runs sort after the first run of the same minute.
+    v.sort_by_key(|(n, _)| (n[..label.len() + 16].to_string(), n.len(), n.clone()));
+    v.into_iter().map(|(_, p)| p).collect()
+}
+
+/// Removes `dir` only if it is a real folder (not a link) directly in
+/// `root`.
+fn remove_run(root: &Path, dir: &Path) -> io::Result<()> {
+    let meta = std::fs::symlink_metadata(dir)?;
+    let parent = dir.parent().map(std::fs::canonicalize).transpose()?;
+    if !meta.is_dir() || meta.file_type().is_symlink() || parent.as_deref() != Some(root) {
+        return Err(io::Error::other(format!(
+            "{} is not a backup folder of {}",
+            dir.display(),
+            root.display()
+        )));
+    }
+    std::fs::remove_dir_all(dir)
+}
+
+fn run(
+    root: &Path,
+    dbdir: &Path,
+    label: &str,
+    opts: Options,
+    copy: impl FnOnce(&Path, Option<&Path>) -> io::Result<Vec<String>>,
+) -> Result<Report, String> {
+    if !valid_label(label) {
+        return Err(format!("{label:?} is not a valid backup name"));
+    }
+    // FileMaker Server's rule: neither folder inside the other. Checked
+    // before the folder is made, then again with links resolved.
+    let nested = |a: &Path, b: &Path| a.starts_with(b) || b.starts_with(a);
+    let refused =
+        || "the backup folder and the database folder may not contain each other".to_string();
+    if let (Ok(r), Ok(d)) = (std::path::absolute(root), std::path::absolute(dbdir))
+        && nested(&r, &d)
+    {
+        return Err(refused());
+    }
+    std::fs::create_dir_all(root).map_err(|e| format!("{}: {e}", root.display()))?;
+    // Reported paths as the caller gave the folder.
+    let given = root;
+    let root = std::fs::canonicalize(root).map_err(|e| format!("{}: {e}", root.display()))?;
+    if std::fs::canonicalize(dbdir).is_ok_and(|d| nested(&root, &d)) {
+        return Err(refused());
+    }
+    let base = format!("{label}_{}", stamp());
+    let name = (1..)
+        .map(|n| {
+            if n == 1 {
+                base.clone()
+            } else {
+                format!("{base}_{n}")
+            }
+        })
+        .find(|n| !root.join(n).exists() && !root.join(format!("{n}_InProgress")).exists())
+        .unwrap_or(base);
+    let dir = root.join(&name);
+    let tmp = root.join(format!("{name}_InProgress"));
+    let prev = runs(&root, label).pop();
+    std::fs::create_dir(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    let files = match copy(&tmp, prev.as_deref()) {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = remove_run(&root, &tmp);
+            return Err(format!("backup {name}: {e}"));
+        }
+    };
+    let mut report = Report {
+        files,
+        ..Report::default()
+    };
+    for f in &report.files {
+        let Ok(bytes) = std::fs::read(tmp.join(f)) else {
+            report.failed.push(f.clone());
+            continue;
+        };
+        if opts.verify && !verify(&bytes) {
+            report.failed.push(f.clone());
+        }
+        if opts.clone {
+            let c = fmstore::copies::save_copy(&bytes, fmstore::copies::CopyKind::Clone)
+                .map_err(|e| format!("clone of {f}: {e}"))?;
+            let clones = tmp.join("Clones");
+            std::fs::create_dir_all(&clones)
+                .and_then(|()| std::fs::write(clones.join(f), c))
+                .map_err(|e| format!("clone of {f}: {e}"))?;
+        }
+    }
+    std::fs::rename(&tmp, &dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    report.dir = given.join(&name);
+    if opts.keep > 0 {
+        let all = runs(&root, label);
+        for old in &all[..all.len().saturating_sub(opts.keep)] {
+            match remove_run(&root, old) {
+                Ok(()) => report
+                    .removed
+                    .push(given.join(old.file_name().unwrap_or_default())),
+                Err(e) => eprintln!("backup rotation: {e}"),
+            }
+        }
+    }
+    Ok(report)
+}
+
+/// The copy opens with BaseCraft's reader and passes the consistency
+/// check.
+pub fn verify(bytes: &[u8]) -> bool {
+    fmstore::recover::check(bytes).ok() && fmp12::File::from_bytes(bytes.to_vec()).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_names() {
+        assert!(is_run_of("Daily_2026-12-04_0000", "Daily"));
+        assert!(is_run_of("Daily_2026-12-04_0000_2", "Daily"));
+        assert!(!is_run_of("Daily_2026-12-04_0000_InProgress", "Daily"));
+        assert!(!is_run_of("Daily_2026-12-04_0000_", "Daily"));
+        assert!(!is_run_of("Daily2_2026-12-04_0000", "Daily"));
+        assert!(!is_run_of("Daily_notes", "Daily"));
+        for bad in ["", "..", "../x", "a/b", "a\\b", ".hidden", "C:x"] {
+            assert!(!valid_label(bad), "{bad}");
+        }
+        assert!(valid_label("Daily backup-1.v2"));
+    }
+}

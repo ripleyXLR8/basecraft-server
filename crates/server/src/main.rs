@@ -5,7 +5,80 @@ use std::sync::Arc;
 
 use basecraft_server::{Config, hosting, random_u64, serve, tls};
 
-const USAGE: &str = "usage: basecraft-server [--port N] [--bind IP] [--name NAME] [--databases DIR]                      [--tls-cert PEM --tls-key PEM | --tls-self-signed] [--https-port N] [--max-body-mb N]";
+const USAGE: &str = "usage: basecraft-server [--port N] [--bind IP] [--name NAME] [--databases DIR]                      [--tls-cert PEM --tls-key PEM | --tls-self-signed] [--https-port N] [--max-body-mb N]
+                       [--backups DIR] [--schedules FILE]
+       basecraft-server backup --databases DIR --to DIR [--name NAME] [--keep N] [--verify] [--clone]";
+
+/// `backup`: the files of a database folder as they are on disk.
+fn backup_cmd(args: impl Iterator<Item = String>) -> ExitCode {
+    let (mut dbdir, mut to, mut name) = (None, None, "Backup".to_string());
+    let mut opts = basecraft_server::backup::Options::default();
+    let mut args = args;
+    while let Some(a) = args.next() {
+        let ok = match a.as_str() {
+            "--verify" => {
+                opts.verify = true;
+                true
+            }
+            "--clone" => {
+                opts.clone = true;
+                true
+            }
+            _ => match (a.as_str(), args.next()) {
+                ("--databases", Some(v)) => {
+                    dbdir = Some(PathBuf::from(v));
+                    true
+                }
+                ("--to", Some(v)) => {
+                    to = Some(PathBuf::from(v));
+                    true
+                }
+                ("--name", Some(v)) => {
+                    name = v;
+                    true
+                }
+                ("--keep", Some(v)) => v.parse().map(|k| opts.keep = k).is_ok(),
+                _ => false,
+            },
+        };
+        if !ok {
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        }
+    }
+    let (Some(dbdir), Some(to)) = (dbdir, to) else {
+        eprintln!("{USAGE}");
+        return ExitCode::from(2);
+    };
+    match basecraft_server::backup::offline(&dbdir, &to, &name, opts) {
+        Ok(r) => {
+            for f in &r.files {
+                let bad = r.failed.contains(f);
+                eprintln!(
+                    "{f}{}",
+                    if bad {
+                        ": consistency check FAILED"
+                    } else {
+                        ""
+                    }
+                );
+            }
+            for d in &r.removed {
+                eprintln!("removed {}", d.display());
+            }
+            println!("{}", r.dir.display());
+            if r.failed.is_empty() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}
 
 fn main() -> ExitCode {
     // ponytail: IPv4 only by default (NET-01 B-1 wants IPv4 and IPv6); use --bind :: for IPv6.
@@ -22,7 +95,14 @@ fn main() -> ExitCode {
     let mut self_signed = false;
     let mut max_body = basecraft_server::DEFAULT_MAX_BODY;
 
-    let mut args = std::env::args().skip(1);
+    let mut backups: Option<PathBuf> = None;
+    let mut schedules: Option<PathBuf> = None;
+
+    let mut args = std::env::args().skip(1).peekable();
+    if args.peek().map(String::as_str) == Some("backup") {
+        args.next();
+        return backup_cmd(args);
+    }
     while let Some(a) = args.next() {
         if a == "--tls-self-signed" {
             self_signed = true;
@@ -40,6 +120,14 @@ fn main() -> ExitCode {
             }
             ("--databases", Some(v)) => {
                 databases = Some(v.into());
+                true
+            }
+            ("--backups", Some(v)) => {
+                backups = Some(v.into());
+                true
+            }
+            ("--schedules", Some(v)) => {
+                schedules = Some(v.into());
                 true
             }
             ("--tls-cert", Some(v)) => {
@@ -68,6 +156,13 @@ fn main() -> ExitCode {
         },
         None => hosting::Host::default(),
     };
+    let host = Arc::new(host);
+    if let Some(f) = &schedules
+        && let Err(e) = basecraft_server::schedule::load(f)
+    {
+        eprintln!("schedules: {e}");
+        return ExitCode::FAILURE;
+    }
     for f in &host.files {
         eprintln!("database {:?}: {:?}, file id {}", f.name, f.state(), f.id);
     }
@@ -132,7 +227,16 @@ fn main() -> ExitCode {
             }
         },
     };
-    let mut config = Config::new(name, Arc::new(host));
+    if backups.is_some() || schedules.is_some() {
+        let s = Arc::new(basecraft_server::schedule::Scheduler::new(
+            host.clone(),
+            schedules,
+            backups,
+        ));
+        s.spawn();
+        s.console();
+    }
+    let mut config = Config::new(name, host);
     config.tls = tls;
     config.https_port = https_port;
     config.max_body = max_body;
