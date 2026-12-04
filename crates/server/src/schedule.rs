@@ -260,10 +260,9 @@ pub fn run_script(host: &Host, task: &Task) -> Result<(String, u32), u32> {
     let owner = crate::perform::new_owner();
     let limit = (*time_limit > 0).then(|| Duration::from_secs(u64::from(*time_limit) * 60));
     let start = Instant::now();
-    let mut st = f.store.lock().map_err(|_| UNAVAILABLE)?;
     // ponytail: the engine has no stop hook, so a script past its limit
     // runs to its end and abort only drops its changes.
-    let (out, saved) = crate::scripts::transact(&mut st, owner, account, password, |db, file| {
+    let (out, saved) = crate::scripts::transact(f, owner, account, password, |db, file| {
         let id = fmp12::scripts::scripts(file)
             .map_err(|_| UNAVAILABLE)?
             .iter()
@@ -278,7 +277,6 @@ pub fn run_script(host: &Host, task: &Task) -> Result<(String, u32), u32> {
             _ => Ok(out),
         }
     })?;
-    drop(st);
     for (c, k) in &saved.changes {
         host.notify(f.id, owner, |sub| {
             crate::notify::message(*c, sub.session, sub.id, k)
