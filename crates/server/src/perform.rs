@@ -169,6 +169,12 @@ pub fn perform(host: &Host, s: &mut Session, server: &str, peer: &str, cmd: &[u8
             0x67 => Some(Push::default().u32(0x15).done()),
             0x47 => create_record(f, &mut p),
             0x48 => next_serial(f, &mut p),
+            // Perform Script on Server (commands.md §3): no script engine
+            // yet (HOST-04). FileMaker Pro reports error 3 to the script.
+            0x1E => {
+                eprintln!("{peer} Perform Script on Server refused: no script engine");
+                Some(code(err::UNAVAILABLE))
+            }
             _ => None,
         },
         (_, Some(_)) => {
@@ -1679,6 +1685,16 @@ mod tests {
         assert_eq!(
             t.run(&mut s, 0x67, &hex("00000006 00000001 00000003")),
             [0, 0, 0, 0x15]
+        );
+        // Perform Script on Server (script 1, parameter "x", wait): refused
+        // with error 3, which the client's script gets as Get ( LastError ).
+        assert_eq!(
+            t.run(
+                &mut s,
+                0x1E,
+                &hex("0000000000000000 22 00000001 010102 0000")
+            ),
+            [0, 3]
         );
         // Unknown opcode: error 3, nothing else.
         assert_eq!(t.run(&mut s, 0x7E, &[1, 2, 3]), [0, 3]);
