@@ -39,6 +39,9 @@ pub struct Session {
     /// `reply_capacity` of the `Perform` being served: longer downloads
     /// are sent in pieces (containers.md §4).
     pub cap: usize,
+    /// The connection id given at `Connect`: its HTTPS uploads are
+    /// `UploadTemp_FMS/<id << 32 | n>/` (containers.md §6).
+    pub conn: Option<u32>,
     open: BTreeMap<u32, Open>,
 }
 
@@ -76,6 +79,7 @@ impl Session {
             outbox: Arc::default(),
             back: Vec::new(),
             cap: 0x10_0000,
+            conn: None,
             open: BTreeMap::new(),
         }
     }
@@ -103,6 +107,10 @@ impl Session {
         }
         if let Ok(mut u) = host.users.lock() {
             u.remove(&self.owner);
+        }
+        // Uploads the session never named in `UPLOAD_BINARY` (containers.md §6).
+        if let Some(id) = self.conn.take() {
+            crate::http::remove_uploads(&host.dir, Some(id));
         }
         self.open.clear();
     }

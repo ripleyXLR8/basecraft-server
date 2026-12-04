@@ -8,7 +8,7 @@
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::containers::safe_join;
@@ -231,7 +231,11 @@ fn connection(link: &Link, config: &Config) -> io::Result<()> {
                 {
                     w.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
                 }
-                match upload_path(config, rel, key) {
+                // FileMaker Server keeps the file under the name of
+                // `X-FMS-Rename` (the data stream's tag, `FILE`), which the
+                // `UPLOAD_BINARY` that follows looks for (containers.md §6).
+                let rename = req.header("X-FMS-Rename");
+                match upload_path(config, rel, key, rename) {
                     Some(p) => {
                         save(&mut r, &p, len)?;
                         eprintln!("https upload {len} octets to {}", p.display());
@@ -254,7 +258,7 @@ fn connection(link: &Link, config: &Config) -> io::Result<()> {
 
 /// Where an upload goes: `MainDB/UploadTemp_FMS/<key>/…` under the
 /// database folder, only in the session's own folder.
-fn upload_path(config: &Config, rel: &str, key: &str) -> Option<PathBuf> {
+fn upload_path(config: &Config, rel: &str, key: &str, rename: Option<&str>) -> Option<PathBuf> {
     let rest = rel
         .trim_start_matches('/')
         .strip_prefix("MainDB/")?
@@ -264,7 +268,38 @@ fn upload_path(config: &Config, rel: &str, key: &str) -> Option<PathBuf> {
     if k != key {
         return None;
     }
-    safe_join(&config.host.dir.join(UPLOAD_DIR), &percent_decode(rest)?)
+    let mut rest = percent_decode(rest)?;
+    if let Some(n) = rename.filter(|n| !n.is_empty() && !n.contains('/')) {
+        let folder = rest.rfind('/').map_or(0, |i| i + 1);
+        rest = format!("{}{n}", &rest[..folder]);
+    }
+    safe_join(&config.host.dir.join(UPLOAD_DIR), &rest)
+}
+
+/// Removes the HTTPS uploads of connection `conn` (session keys
+/// `conn << 32 | n`), or the whole upload folder for `None`: FileMaker
+/// Server empties it when it starts (containers.md §6).
+pub fn remove_uploads(dir: &Path, conn: Option<u32>) {
+    if dir.as_os_str().is_empty() {
+        return;
+    }
+    let Some(up) = safe_join(dir, UPLOAD_DIR) else {
+        return;
+    };
+    let Some(conn) = conn else {
+        let _ = std::fs::remove_dir_all(&up);
+        return;
+    };
+    let Ok(rd) = std::fs::read_dir(&up) else {
+        return;
+    };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let mine = name.parse::<u64>().is_ok_and(|k| (k >> 32) as u32 == conn);
+        if let (true, Some(p)) = (mine, safe_join(&up, &name)) {
+            let _ = std::fs::remove_dir_all(p);
+        }
+    }
 }
 
 /// `%xx` escapes of a URI path.

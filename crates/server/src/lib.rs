@@ -364,7 +364,8 @@ impl Connection {
                 let mut salt = [0; 16];
                 salt.copy_from_slice(&header[..16]);
                 lock(&self.session).close(&self.config.host);
-                let s = perform::Session::new(salt);
+                let mut s = perform::Session::new(salt);
+                s.conn = Some(id);
                 s.outbox.attach(self.stream.clone(), id);
                 self.session = shared(s);
                 self.list(id);

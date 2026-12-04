@@ -460,6 +460,42 @@ fn open_and_secure_storage() {
         get(&mut s, "..\u{E000}..\u{E000}", "Test.fmp12", 0, 100),
         [0, 3]
     );
+
+    // A different file of the same name: `<stem>_1.<ext>`, the container
+    // keeps its own name (containers.md §2).
+    let other = png(300);
+    assert_eq!(
+        t.upload(
+            &mut s,
+            t.open,
+            "Contacts/PicOpen/",
+            &item("pic.png", &other)
+        ),
+        uploaded(3, 0)
+    );
+    assert_eq!(
+        ok(std::fs::read(base.join("Contacts/PicOpen/pic_1.png"))),
+        other
+    );
+    let st = t.stored();
+    let x = st[&3].external().unwrap_or_else(|| panic!("not external"));
+    assert_eq!(x.path().as_deref(), Some("Contacts/PicOpen/pic_1.png"));
+    assert_eq!(st[&3].name, "pic.png");
+
+    // Unused (use count 0): the file outside goes with the container, and
+    // the secure-storage folders it leaves empty (containers.md §5).
+    let adjust = |s: &mut Session, id: u32, d: i32| {
+        let mut st = Push::default();
+        st.key(&t.item_key(id)).u32(d as u32);
+        t.run(s, 0x57, &st.done())
+    };
+    assert_eq!(adjust(&mut s, 1, -1), 0u32.to_be_bytes());
+    assert!(!base.join("Contacts/PicOpen/pic.png").exists());
+    assert!(base.join("Contacts/PicOpen/pic_1.png").exists());
+    assert_eq!(adjust(&mut s, 2, -1), 0u32.to_be_bytes());
+    assert!(!path.exists());
+    assert!(!base.join("Secure").exists());
+    assert_eq!(t.stored().keys().copied().collect::<Vec<_>>(), [3]);
 }
 
 #[test]
@@ -606,8 +642,26 @@ Expect: 100-continue
     assert_eq!(st[&1].data(), big);
     assert_eq!(st[&1].name, "big.png");
     let up = t.dir.join("UploadTemp_FMS").join(&key);
-    assert!(!up.join("RC_Data_FMS/Test/big.png").exists());
+    assert!(up.join("RC_Data_FMS/Test").is_dir());
+    assert!(!up.join("RC_Data_FMS/Test/FILE").exists());
     // An upload folder outside UploadTemp_FMS is refused.
     let r = t.upload(&mut s, t.pic, "", &item_uploaded("big.png", "MainDB/../"));
     assert_ne!(r[r.len() - 2..], [0, 0]);
+
+    // Uploads never named: they go when their session ends (connection 7
+    // here, not connection 8's), and all of them when the host starts.
+    let left = up.join("RC_Data_FMS/Test/FILE");
+    let other = t
+        .dir
+        .join("UploadTemp_FMS")
+        .join((8u64 << 32 | 1).to_string());
+    ok(std::fs::write(&left, b"left"));
+    ok(std::fs::create_dir_all(&other));
+    let mut ended = Session::new(SALT);
+    ended.conn = Some(7);
+    ended.close(&t.host);
+    assert!(!up.exists());
+    assert!(other.exists());
+    ok(Host::open_dir(&t.dir, || 1));
+    assert!(!t.dir.join("UploadTemp_FMS").exists());
 }

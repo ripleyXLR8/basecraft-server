@@ -94,6 +94,8 @@ impl Host {
     /// open is logged and skipped.
     pub fn open_dir(dir: &Path, seed: impl Fn() -> u64) -> io::Result<Host> {
         let mut files = Vec::new();
+        // Uploads left by sessions of an earlier run (containers.md §6).
+        crate::http::remove_uploads(dir, None);
         for (name, state) in scan(dir)? {
             match Store::open(&dir.join(&name)) {
                 Ok(store) => {
