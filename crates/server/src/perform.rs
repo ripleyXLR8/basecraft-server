@@ -955,9 +955,7 @@ fn perform_script(
     }
     let owner = s.owner;
     let run = move |host: &Host, f: &Hosted| {
-        let mut st = f.store.lock().ok()?;
-        let ran = crate::scripts::run(&mut st, owner, &account, &password, &req);
-        drop(st);
+        let ran = crate::scripts::run(f, owner, &account, &password, &req);
         eprintln!(
             "  server script {} ended: error {}, result {:?}, {} record(s) changed",
             req.script,

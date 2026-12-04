@@ -56,7 +56,9 @@ pub struct Change {
 
 pub struct Store {
     pub path: PathBuf,
-    pub(crate) file: fmp12::File,
+    /// Shared with server scripts and Data API calls, which read it
+    /// without holding the store.
+    pub(crate) file: std::sync::Arc<fmp12::File>,
     pub entries: Vec<Entry>,
     pub security: Security,
     /// `[2]` key 254, which the LOGIN key mixes in (authentication.md §3.2).
@@ -72,6 +74,20 @@ pub struct Store {
     /// Field indexes read or computed for finds, by (table, field); cleared
     /// when the file changes.
     indexes: BTreeMap<(Vec<u8>, u32), find::Index>,
+    /// What changed on disk since the shared database last caught up
+    /// (`scripts::transact`).
+    pub(crate) behind: Behind,
+}
+
+/// Writes the shared database has not seen: records and serial-number
+/// fields it re-reads alone, or anything else (`all`: loaded again).
+#[derive(Debug, Default)]
+pub(crate) struct Behind {
+    pub all: bool,
+    /// (table, record).
+    pub records: BTreeSet<(u32, u32)>,
+    /// (table, field) whose next serial value moved.
+    pub serials: BTreeSet<(u32, u32)>,
 }
 
 /// A field's type, index language and stored texts by record id.
@@ -89,7 +105,7 @@ impl Store {
         let file = fmp12::File::open(path).map_err(|e| e.to_string())?;
         let mut s = Store {
             path: path.to_path_buf(),
-            file,
+            file: std::sync::Arc::new(file),
             entries: Vec::new(),
             security: Security::default(),
             file_value: 0,
@@ -97,6 +113,7 @@ impl Store {
             allocated: BTreeMap::new(),
             locks: BTreeMap::new(),
             indexes: BTreeMap::new(),
+            behind: Behind::default(),
         };
         s.reload()?;
         Ok(s)
@@ -346,19 +363,29 @@ impl Store {
         };
         let value = f.serial_next.clone();
         let next = increment(&value, f.serial_increment());
+        self.set_serial(t, field, &next)?;
+        Ok(value)
+    }
+
+    /// Sets the next value of serial-number field `field` of table `t`.
+    pub(crate) fn set_serial(&mut self, t: u32, field: u32, next: &str) -> Result<()> {
         let path = vec![
-            table.to_vec(),
+            path_elem(t),
             vec![3],
             vec![5],
             fmp12::save::path_elem(field),
         ];
         // One item changes: written in place, else by a full rewrite.
-        let item = kv(&path, 12, fmp12::save::encode_text(&next));
+        let item = kv(&path, 12, fmp12::save::encode_text(next));
         if let Some((k, v)) = entry_item(&item) {
             let mut bytes = self.file.bytes().to_vec();
             let layout = fmstore::update::Layout::default();
             match fmstore::update::put(&mut bytes, k, v, layout) {
-                Ok(_) => return self.save(bytes).map(|()| value),
+                Ok(_) => {
+                    self.write(bytes)?;
+                    self.behind.serials.insert((t, field));
+                    return Ok(());
+                }
                 Err(e) => eprintln!("  serial in place not possible ({e}): full rewrite"),
             }
         }
@@ -373,8 +400,7 @@ impl Store {
         };
         entries.retain(|e| !is12(e));
         entries.push(Entry { path, item });
-        self.rewrite(entries, &[])?;
-        Ok(value)
+        self.rewrite(entries, &[])
     }
 
     /// Applies an `UPLOAD_TO_HOST` at `key` and saves.
@@ -599,16 +625,25 @@ impl Store {
             return Err(format!("record {} was not uploaded", c.record));
         }
         let t = std::time::Instant::now();
+        let all = self.behind.all;
         match self.commit_in_place(uploads, changes) {
             Ok(bytes) => {
                 eprintln!("  commit in place built in {:?}", t.elapsed());
-                self.save(bytes)
+                self.write(bytes)?;
             }
             Err(e) => {
                 eprintln!("  commit in place not possible ({e}): full rewrite");
-                self.commit_rewrite(uploads, changes)
+                self.commit_rewrite(uploads, changes)?;
+                // Only these records changed, rewritten or not.
+                self.behind.all = all;
             }
         }
+        self.touched(
+            changes
+                .iter()
+                .filter_map(|c| Some((key_int(&c.table)?, c.record))),
+        );
+        Ok(())
     }
 
     /// The commit's file, written in place: the changed leaf items only
@@ -770,14 +805,37 @@ impl Store {
         self.save(bytes)
     }
 
-    /// The whole file becomes `bytes` (a server script's save).
-    pub fn replace(&mut self, bytes: Vec<u8>) -> Result<()> {
-        self.save(bytes)
+    /// The whole file becomes `bytes`, whose changes the shared database
+    /// already holds (a server script's save).
+    pub(crate) fn replace(&mut self, bytes: Vec<u8>) -> Result<()> {
+        self.write(bytes)
+    }
+
+    /// Records the shared database is to read again.
+    fn touched(&mut self, records: impl IntoIterator<Item = (u32, u32)>) {
+        self.behind.records.extend(records);
+        // ponytail: past this many, a full load is as cheap as the re-reads.
+        if self.behind.records.len() > 10_000 {
+            self.behind.all = true;
+        }
+    }
+
+    /// The last record id handed out for `table` (`CREATE_RECORD`), 0 if
+    /// none.
+    pub(crate) fn allocated_record(&self, table: u32) -> u32 {
+        let node = vec![path_elem(table)];
+        self.allocated.get(&node).copied().unwrap_or(0)
+    }
+
+    /// [`Store::write`] of a change the shared database must load again.
+    fn save(&mut self, bytes: Vec<u8>) -> Result<()> {
+        self.behind.all = true;
+        self.write(bytes)
     }
 
     /// Checks the new file, replaces the one on disk atomically (a copy
     /// written beside it, then renamed over it) and reloads.
-    fn save(&mut self, bytes: Vec<u8>) -> Result<()> {
+    fn write(&mut self, bytes: Vec<u8>) -> Result<()> {
         if !self.writable {
             return Err("file not writable: it holds leaves the index does not reach".into());
         }
@@ -797,7 +855,7 @@ impl Store {
         let checked = t.elapsed();
         write_all().map_err(|e| format!("{}: {e}", self.path.display()))?;
         let written = t.elapsed();
-        self.file = file;
+        self.file = std::sync::Arc::new(file);
         // ponytail: every entry is read again (about 0.1 s for 40 000
         // records in release); update the changed entries only if it shows.
         let r = self.reload();

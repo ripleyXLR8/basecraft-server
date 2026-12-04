@@ -2,15 +2,21 @@
 //! script runs on the host in a session of its own, with BaseCraft's
 //! script engine over the hosted file loaded as a database.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+use std::time::Instant;
 
 use calc::Value;
 use engine::Database;
+use fmp12::schema::DataType;
+use fmp12::write::Entry;
 use script::{Host, Window};
 
+use crate::hosting::Hosted;
 use crate::notify;
 use crate::stack::{Key, Pop};
-use crate::store::Store;
+use crate::store::{Change, Store};
 
 /// Message the host sends when a server script ends (scripts.md §3),
 /// with an empty key.
@@ -86,41 +92,36 @@ impl Host for ServerHost<'_> {
     }
 }
 
-/// Modification count and stored values by table id, record id.
-type Snapshot = BTreeMap<u32, BTreeMap<u32, (u32, BTreeMap<u32, String>)>>;
+/// Modification count and a fingerprint of the stored values, by
+/// (table, record).
+type Snapshot = BTreeMap<(u32, u32), (u32, u64)>;
 
 fn snapshot(db: &Database) -> Snapshot {
-    db.tables
-        .iter()
-        .map(|t| {
-            let recs = t
-                .records
-                .iter()
-                .map(|r| (r.id, (r.modifications, r.values.clone())));
-            (t.id, recs.collect())
-        })
-        .collect()
-}
-
-/// The record notifications between two snapshots: code and `[T].[5].[R]`.
-fn changes(before: &Snapshot, after: &Snapshot) -> Vec<(u32, Key)> {
-    let mut out = Vec::new();
-    for (t, recs) in after {
-        let old = before.get(t);
-        for (r, v) in recs {
-            let code = match old.and_then(|o| o.get(r)) {
-                None => notify::RECORD_NEW,
-                Some(o) if o != v => notify::RECORD_EDIT,
-                Some(_) => continue,
-            };
-            out.push((code, record_key(*t, *r)));
-        }
-        for r in old.into_iter().flat_map(|o| o.keys()) {
-            if !recs.contains_key(r) {
-                out.push((notify::RECORD_DELETE, record_key(*t, *r)));
-            }
+    let mut out = BTreeMap::new();
+    for t in &db.tables {
+        for r in &t.records {
+            let mut h = std::hash::DefaultHasher::new();
+            r.values.hash(&mut h);
+            out.insert((t.id, r.id), (r.modifications, h.finish()));
         }
     }
+    out
+}
+
+/// The records changed between two snapshots: notification code and
+/// (table, record), table by table.
+fn changes(before: &Snapshot, after: &Snapshot) -> Vec<(u32, (u32, u32))> {
+    let mut out: Vec<_> = after
+        .iter()
+        .filter_map(|(k, v)| match before.get(k) {
+            None => Some((notify::RECORD_NEW, *k)),
+            Some(o) if o != v => Some((notify::RECORD_EDIT, *k)),
+            Some(_) => None,
+        })
+        .collect();
+    let gone = before.keys().filter(|k| !after.contains_key(k));
+    out.extend(gone.map(|k| (notify::RECORD_DELETE, *k)));
+    out.sort_by_key(|(_, (t, _))| *t);
     out
 }
 
@@ -130,56 +131,426 @@ pub struct Saved {
     /// Notifications of the records saved: code and `[T].[5].[R]`.
     pub changes: Vec<(u32, Key)>,
     /// 0, or why nothing was saved: 301 when a changed record is locked
-    /// by another session, 3 when the file could not be written.
+    /// by another session or was changed meanwhile, 3 when the file could
+    /// not be written.
     pub error: u32,
 }
 
-/// Loads the hosted file as `account`, runs `f` on it, then saves the
+/// Runs `f` on the hosted file's database as `account`, then saves the
 /// records it changed, unless one of them is locked by a session other
-/// than `owner`. `Err` when the file does not load (3) or `f` fails
-/// (nothing is saved).
-// ponytail: the caller holds the store lock and the whole file is
-// loaded per call; keep a database per file if large files show it.
+/// than `owner`, was committed by another session during the run, or
+/// is a new record whose id a client was given or of a table whose
+/// serial number a client took meanwhile. `Err` when the account
+/// does not log in or the file does not load (3), or `f` fails (nothing
+/// is saved). Globals set during the run are not saved.
+///
+/// The database is loaded once per file and kept in step with the
+/// store's commits (records read again one by one); the store is locked
+/// only to catch up and to save, so clients carry on during a script.
+// ponytail: one run at a time per file (the database's lock); give each
+// run a copy if parallel server scripts matter.
 pub fn transact<T>(
-    st: &mut Store,
+    hosted: &Hosted,
     owner: u64,
     account: &str,
     password: &str,
     f: impl FnOnce(&mut Database, &fmp12::File) -> Result<T, u32>,
 ) -> Result<(T, Saved), u32> {
-    let mut db = Database::load_as(&st.file, account, password).map_err(|e| {
-        eprintln!("  file not loaded for {account:?}: {e}");
-        UNAVAILABLE
-    })?;
-    let before = snapshot(&db);
-    let out = f(&mut db, &st.file)?;
-    let mut saved = Saved {
-        changes: changes(&before, &snapshot(&db)),
-        error: 0,
+    let mut shared = hosted.db.lock().map_err(|_| UNAVAILABLE)?;
+    let (file, session) = {
+        let mut st = hosted.store.lock().map_err(|_| UNAVAILABLE)?;
+        let session = st.security.login(account, password).map_err(|e| {
+            eprintln!("  {account:?} not logged in: {e:?}");
+            UNAVAILABLE
+        })?;
+        catch_up(&mut shared, &mut st, account, password)?;
+        (Arc::clone(&st.file), session)
     };
-    if saved.changes.is_empty() {
+    let db = shared.as_mut().ok_or(UNAVAILABLE)?;
+    db.access.session = Some(session);
+    db.access.denied = None;
+    let globals: Vec<_> = db.tables.iter().map(|t| t.globals.clone()).collect();
+    let before = snapshot(db);
+    let stores = containers(db);
+    let out = f(db, &file);
+    for (t, g) in db.tables.iter_mut().zip(globals) {
+        t.globals = g;
+    }
+    let changed = changes(&before, &snapshot(db));
+    let records: BTreeSet<(u32, u32)> = changed.iter().map(|(_, k)| *k).collect();
+    // Security edited by the run: loaded again next time.
+    let security = !db.access.pending.is_empty();
+    let stored = stores != containers(db);
+    // Changes not saved that reading records again does not undo.
+    let unsure = security || stored;
+    let out = match out {
+        Ok(o) => o,
+        Err(e) => {
+            undo(&mut shared, &file, &records, unsure);
+            return Err(e);
+        }
+    };
+    let mut saved = Saved::default();
+    if changed.is_empty() {
+        if unsure {
+            *shared = None;
+        }
         return Ok((out, saved));
     }
-    if saved
-        .changes
-        .iter()
-        .any(|(_, k)| st.locks.get(k).is_some_and(|(o, _)| *o != owner))
-    {
-        eprintln!("  a changed record is in use, nothing saved");
-        saved.changes.clear();
+    let mut st = hosted.store.lock().map_err(|_| UNAVAILABLE)?;
+    if let Some(why) = conflict(&st, owner, &changed) {
+        eprintln!("  {why}, nothing saved");
+        undo(&mut shared, &file, &records, unsure);
         saved.error = RECORD_IN_USE;
         return Ok((out, saved));
     }
-    let written = db
-        .save(&st.file)
-        .map_err(|e| e.to_string())
-        .and_then(|b| st.replace(b));
+    // Other sessions' commits since the start: read before saving.
+    if let Err(e) = catch_up(&mut shared, &mut st, account, password) {
+        *shared = None;
+        return Err(e);
+    }
+    let Some(db) = shared.as_mut() else {
+        return Err(UNAVAILABLE);
+    };
+    let t = Instant::now();
+    let written = match stored || security {
+        // Container stores and accounts are written by the engine.
+        true => db
+            .save(&st.file)
+            .map_err(|e| e.to_string())
+            .and_then(|b| st.replace(b)),
+        false => commit(db, &mut st, &changed),
+    };
     if let Err(e) = written {
         eprintln!("  changes not saved: {e}");
-        saved.changes.clear();
+        let file = Arc::clone(&st.file);
+        undo(&mut shared, &file, &records, unsure);
         saved.error = UNAVAILABLE;
+        return Ok((out, saved));
     }
+    eprintln!("  {} record(s) saved in {:?}", records.len(), t.elapsed());
+    // The values as stored (stored calculations included).
+    let file = Arc::clone(&st.file);
+    undo(&mut shared, &file, &records, security);
+    saved.changes = changed
+        .iter()
+        .map(|(c, (t, r))| (*c, record_key(*t, *r)))
+        .collect();
     Ok((out, saved))
+}
+
+/// Container stores by table: id and use count.
+fn containers(db: &Database) -> Vec<Vec<(u32, u32)>> {
+    db.tables
+        .iter()
+        .map(|t| t.containers.iter().map(|(i, s)| (*i, s.uses)).collect())
+        .collect()
+}
+
+/// Writes the run's changed records as a client's commit is written
+/// ([`Store::commit`]: in place, indexes updated), then moves serial
+/// numbers past the values of the records created.
+fn commit(db: &Database, st: &mut Store, changed: &[(u32, (u32, u32))]) -> Result<(), String> {
+    let file = Arc::clone(&st.file);
+    let schema = fmp12::schema::tables(&file).map_err(|e| e.to_string())?;
+    let mut uploads = Vec::new();
+    let mut list = Vec::new();
+    for &(code, (t, r)) in changed {
+        let delete = code == notify::RECORD_DELETE;
+        list.push(Change {
+            table: fmp12::save::path_elem(t),
+            record: r,
+            delete,
+        });
+        if !delete {
+            let s = schema
+                .iter()
+                .find(|x| x.id == t)
+                .ok_or("table not in the file")?;
+            uploads.extend(record_entries(db, &file, s, r)?);
+        }
+    }
+    st.commit(&uploads, &list)?;
+    let created: BTreeSet<u32> = changed
+        .iter()
+        .filter(|(c, _)| *c == notify::RECORD_NEW)
+        .map(|(_, (t, _))| *t)
+        .collect();
+    for tb in db.tables.iter().filter(|t| created.contains(&t.id)) {
+        for f in tb.fields.iter().filter(|f| f.def.auto_serial()) {
+            let top = tb
+                .records
+                .iter()
+                .filter_map(|r| r.values.get(&f.id)?.trim().parse::<i64>().ok())
+                .max();
+            let Some(top) = top else { continue };
+            let want = top + f.def.serial_increment() as i64;
+            let next = st.field(tb.id, f.id).map(|d| d.serial_next);
+            if next.is_some_and(|n| n.trim().parse::<i64>().is_ok_and(|n| n < want)) {
+                st.set_serial(tb.id, f.id, &want.to_string())?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Record `r` of table `s` as a client uploads it in a commit: its
+/// values with its stored calculations computed, the record's other
+/// non-field keys as the file has them, and its modification count.
+fn record_entries(
+    db: &Database,
+    file: &fmp12::File,
+    s: &fmp12::schema::Table,
+    r: u32,
+) -> Result<Vec<Entry>, String> {
+    use fmp12::write::{Item, encode};
+    let tb = db.table(s.id).ok_or("table not loaded")?;
+    let i = tb
+        .records
+        .iter()
+        .position(|x| x.id == r)
+        .ok_or("record not loaded")?;
+    let mut values = tb.records[i].values.clone();
+    let calcs = tb
+        .fields
+        .iter()
+        .filter(|f| f.calc.is_some() && f.def.stored() && !f.def.global());
+    for c in calcs {
+        for n in 1..=engine::repetitions(c) {
+            let v = db.value_rep(s.id, i, c.id, n);
+            values.insert(
+                engine::rep_key(c.id, n),
+                engine::stored_text(&v, &db.locale),
+            );
+        }
+    }
+    let rec = vec![
+        fmp12::save::path_elem(s.id),
+        vec![5],
+        fmp12::save::path_elem(r),
+    ];
+    let mut out = vec![Entry {
+        path: rec.clone(),
+        item: vec![0x80],
+    }];
+    let (mut existed, mut count) = (false, 0);
+    let old = fmstore::tree::scan_under(file.bytes(), &rec).map_err(|e| e.to_string())?;
+    for (k, v) in old {
+        existed = true;
+        let key = match k.full.as_slice() {
+            [_, _, _, key] if k.kind == fmstore::tree::ItemKind::Value => key.as_slice(),
+            _ => continue,
+        };
+        let int = match key {
+            [x] => Some(u32::from(*x)),
+            [_, _] => fmp12::path_int(key),
+            _ => None,
+        };
+        if int == Some(252) {
+            count = fmp12::save::read_len_int(&v).unwrap_or(0) as u32;
+        } else if int.is_some() && fmp12::schema::value_key(key, s).is_none() {
+            out.push(Entry {
+                path: rec.clone(),
+                item: fmp12::save::kv_raw(key, &v),
+            });
+        }
+    }
+    for (f, v) in values.iter().filter(|(_, v)| !v.is_empty()) {
+        out.extend(fmp12::save::value_entries(&rec, *f, v));
+    }
+    // A save is at least one commit (Database::save counts the same way).
+    let m = tb.records[i].modifications;
+    let count = if existed { m.max(count + 1) } else { m };
+    if count > 0 {
+        let data = fmp12::save::len_int(count as u64);
+        out.push(Entry {
+            path: rec,
+            item: encode(&Item::Kv { key: 252, data }),
+        });
+    }
+    Ok(out)
+}
+
+/// Why the run's changes cannot be saved, if they cannot.
+fn conflict(st: &Store, owner: u64, changed: &[(u32, (u32, u32))]) -> Option<&'static str> {
+    // ponytail: any other change to the file during the run refuses the
+    // save; rebase the run's records onto a fresh load if that shows.
+    if st.behind.all {
+        return Some("the file changed during the run");
+    }
+    for &(code, (t, r)) in changed {
+        if st
+            .locks
+            .get(&record_key(t, r))
+            .is_some_and(|(o, _)| *o != owner)
+        {
+            return Some("a changed record is in use");
+        }
+        if st.behind.records.contains(&(t, r)) {
+            return Some("a changed record was committed meanwhile");
+        }
+        if code == notify::RECORD_NEW && r <= st.allocated_record(t) {
+            return Some("a new record's id was handed to a client");
+        }
+        // A client took a serial number of the table while the run gave
+        // its new records theirs from the value read before: they could
+        // be the same.
+        if code == notify::RECORD_NEW && st.behind.serials.iter().any(|(st, _)| *st == t) {
+            return Some("a client took a serial number during the run");
+        }
+    }
+    None
+}
+
+/// Brings the shared database in step with the store: loaded when there
+/// is none or the file changed otherwise than by record commits, else
+/// the committed records and moved serial numbers read again.
+fn catch_up(
+    shared: &mut Option<Database>,
+    st: &mut Store,
+    account: &str,
+    password: &str,
+) -> Result<(), u32> {
+    let behind = std::mem::take(&mut st.behind);
+    let db = match shared {
+        Some(db) if !behind.all => {
+            for (t, f) in behind.serials {
+                let def = st.field(t, f);
+                let field = db
+                    .tables
+                    .iter_mut()
+                    .find(|x| x.id == t)
+                    .and_then(|x| x.fields.iter_mut().find(|x| x.id == f));
+                if let (Some(def), Some(field)) = (def, field) {
+                    field.def = def;
+                }
+            }
+            if let Err(e) = reread(db, &st.file, &behind.records) {
+                eprintln!("  records not read again: {e}");
+                *shared = None;
+                return Err(UNAVAILABLE);
+            }
+            db
+        }
+        _ => {
+            let t = Instant::now();
+            let db = Database::load_as(&st.file, account, password).map_err(|e| {
+                eprintln!("  file not loaded for {account:?}: {e}");
+                UNAVAILABLE
+            })?;
+            eprintln!("  file loaded for server scripts in {:?}", t.elapsed());
+            shared.insert(db)
+        }
+    };
+    // Record ids handed to clients and not committed yet.
+    for t in db.tables.iter_mut() {
+        skip_ids(t, st.allocated_record(t.id));
+    }
+    Ok(())
+}
+
+/// The run's changed `records` read again from `file`, which the
+/// database is otherwise in step with; loaded again next time if that
+/// fails or `reload`.
+fn undo(
+    shared: &mut Option<Database>,
+    file: &fmp12::File,
+    records: &BTreeSet<(u32, u32)>,
+    reload: bool,
+) {
+    let ok = match shared.as_mut() {
+        Some(db) if !reload => reread(db, file, records)
+            .map_err(|e| eprintln!("  records not read again: {e}"))
+            .is_ok(),
+        _ => false,
+    };
+    if !ok {
+        *shared = None;
+    }
+}
+
+/// Reads `records` (table, record) again from `file`: values,
+/// modification count, gone when the file no longer has them; and the
+/// containers of their tables.
+fn reread(
+    db: &mut Database,
+    file: &fmp12::File,
+    records: &BTreeSet<(u32, u32)>,
+) -> Result<(), fmp12::Error> {
+    if records.is_empty() {
+        return Ok(());
+    }
+    let schema = fmp12::schema::tables(file)?;
+    let mut tables = BTreeSet::new();
+    for &(t, r) in records {
+        let (Some(s), Some(tb)) = (
+            schema.iter().find(|x| x.id == t),
+            db.tables.iter_mut().find(|x| x.id == t),
+        ) else {
+            continue;
+        };
+        tables.insert(t);
+        let values = fmp12::schema::record(file, s, r)?;
+        let at = tb.records.iter().position(|x| x.id == r);
+        match (values, at) {
+            (Some(values), at) => {
+                let rec = [
+                    fmp12::save::path_elem(t),
+                    vec![5],
+                    fmp12::save::path_elem(r),
+                ];
+                let modifications = fmstore::tree::lookup(file.bytes(), &rec, &[252])
+                    .ok()
+                    .flatten()
+                    .and_then(|v| {
+                        let (_, digits) = v.split_first()?;
+                        Some(digits.iter().fold(0u32, |a, b| a << 8 | *b as u32))
+                    })
+                    .unwrap_or(0);
+                let new = engine::Record {
+                    id: r,
+                    values,
+                    modifications,
+                };
+                match at {
+                    Some(i) => tb.records[i] = new,
+                    None => {
+                        skip_ids(tb, r);
+                        let i = tb.records.partition_point(|x| x.id < r);
+                        tb.records.insert(i, new);
+                    }
+                }
+            }
+            (None, Some(i)) => {
+                tb.records.remove(i);
+            }
+            (None, None) => {}
+        }
+    }
+    for t in db.tables.iter_mut().filter(|t| tables.contains(&t.id)) {
+        if t.fields.iter().any(|f| f.data_type == DataType::Container) {
+            t.containers = fmp12::containers::read(file, t.id)?;
+        }
+    }
+    Ok(())
+}
+
+/// Moves the table's next record id past `last`: the engine keeps it to
+/// itself, and a new record moves it on.
+// ponytail: costs one id per call while a client holds a new record.
+fn skip_ids(t: &mut engine::Table, last: u32) {
+    let top = t.records.iter().map(|r| r.id).max().unwrap_or(0);
+    if last <= top {
+        return;
+    }
+    for _ in 0..last - top {
+        let i = t.new_record();
+        let id = t.records.get(i).map_or(u32::MAX, |r| r.id);
+        t.records.pop();
+        if id >= last {
+            break;
+        }
+    }
 }
 
 /// The file's scripts for the host: steps FileMaker Server does not run
@@ -224,8 +595,8 @@ pub fn perform(
 /// Runs `req` against the hosted file as `account`, then saves the records
 /// it changed. Records locked by another session (`owner` is the caller)
 /// are not overwritten: nothing is saved and the error is 301.
-pub fn run(st: &mut Store, owner: u64, account: &str, password: &str, req: &Request) -> Ran {
-    let r = transact(st, owner, account, password, |db, file| {
+pub fn run(hosted: &Hosted, owner: u64, account: &str, password: &str, req: &Request) -> Ran {
+    let r = transact(hosted, owner, account, password, |db, file| {
         let mut eng = engine(file)?;
         let window = Window::new(db, first_layout(db));
         Ok(perform(db, &mut eng, window, req.script, &req.parameter).0)

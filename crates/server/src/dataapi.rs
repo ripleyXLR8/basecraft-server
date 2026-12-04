@@ -1,9 +1,9 @@
 //! The FileMaker Data API (API-01, docs/protocol/data-api.md) on the HTTPS
 //! port: `/fmi/data/{v1,v2,vLatest}/…`. Sessions log in with an account of
-//! the hosted file whose privilege set has `fmrest`; each call loads the
-//! file as that account with BaseCraft's engine, and changes are saved and
-//! announced to FileMaker Pro clients as their own commits are
-//! (`scripts::transact`).
+//! the hosted file whose privilege set has `fmrest`; each call runs on the
+//! file's shared database as that account with BaseCraft's engine, and
+//! changes are saved and announced to FileMaker Pro clients as their own
+//! commits are (`scripts::transact`).
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -506,30 +506,23 @@ fn session(cfg: &Config, req: &Req, db: Option<&str>) -> Result<(String, Session
     }
 }
 
-/// Runs `f` on the session's file loaded as its account, with the
+/// Runs `f` on the session's file as its account, with the
 /// session's global values; saves and announces the records it changed.
 fn run<T>(cfg: &Config, s: &Session, f: impl FnOnce(&mut Database, &fmp12::File) -> R<T>) -> R<T> {
     let hosted = cfg.host.by_name(&s.file).ok_or(NO_FILE)?;
     if hosted.state() != FileState::Open {
         return Err(NO_FILE);
     }
-    let mut st = hosted.store.lock().map_err(|_| UNSUPPORTED)?;
     let globals = &s.globals;
-    let (out, saved) = scripts::transact(&mut st, s.owner, &s.account, &s.password, |db, file| {
-        let kept: Vec<_> = db.tables.iter().map(|t| t.globals.clone()).collect();
+    // Globals set by the session or its scripts are not saved (transact).
+    let (out, saved) = scripts::transact(hosted, s.owner, &s.account, &s.password, |db, file| {
         for (t, k, v) in globals {
             if let Some(t) = db.tables.iter_mut().find(|x| x.id == *t) {
                 t.globals.insert(*k, v.clone());
             }
         }
-        let r = f(db, file);
-        // Globals set by the session or its scripts are not saved.
-        for (t, g) in db.tables.iter_mut().zip(kept) {
-            t.globals = g;
-        }
-        r
+        f(db, file)
     })?;
-    drop(st);
     for (c, k) in &saved.changes {
         cfg.host.notify(hosted.id, s.owner, |sub| {
             notify::message(*c, sub.session, sub.id, k)
@@ -1578,23 +1571,31 @@ pub fn stream(cfg: &Config, target: &str) -> Reply {
     let Some(hosted) = cfg.host.by_name(&s.file) else {
         return missing;
     };
-    let Ok(st) = hosted.store.lock() else {
-        return missing;
-    };
-    let Ok(mut db) = Database::load_as(&st.file, &s.account, &s.password) else {
-        return missing;
-    };
-    db.read_external_containers(&crate::containers::hosting_dir(&st.path));
-    drop(st);
-    let Some(r) = db
-        .table(table)
-        .and_then(|t| t.records.iter().position(|x| x.id == record))
+    let Ok(dir) = hosted
+        .store
+        .lock()
+        .map(|st| crate::containers::hosting_dir(&st.path))
     else {
         return missing;
     };
     let (f, rep) = engine::split_rep_key(key);
-    match db.value_rep(table, r, f, rep) {
-        Value::Container(c) if !c.data.is_empty() => Reply {
+    let value = scripts::transact(hosted, s.owner, &s.account, &s.password, |db, _| {
+        let r = db
+            .table(table)
+            .and_then(|t| t.records.iter().position(|x| x.id == record))
+            .ok_or(RECORD_MISSING)?;
+        // ponytail: every external file is read, as a fresh load did;
+        // read the one asked for if container folders grow large.
+        db.read_external_containers(&dir);
+        let v = db.value_rep(table, r, f, rep);
+        // The shared database keeps no file contents.
+        for c in db.tables.iter_mut().flat_map(|t| t.containers.values_mut()) {
+            c.external_data = None;
+        }
+        Ok(v)
+    });
+    match value.map(|(v, _)| v) {
+        Ok(Value::Container(c)) if !c.data.is_empty() => Reply {
             status: 200,
             content_type: content_type(&c.name),
             headers: vec![(

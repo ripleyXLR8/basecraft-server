@@ -139,8 +139,8 @@ Scripts run with the same engine as Perform Script on Server ([scripts.md](scrip
 
 ## 8. FileMaker Pro clients of the same file
 
-A Data API call loads the file as its account and saves what it changed through the same path as Perform Script on Server:
-- **Locks.** If a record it changed is locked by a FileMaker Pro client (the client has the record open), nothing is saved and the call gets 301. The call holds the file while it runs, so a client asking for the record's lock waits for it to finish.
+A Data API call runs as its account on the file's shared database and saves what it changed through the same path as Perform Script on Server (scripts.md §5):
+- **Locks.** If a record it changed is locked by a FileMaker Pro client (the client has the record open), or a client committed it while the call ran, nothing is saved and the call gets 301. The call does not hold the file while it runs: clients go on reading and committing. Data API calls and server scripts on one file run one at a time.
 - **Notifications.** The records it created, edited or deleted are announced to every FileMaker Pro client of the file (`Notify`, [notifications.md](notifications.md)), whose windows refresh at once.
 
 ## 9. Limits
