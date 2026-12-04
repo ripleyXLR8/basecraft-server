@@ -10,6 +10,8 @@ A server, written in Rust, that hosts FileMaker `.fmp12` files for several users
 basecraft-server --databases DIR [--bind IP] [--port 5003] [--name NAME]
                  [--tls-cert PEM --tls-key PEM | --tls-self-signed] [--https-port 443]
                  [--max-body-mb 256] [--backups DIR] [--schedules FILE]
+                 [--allow-ip CIDR,...] [--deny-ip CIDR,...] [--max-clients N]
+                 [--idle-minutes N] [--list-all-files]
 basecraft-server backup --databases DIR --to DIR [--name NAME] [--keep N] [--verify] [--clone]
 ```
 
@@ -26,13 +28,15 @@ Back up the folder first: commits are written to the files.
 
 Backups ([docs/admin/backups.md](docs/admin/backups.md)): `--backups DIR` is the backup folder; typing `backup` in the server's console copies every hosted file into a `Backup_<date>_<time>` folder while the files stay open. `--schedules FILE` names a JSON file of backup and script schedules (daily, weekly, every N minutes; keep N, verify, clone; scripts run as an account). `basecraft-server backup` backs up a database folder from the command line.
 
+Network access ([docs/admin/security.md](docs/admin/security.md)): FileMaker Pro clients need an account whose privilege set has `fmapp`, Data API callers one with `fmrest`; the Hosts dialog lists only the files the account can open (`--list-all-files` lists them all). `--allow-ip` and `--deny-ip` take IPv4 and IPv6 addresses or ranges (`10.0.0.0/8`, `fe80::/10`) and apply to port 5003 and the HTTPS port; a refused client's connection is closed at once. `--max-clients` limits the FileMaker Pro clients logged in at once (others get error 812), and `--idle-minutes` disconnects idle clients whose privilege set has "Disconnect user from server when idle". For example, `--allow-ip 192.168.1.0/24 --deny-ip 192.168.1.66 --max-clients 20 --idle-minutes 60`.
+
 ## Progress
 
 | Measure | Count |
 |---|---|
-| Documented | 23 of 35 milestones |
-| Implemented | 18 of 35 |
-| Verified with FileMaker Pro 26 | 18 of 35 |
+| Documented | 24 of 35 milestones |
+| Implemented | 19 of 35 |
+| Verified with FileMaker Pro 26 | 19 of 35 |
 
 The details, area by area, are in [docs/STATUS.md](docs/STATUS.md).
 

@@ -142,10 +142,17 @@ The 30-octet pepper is the constant already used by BaseCraft's file reader:
 ### 4.3 Host check, in order
 
 1. Find the account by name in the opened file's account catalogue. FileMaker compares account names without regard to case. (to verify on the wire)
-2. If the account is inactive, or is not a FileMaker-authenticated account, refuse with 212. (to verify: exact code for an inactive account)
+2. If the account is not a FileMaker-authenticated account, refuse with 212. If it is inactive, refuse with 210, before the password is checked; FileMaker Pro 26 shows the same alert as for 212. (210 checked with FileMaker Pro 26 on basecraft-server; FileMaker Server's own code to verify)
 3. Compute `password_hash(password, stored salt)` and compare it with the stored hash. On a mismatch, answer 212. (confirmed)
 4. Check that the account's privilege set has the `fmapp` extended privilege. Before this was fixed in the test file, listing files with that account answered 9. (confirmed for `0x4D`; to verify for `0x50`)
-5. Apply the lock-out after repeated failures, and handle "must change password" (211). (to verify: counters and timing)
+5. "Must change password", or a password past its privilege set's expiry: 211 after a correct password; FileMaker Pro 26 then asks for a new password. (checked with FileMaker Pro 26 on basecraft-server)
+6. Apply the lock-out after repeated failures. (to verify: counters and timing)
+
+**Guest.** FileMaker Pro offers "Sign in as Guest" when the file's [Guest] account is active (it reads that from `[23].[1].[1]` before logging in). It then sends a normal LOGIN, or a file list request, whose account name is the guest account's stored name, `[` U+E002 `]`; the password is not checked. The guest account needs `fmapp` like any other. (seen with FileMaker Pro 26 on basecraft-server)
+
+**Before a login** the host serves `[2]` and `[23].[1].[1]`, nothing else. (confirmed: in every captured session FileMaker Pro downloads both before LOGIN, and FileMaker Server's `[2]` reply carries the whole sub-tree: its values, key 254 included, and its sub-nodes.) `[2]` holds file-level data: format and version, creation and modification stamps, locale (key 13), the file options record (key 24: script triggers, layout shown on open), data formats (key 134) and the LOGIN value (key 254); no account data and no password. basecraft-server also answers a pre-login request for a single key or sub-node under `[2]`, which is part of that same reply: FileMaker Pro 26 asks for `[2].[254]` when it resumes a session after a lost connection (seen on basecraft-server; FileMaker Server not captured reconnecting). The File Options "Log in using" account and password are in `[23].[1].[1]` (keys 16 and 6), not in `[2]`.
+
+Network access rules (address lists, file-list filter, maximum clients, idle disconnect) are in [../admin/security.md](../admin/security.md).
 
 After a successful login the client downloads the account catalogue entry, verifier included, like any other part of the file's structure. (confirmed)
 

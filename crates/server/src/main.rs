@@ -7,6 +7,8 @@ use basecraft_server::{Config, hosting, random_u64, serve, tls};
 
 const USAGE: &str = "usage: basecraft-server [--port N] [--bind IP] [--name NAME] [--databases DIR]                      [--tls-cert PEM --tls-key PEM | --tls-self-signed] [--https-port N] [--max-body-mb N]
                        [--backups DIR] [--schedules FILE]
+                       [--allow-ip CIDR,...] [--deny-ip CIDR,...] [--max-clients N]
+                       [--idle-minutes N] [--list-all-files]
        basecraft-server backup --databases DIR --to DIR [--name NAME] [--keep N] [--verify] [--clone]";
 
 /// `backup`: the files of a database folder as they are on disk.
@@ -97,6 +99,8 @@ fn main() -> ExitCode {
 
     let mut backups: Option<PathBuf> = None;
     let mut schedules: Option<PathBuf> = None;
+    let mut access = basecraft_server::access::Access::default();
+    let (mut max_clients, mut idle_minutes, mut list_all) = (0usize, 0u64, false);
 
     let mut args = std::env::args().skip(1).peekable();
     if args.peek().map(String::as_str) == Some("backup") {
@@ -108,12 +112,34 @@ fn main() -> ExitCode {
             self_signed = true;
             continue;
         }
+        if a == "--list-all-files" {
+            list_all = true;
+            continue;
+        }
         let v = args.next();
         let ok = match (a.as_str(), v) {
             ("--port", Some(v)) => v.parse().map(|p| port = p).is_ok(),
             ("--https-port", Some(v)) => v.parse().map(|p| https_port = p).is_ok(),
             ("--max-body-mb", Some(v)) => v.parse::<u64>().map(|m| max_body = m << 20).is_ok(),
             ("--bind", Some(v)) => v.parse().map(|b| bind = b).is_ok(),
+            ("--allow-ip" | "--deny-ip", Some(v)) => match basecraft_server::access::parse_list(&v)
+            {
+                Ok(l) => {
+                    let to = if a == "--allow-ip" {
+                        &mut access.allow
+                    } else {
+                        &mut access.deny
+                    };
+                    to.extend(l);
+                    true
+                }
+                Err(e) => {
+                    eprintln!("{a}: {e}");
+                    false
+                }
+            },
+            ("--max-clients", Some(v)) => v.parse().map(|n| max_clients = n).is_ok(),
+            ("--idle-minutes", Some(v)) => v.parse().map(|n| idle_minutes = n).is_ok(),
             ("--name", Some(v)) => {
                 name = v;
                 true
@@ -146,7 +172,7 @@ fn main() -> ExitCode {
         }
     }
 
-    let host = match &databases {
+    let mut host = match &databases {
         Some(dir) => match hosting::Host::open_dir(dir, random_u64) {
             Ok(h) => h,
             Err(e) => {
@@ -156,6 +182,8 @@ fn main() -> ExitCode {
         },
         None => hosting::Host::default(),
     };
+    host.list_all_files = list_all;
+    host.max_clients = max_clients;
     let host = Arc::new(host);
     if let Some(f) = &schedules
         && let Err(e) = basecraft_server::schedule::load(f)
@@ -240,6 +268,22 @@ fn main() -> ExitCode {
     config.tls = tls;
     config.https_port = https_port;
     config.max_body = max_body;
+    let show = |l: &[basecraft_server::access::Net]| {
+        l.iter()
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    if !access.allow.is_empty() || !access.deny.is_empty() {
+        eprintln!(
+            "access: allow [{}], deny [{}]",
+            show(&access.allow),
+            show(&access.deny)
+        );
+    }
+    config.access = access;
+    config.client_idle =
+        (idle_minutes > 0).then(|| std::time::Duration::from_secs(idle_minutes * 60));
     let config = Arc::new(config);
     if let Some(cert) = https {
         let addr = SocketAddr::new(bind, https_port);

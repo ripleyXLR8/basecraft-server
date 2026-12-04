@@ -23,9 +23,14 @@ pub const UPLOAD_DIR: &str = "UploadTemp_FMS";
 /// client starts with a handshake.
 pub fn serve(listener: TcpListener, tls: Arc<rustls::ServerConfig>, config: Arc<Config>) {
     for sock in listener.incoming().flatten() {
+        let Ok(addr) = sock.peer_addr() else { continue };
+        if !config.access.admits(addr.ip()) {
+            eprintln!("{addr} https refused: address not allowed");
+            continue;
+        }
         let (tls, config) = (tls.clone(), config.clone());
         std::thread::spawn(move || {
-            let peer = sock.peer_addr().map(|a| a.to_string()).unwrap_or_default();
+            let peer = addr.to_string();
             let _ = sock.set_read_timeout(Some(config.idle_timeout));
             let r = Link::accept(sock, Some(&tls)).and_then(|l| connection(&l, &config));
             if let Err(e) = r {

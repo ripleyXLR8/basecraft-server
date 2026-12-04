@@ -1,7 +1,9 @@
 //! A test file built with BaseCraft: table Contacts (Id serial, Name,
 //! indexed City), three records, accounts `Admin` (full access) and `user` (data entry),
 //! both with password `test123` and the `fmapp` extended privilege, and
-//! `nofmapp` (full access, no `fmapp`).
+//! `nofmapp` (full access, no `fmapp`); for SEC-01, `off` (inactive), `chg`
+//! (must change its password) and `idle` (set "Idle": data entry, with
+//! "Disconnect user from server when idle"), all with `fmapp`.
 
 #![allow(dead_code)]
 
@@ -91,9 +93,20 @@ fn write(path: &Path) -> Fixture {
     for a in new.accounts.iter_mut().filter(|a| a.name == "nofmapp") {
         a.privilege_set = bare;
     }
+    let mut off = Account::new("off", "test123", entry);
+    off.active = false;
+    new.add_account(off);
+    let mut chg = Account::new("chg", "test123", entry);
+    chg.must_change = true;
+    new.add_account(chg);
+    let mut idle = sec.set(entry).cloned().unwrap_or_default();
+    idle.name = "Idle".into();
+    idle.set_flag(security::flag::NO_IDLE_DISCONNECT, false);
+    let idle = new.add_set(idle);
+    new.add_account(Account::new("idle", "test123", idle));
     for x in new.extended.iter_mut() {
         if x.keyword == "fmapp" {
-            x.sets.extend([full, entry]);
+            x.sets.extend([full, entry, idle]);
         } else {
             x.sets.remove(&bare);
         }

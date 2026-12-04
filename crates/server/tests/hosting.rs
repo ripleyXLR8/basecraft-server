@@ -156,6 +156,14 @@ fn error(r: &[u8]) -> u16 {
 /// OPEN_FILE then LOGIN as Admin, with `user` as the client's user name;
 /// returns the file id.
 fn open_login(c: &mut Client, user: &str) -> u32 {
+    let (file, r) = open_as(c, user, "Admin");
+    assert_eq!(r, [0, 9, 1, 2, 2, 0, 0]);
+    file
+}
+
+/// OPEN_FILE then LOGIN as `account` (password test123); the file id and
+/// the LOGIN reply.
+fn open_as(c: &mut Client, user: &str, account: &str) -> (u32, Vec<u8>) {
     // Open: the file id and the LOGIN value.
     let mut st = Push::default();
     st.raw(&[0; 12]).text("Test.fmp12").text("127.0.0.1").u16(8);
@@ -192,13 +200,68 @@ fn open_login(c: &mut Client, user: &str) -> u32 {
     let mut st = Push::default();
     st.raw(&c.protect("", &key))
         .raw(&c.protect("test123", &key))
-        .raw(&c.protect("Admin", &key));
+        .raw(&c.protect(account, &key));
     for t in ["10.0", "printer", "English", "fmnet:/127.0.0.1/Test", user] {
         st.text(t);
     }
     st.u8(0).u32(file);
-    assert_eq!(c.perform(0x50, file, &st.done()), [0, 9, 1, 2, 2, 0, 0]);
-    file
+    let r = c.perform(0x50, file, &st.done());
+    (file, r)
+}
+
+/// SEC-01 session timeout: at its next `Tickle`, an idle client whose
+/// privilege set has "Disconnect user from server when idle" gets a
+/// CloseConnection and its TCP connection is closed; [Full Access] stays.
+#[test]
+fn idle_clients_disconnected() {
+    let (dir, _) = common::build("sec01-idle");
+    let host = ok(Host::open_dir(&dir, basecraft_server::random_u64));
+    let l = ok(TcpListener::bind("127.0.0.1:0"));
+    let addr = ok(l.local_addr());
+    let mut config = Config::new("test-host".into(), Arc::new(host));
+    config.client_idle = Some(Duration::from_millis(300));
+    let config = Arc::new(config);
+    std::thread::spawn(move || serve(l, config));
+
+    let mut admin = Client::connect(addr);
+    open_login(&mut admin, "a");
+    let mut idle = Client::connect(addr);
+    assert_eq!(open_as(&mut idle, "b", "idle").1[..3], [0, 9, 1]);
+    let tickle = |c: &Client| {
+        let mut e = Encoder::new(true);
+        e.ulong(c.conn);
+        e.ulong(1);
+        e.raw(fm::CFM);
+        e.raw(&[10, 0, 0, 0]);
+        e.raw(&[0, 0, 0, 1, 0, 0, 0, 0x3d, 0, 0]);
+        e.into_bytes()
+    };
+    // Busy: both stay (`call` checks the reply has no exception).
+    for c in [&mut admin, &mut idle] {
+        let b = tickle(c);
+        c.call("Tickle", &b);
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    let b = tickle(&admin);
+    admin.call("Tickle", &b);
+    let b = tickle(&idle);
+    let h = RequestHeader {
+        request_id: idle.id,
+        response_expected: true,
+        object_key: fm::OBJECT_KEY.to_vec(),
+        operation: "Tickle".into(),
+        service_contexts: vec![],
+    };
+    ok(idle.s.write_all(&giop::encode_request(2, true, &h, &b)));
+    let m = ok(giop::read_message(&mut idle.s, 1 << 20)).unwrap_or_else(|| panic!("closed"));
+    assert_eq!(m.header.msg_type, giop::MsgType::CloseConnection);
+    assert!(matches!(
+        giop::read_message(&mut idle.s, 1 << 20),
+        Ok(None) | Err(_)
+    ));
+    // Its session is gone: Admin's goes on.
+    let b = tickle(&admin);
+    admin.call("Tickle", &b);
 }
 
 #[test]
