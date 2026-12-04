@@ -118,7 +118,7 @@ pub struct Req<'a> {
 }
 
 impl Req<'_> {
-    fn header(&self, name: &str) -> Option<&str> {
+    pub(crate) fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(name))
@@ -167,7 +167,7 @@ fn not_found() -> Reply {
 }
 
 /// A token as the log may show it.
-fn short(t: &str) -> String {
+pub(crate) fn short(t: &str) -> String {
     format!("{}…", t.chars().take(6).collect::<String>())
 }
 
@@ -175,7 +175,11 @@ fn short(t: &str) -> String {
 pub fn loggable(target: &str) -> String {
     let path = target.split('?').next().unwrap_or_default();
     match path.rsplit_once('/') {
-        Some((head, last)) if head.ends_with("/sessions") || head.starts_with("/Streaming") => {
+        Some((head, last))
+            if head.ends_with("/sessions")
+                || head.ends_with("/user/auth")
+                || head.starts_with("/Streaming") =>
+        {
             format!("{head}/{}", short(last))
         }
         _ => target.to_string(),
@@ -183,7 +187,7 @@ pub fn loggable(target: &str) -> String {
 }
 
 /// 32 random octets in hex, from the TLS library's system generator.
-fn random_token() -> R<String> {
+pub(crate) fn random_token() -> R<String> {
     let mut b = [0u8; 32];
     rustls::crypto::ring::default_provider()
         .secure_random
@@ -192,7 +196,7 @@ fn random_token() -> R<String> {
     Ok(b.iter().map(|x| format!("{x:02x}")).collect())
 }
 
-fn percent_decode(s: &str, plus: bool) -> Option<String> {
+pub(crate) fn percent_decode(s: &str, plus: bool) -> Option<String> {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -235,7 +239,7 @@ fn base64_decode(s: &str) -> Option<Vec<u8>> {
 }
 
 /// `Authorization: Basic …`: account and password.
-fn basic(req: &Req) -> Option<(String, String)> {
+pub(crate) fn basic(req: &Req) -> Option<(String, String)> {
     let v = req.header("Authorization")?;
     let b64 = v
         .strip_prefix("Basic ")
@@ -245,7 +249,7 @@ fn basic(req: &Req) -> Option<(String, String)> {
     Some((a.to_string(), p.to_string()))
 }
 
-fn bearer<'a>(req: &'a Req) -> Option<&'a str> {
+pub(crate) fn bearer<'a>(req: &'a Req) -> Option<&'a str> {
     let v = req.header("Authorization")?.trim();
     // The guide shows the token alone in places: both are taken.
     Some(v.strip_prefix("Bearer ").unwrap_or(v).trim())
@@ -273,7 +277,7 @@ fn stem(name: &str) -> &str {
 
 /// The request parameters: a body's JSON object, or a query string's
 /// pairs with their leading `_` dropped (`_offset` = `offset`).
-fn query_params(query: &str) -> Json {
+pub(crate) fn query_params(query: &str) -> Json {
     let mut m = Map::new();
     for pair in query.split('&').filter(|p| !p.is_empty()) {
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
@@ -321,6 +325,11 @@ pub fn handle(cfg: &Config, req: &Req) -> Reply {
         ["fmi", "data", "v1" | "v2" | "vLatest", rest @ ..] => rest,
         _ => return not_found(),
     };
+    // Turned off through the Admin API (`PATCH /fmdapi/config`); the
+    // status and code FileMaker Server uses here are (to verify).
+    if !cfg.admin_api.data_api_enabled() {
+        return reply(503, UNSUPPORTED, json!({}));
+    }
     match (req.method, rest) {
         ("GET", ["productInfo"]) => reply(
             200,

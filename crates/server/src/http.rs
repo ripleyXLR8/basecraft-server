@@ -111,9 +111,13 @@ fn status_text(status: u16) -> &'static str {
         200 => "OK",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
+        409 => "Conflict",
         411 => "Length Required",
         413 => "Payload Too Large",
+        501 => "Not Implemented",
+        503 => "Service Unavailable",
         _ => "Internal Server Error",
     }
 }
@@ -180,7 +184,23 @@ fn connection(link: &Link, config: &Config) -> io::Result<()> {
             let mut body = Vec::new();
             (&mut r).take(len).read_to_end(&mut body)?;
             eprintln!("https {} {}", req.method, dataapi::loggable(&req.path));
-            let reply = if req.path.starts_with("/fmi/") {
+            let reply = if req.path.starts_with("/fmi/admin/") {
+                let local = link
+                    .socket()
+                    .peer_addr()
+                    .is_ok_and(|a| a.ip().is_loopback());
+                crate::admin::handle(
+                    config,
+                    &dataapi::Req {
+                        method: &req.method,
+                        target: &req.path,
+                        headers: &req.headers,
+                        body: &body,
+                        tls: link.is_tls(),
+                    },
+                    local,
+                )
+            } else if req.path.starts_with("/fmi/") {
                 dataapi::handle(
                     config,
                     &dataapi::Req {

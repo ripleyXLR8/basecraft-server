@@ -2,6 +2,7 @@
 //! on port 5003 (NET-01, NET-02, docs/protocol).
 
 pub mod access;
+pub mod admin;
 pub mod auth;
 pub mod backup;
 pub mod calc;
@@ -70,6 +71,13 @@ pub struct Config {
     /// has "Disconnect user from server when idle" is disconnected after
     /// this long without a command. `None`: never.
     pub client_idle: Option<Duration>,
+    /// The server administrator (SEC-05, `--admin`): without one, the
+    /// Admin API refuses every login.
+    pub admin: Option<admin::Account>,
+    /// Admin API sessions and the settings it changes (API-03).
+    pub admin_api: admin::State,
+    /// Schedules and backups (HOST-03), for the Admin API.
+    pub scheduler: Option<Arc<schedule::Scheduler>>,
 }
 
 impl Config {
@@ -89,7 +97,82 @@ impl Config {
             data_api: dataapi::State::default(),
             access: access::Access::default(),
             client_idle: None,
+            admin: None,
+            admin_api: admin::State::default(),
+            scheduler: None,
         }
+    }
+
+    /// Disconnects the FileMaker Pro session of connection id `conn` after
+    /// `grace` (API-03): a GIOP CloseConnection, then its TCP connection
+    /// is shut down and the session ends (it is not kept for a
+    /// resumption). False when no such session is connected.
+    pub fn disconnect(&self, conn: u32, grace: Duration) -> bool {
+        let s = if grace.is_zero() {
+            self.live.lock().ok().and_then(|mut l| l.remove(&conn))
+        } else {
+            self.live.lock().ok().and_then(|l| l.get(&conn).cloned())
+        };
+        let Some(s) = s else { return false };
+        let hang_up = move || {
+            let mut g = lock(&s);
+            g.kicked = true;
+            g.outbox.hang_up();
+        };
+        if grace.is_zero() {
+            hang_up();
+        } else {
+            std::thread::spawn(move || {
+                std::thread::sleep(grace);
+                hang_up();
+            });
+        }
+        true
+    }
+
+    /// Ends every session that has file `file` open: connected ones are
+    /// disconnected, parked ones closed (a database closed by an
+    /// administrator).
+    pub fn disconnect_file(&self, file: u32) -> usize {
+        let has = |s: &Shared| lock(s).files().iter().any(|(id, _)| *id == file);
+        let live: Vec<u32> = self
+            .live
+            .lock()
+            .map(|l| l.iter().filter(|(_, s)| has(s)).map(|(k, _)| *k).collect())
+            .unwrap_or_default();
+        for &c in &live {
+            self.disconnect(c, Duration::ZERO);
+        }
+        let parked: Vec<Shared> = self
+            .parked
+            .lock()
+            .map(|mut p| {
+                let ids: Vec<u32> = p
+                    .iter()
+                    .filter(|(_, (_, s))| has(s))
+                    .map(|(k, _)| *k)
+                    .collect();
+                ids.iter()
+                    .filter_map(|k| p.remove(k))
+                    .map(|(_, s)| s)
+                    .collect()
+            })
+            .unwrap_or_default();
+        for s in &parked {
+            lock(s).close(&self.host);
+        }
+        live.len() + parked.len()
+    }
+
+    /// The connected FileMaker Pro sessions, by connection id.
+    pub fn sessions(&self) -> Vec<(u32, Shared)> {
+        let mut v: Vec<(u32, Shared)> = self
+            .live
+            .lock()
+            .map(|l| l.iter().map(|(k, s)| (*k, s.clone())).collect())
+            .unwrap_or_default();
+        v.sort_by_key(|(k, _)| *k);
+        v
     }
 }
 
@@ -107,7 +190,7 @@ fn shared(s: perform::Session) -> Shared {
 
 /// The session behind the lock; a poisoned lock (a panic in a handler) is
 /// still usable: each command leaves the session consistent.
-fn lock(s: &Shared) -> std::sync::MutexGuard<'_, perform::Session> {
+pub fn lock(s: &Shared) -> std::sync::MutexGuard<'_, perform::Session> {
     s.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -213,11 +296,11 @@ impl Connection {
         }
         let s = std::mem::replace(&mut self.session, shared(perform::Session::new([0; 16])));
         match self.active {
-            Some(id) => {
+            Some(id) if !lock(&s).kicked => {
                 lock(&s).park(host);
                 parked.insert(id, (Instant::now(), s));
             }
-            None => lock(&s).close(host),
+            _ => lock(&s).close(host),
         }
     }
 
@@ -382,6 +465,9 @@ impl Connection {
                 lock(&self.session).close(&self.config.host);
                 let mut s = perform::Session::new(salt);
                 s.conn = Some(id);
+                s.peer = self.peer.to_string();
+                s.machine = a.ident.machine_name.clone();
+                s.product = a.ident.product.clone();
                 s.outbox.attach(self.stream.clone(), id);
                 self.session = shared(s);
                 self.list(id);

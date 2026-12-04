@@ -26,6 +26,10 @@ calc = { git = "https://github.com/ripleyXLR8/basecraft", rev = "51cabdc24c6ed77
 serde_json = "1.0.154"
 hmac = "0.13.0"
 sha1 = "0.11.0"
+# Administrator password hashes (SEC-05): PBKDF2-HMAC-SHA256; both are
+# already used by fmp12 (encryption at rest).
+pbkdf2 = { version = "0.13.0", features = ["hmac"] }
+sha2 = "0.11.3"
 # TLS on port 5003 (NET-14): pure Rust, ring provider, no OpenSSL.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 # Self-signed certificate for --tls-self-signed (SEC-02).

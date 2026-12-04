@@ -77,6 +77,9 @@ pub struct Hosted {
     /// The file loaded for server scripts and the Data API, kept in step
     /// with the store (`scripts::transact`); `None` until first used.
     pub db: Mutex<Option<engine::Database>>,
+    /// Removed from hosting by an administrator (API-03): moved out of the
+    /// database folder, never opened again.
+    pub removed: std::sync::atomic::AtomicBool,
 }
 
 /// The hosted files.
@@ -122,6 +125,7 @@ impl Host {
                         state: Mutex::new(state),
                         store: Mutex::new(store),
                         db: Mutex::new(None),
+                        removed: Default::default(),
                     })
                 }
                 Err(e) => eprintln!("database {name:?}: not hosted: {e}"),

@@ -618,3 +618,185 @@ fn schema_edit_over_loopback() {
     assert_eq!(t.map(|t| t.fields[&note].name.as_str()), Some("Note"));
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// One clear-HTTP Admin API call from 127.0.0.1: status and body.
+fn admin_call(
+    addr: std::net::SocketAddr,
+    method: &str,
+    path: &str,
+    auth: &str,
+    body: &str,
+) -> (u16, serde_json::Value) {
+    use std::io::{BufRead, BufReader, Read};
+    let mut s = ok(TcpStream::connect(addr));
+    let head = format!(
+        "{method} /fmi/admin/api/v2{path} HTTP/1.1\r\nHost: x\r\nAuthorization: {auth}\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    ok(s.write_all(head.as_bytes()));
+    let mut r = BufReader::new(s);
+    let mut line = String::new();
+    ok(r.read_line(&mut line));
+    let status = line
+        .split(' ')
+        .nth(1)
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(0);
+    let mut len = 0;
+    loop {
+        let mut h = String::new();
+        ok(r.read_line(&mut h));
+        if h.trim().is_empty() {
+            break;
+        }
+        if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+            len = v.trim().parse().unwrap_or(0);
+        }
+    }
+    let mut b = vec![0; len];
+    ok(r.read_exact(&mut b));
+    (status, serde_json::from_slice(&b).unwrap_or_default())
+}
+
+/// The host closed this client's connection: a GIOP CloseConnection,
+/// then the end of the stream.
+fn closed_by_host(c: &mut Client) {
+    let m = ok(giop::read_message(&mut c.s, 1 << 20)).unwrap_or_else(|| panic!("closed"));
+    assert_eq!(m.header.msg_type, giop::MsgType::CloseConnection);
+    assert!(matches!(
+        giop::read_message(&mut c.s, 1 << 20),
+        Ok(None) | Err(_)
+    ));
+}
+
+/// API-03: the Admin API lists FileMaker Pro sessions, disconnects one
+/// (its TCP connection closes, its session ends: a resumption is refused),
+/// and closing a file disconnects the sessions that have it open; a new
+/// session can no longer open it until it is opened again.
+#[test]
+fn admin_api_disconnects_clients() {
+    let (dir, _) = common::build("api03-clients");
+    let host = ok(Host::open_dir(&dir, basecraft_server::random_u64));
+    let acct = dir.with_extension("admin.json");
+    ok(basecraft_server::admin::Account::save(
+        &acct,
+        "admin",
+        "correct horse",
+        1000,
+    ));
+    let mut config = Config::new("test-host".into(), Arc::new(host));
+    config.admin = Some(ok(basecraft_server::admin::Account::load(&acct)));
+    let config = Arc::new(config);
+    let l = ok(TcpListener::bind("127.0.0.1:0"));
+    let web = ok(TcpListener::bind("127.0.0.1:0"));
+    let (addr, http) = (ok(l.local_addr()), ok(web.local_addr()));
+    let (cert, _) = ok(basecraft_server::tls::self_signed(vec!["localhost".into()]));
+    let c2 = config.clone();
+    std::thread::spawn(move || serve(l, c2));
+    std::thread::spawn(move || basecraft_server::http::serve(web, Arc::new(cert), config));
+
+    let (_, j) = admin_call(
+        http,
+        "POST",
+        "/user/auth",
+        "Basic YWRtaW46Y29ycmVjdCBob3JzZQ==",
+        "",
+    );
+    let tok = format!(
+        "Bearer {}",
+        j["response"]["token"].as_str().unwrap_or_default()
+    );
+
+    let mut a = Client::connect(addr);
+    let file = open_login(&mut a, "alice");
+    let mut b = Client::connect(addr);
+    open_login(&mut b, "bob");
+    let (st, j) = admin_call(http, "GET", "/clients", &tok, "");
+    assert_eq!(st, 200);
+    let list = j["response"]["clients"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(list.len(), 2);
+    let alice = list
+        .iter()
+        .find(|c| c["userName"] == "alice")
+        .unwrap_or_else(|| panic!("{j}"));
+    assert_eq!(alice["id"], a.conn.to_string());
+    assert_eq!(alice["ipaddress"], "127.0.0.1");
+    assert_eq!(alice["guestFiles"][0]["accountName"], "Admin");
+    assert_eq!(alice["guestFiles"][0]["filename"], "Test.fmp12");
+    let (_, j) = admin_call(http, "GET", "/databases", &tok, "");
+    assert_eq!(j["response"]["databases"][0]["clients"], 2);
+
+    // Disconnect alice: CloseConnection, socket closed, session gone.
+    let (st, _) = admin_call(
+        http,
+        "DELETE",
+        &format!("/clients/{}?messageText=Bye&graceTime=0", a.conn),
+        &tok,
+        "",
+    );
+    assert_eq!(st, 200);
+    closed_by_host(&mut a);
+    let (_, j) = admin_call(http, "GET", "/clients", &tok, "");
+    assert_eq!(j["response"]["fmproCount"], 1);
+    assert_eq!(
+        admin_call(http, "DELETE", &format!("/clients/{}", a.conn), &tok, "").0,
+        404
+    );
+    // Not kept for a resumption: its connection id is refused.
+    let mut again = Client::connect(addr);
+    let mut e = Encoder::new(true);
+    e.ulong(a.conn);
+    e.string("");
+    e.ulong(1 << 20);
+    e.octets(&[
+        0x52, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0,
+    ]);
+    let h = RequestHeader {
+        request_id: again.id,
+        response_expected: true,
+        object_key: fm::OBJECT_KEY.to_vec(),
+        operation: "Perform".into(),
+        service_contexts: vec![],
+    };
+    ok(again
+        .s
+        .write_all(&giop::encode_request(2, true, &h, &e.into_bytes())));
+    let m = again.next_reply();
+    assert_eq!(
+        ok(giop::parse_reply(&m)).0.reply_status,
+        giop::REPLY_SYSTEM_EXCEPTION
+    );
+
+    // Closing the file disconnects bob; a new session cannot open it.
+    let (st, _) = admin_call(
+        http,
+        "PATCH",
+        &format!("/databases/{file}"),
+        &tok,
+        r#"{"status": "CLOSED", "messageText": "Maintenance"}"#,
+    );
+    assert_eq!(st, 200);
+    closed_by_host(&mut b);
+    let mut c = Client::connect(addr);
+    let mut st_ = Push::default();
+    st_.raw(&[0; 12])
+        .text("Test.fmp12")
+        .text("127.0.0.1")
+        .u16(8);
+    let r = c.perform(0x4E, 0, &st_.done());
+    assert_ne!(error(&r), 0, "a closed file does not open");
+    let (st, _) = admin_call(
+        http,
+        "PATCH",
+        &format!("/databases/{file}"),
+        &tok,
+        r#"{"status": "OPENED"}"#,
+    );
+    assert_eq!(st, 200);
+    open_login(&mut c, "carol");
+    let _ = std::fs::remove_file(&acct);
+    let _ = std::fs::remove_dir_all(&dir);
+}

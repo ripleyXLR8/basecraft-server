@@ -47,6 +47,17 @@ pub struct Session {
     pub conn: Option<u32>,
     /// The last command the user caused (SEC-01 session timeout).
     pub last: Instant,
+    /// Shown in the Admin API's client list (API-03): the peer address,
+    /// the computer name and product from `Connect`, when it connected.
+    pub peer: String,
+    pub machine: String,
+    /// The user name FileMaker Pro sent at its last LOGIN.
+    pub user: String,
+    pub product: String,
+    pub since: std::time::SystemTime,
+    /// Disconnected by an administrator: ended, not parked, when its TCP
+    /// connection goes.
+    pub kicked: bool,
     open: BTreeMap<u32, Open>,
 }
 
@@ -86,6 +97,12 @@ impl Session {
             cap: 0x10_0000,
             conn: None,
             last: Instant::now(),
+            peer: String::new(),
+            machine: String::new(),
+            user: String::new(),
+            product: String::new(),
+            since: std::time::SystemTime::now(),
+            kicked: false,
             open: BTreeMap::new(),
         }
     }
@@ -131,6 +148,21 @@ impl Session {
                 !l.privileges()
                     .allows(fmp12::security::flag::NO_IDLE_DISCONNECT)
             })
+    }
+
+    /// The files this session has open: file id, and the account and
+    /// privilege set once logged in.
+    pub fn files(&self) -> Vec<(u32, Option<(String, String)>)> {
+        self.open
+            .iter()
+            .map(|(id, o)| {
+                let who = o.creds.as_ref().zip(o.login.as_ref());
+                (
+                    *id,
+                    who.map(|((a, _), l)| (a.clone(), l.privileges().name.clone())),
+                )
+            })
+            .collect()
     }
 
     fn logged_in(&self, file: u32) -> bool {
@@ -191,7 +223,10 @@ pub fn perform(host: &Arc<Host>, s: &mut Session, server: &str, peer: &str, cmd:
     };
     let mut p = Pop::new(&cmd[stack::HEADER_LEN..]);
     s.last = Instant::now();
-    let file = host.by_id(h.file);
+    // A closed file takes no more commands (an administrator closed it).
+    let file = host
+        .by_id(h.file)
+        .filter(|f| f.state() != FileState::Closed);
     let out = match (h.opcode, file) {
         (0x4D, _) => Some(file_list(host, s, server, &mut p)),
         (0x4E, _) => open_file(host, s, server, &mut p),
@@ -430,6 +465,7 @@ fn login(host: &Host, f: &Hosted, s: &mut Session, p: &mut Pop) -> Option<Vec<u8
             if let Ok(mut u) = host.users.lock() {
                 u.insert(s.owner, format!("{user} ({account})"));
             }
+            s.user = user.clone();
             // Observed: 2 for set 1 ([Full Access]), 3 for set 2.
             let tag = set.wrapping_add(1) as u8;
             Some(Push::default().u16(9).u8(1).u8(tag).u8(2).u16(0).done())
