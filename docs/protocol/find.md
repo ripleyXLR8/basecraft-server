@@ -1,8 +1,8 @@
 # Finds on the host: the `QUERY` program
 
-FileMaker Pro does not send a find request as the user typed it. It compiles every request into a small **query program**: index keys, key ranges and text patterns, and sends it with `0x56` QUERY. The host runs the program over the file's indexes and answers with record-id sets. The client then does the rest (union of requests, omit, extend, sort, the 401 "no records" message).
+FileMaker Pro does not send a find request as the user typed it. It compiles every request into a small **query program**: index keys, key ranges and text patterns, and sends it with `0x56` QUERY. The host runs the program over the file's indexes and answers with record-id sets. The client then does the rest (union of requests, omit, extend, sort, the 401 "no records" message). The same command asks the host for the value of a summary field over a found set (§6).
 
-Observed between FileMaker Pro 26.0.1 and FileMaker Server 26.0.3 on a test file (tables Contacts and Orders, five records each), with finds typed in Find mode, run by `Perform Find`, `Constrain Found Set` and `Extend Found Set` script steps, and by "Find Matching Records". basecraft-server answers all 87 captured programs octet for octet like FileMaker Server (§7).
+Observed between FileMaker Pro 26.0.1 and FileMaker Server 26.0.3 on a test file (tables Contacts and Orders, five records each), with finds typed in Find mode, run by `Perform Find`, `Constrain Found Set` and `Extend Found Set` script steps, and by "Find Matching Records". Summaries, sorts and Perform Script on Server were observed in a second session on a table of 3 000 records with summary fields of every kind (§6, §7). basecraft-server answers all the captured programs octet for octet like FileMaker Server (§9).
 
 Tags: **(confirmed)** seen in the captures and consistent across them; **(to verify)** fits the bytes, needs a targeted capture.
 
@@ -51,9 +51,10 @@ Opcodes:
 | `0a` | **find**: the records of the table that match every criterion of the request at the source | every find (confirmed) |
 | `0b` | **projection**: carries the records of the source set to the next step; the source is an earlier step's result or a record-id set the client writes in `[2]` | a find on a related field; a portal two relationships away, from the first join's result (confirmed) |
 | `0c` | **join**: the records of the table whose target field matches the source's keys | portals, related finds (confirmed) |
+| `0f` | **summary**: the value of a summary field over a found set (§6) | a layout or a calculation showing a summary field while the found set is not sorted (confirmed) |
 | `2b` | allocation of new catalogue ids, not a find | when a script is created (confirmed; [schema.md](schema.md) §5) |
 | `13` | a value list built from a field's values: no source key; keys 9 to 12 name the field and table | a layout showing a pop-up menu or a list fed by a field (confirmed). Reply not captured yet: a reply without the expected result makes FileMaker Pro 26 loop at full CPU, so basecraft-server refuses the whole program with error 3, and the client shows the field without its value list |
-| others | combine and invert record sets, sort, summaries, lookups | (to verify) |
+| others | combine and invert record sets, sort, lookups | not seen: a sort sends no program (§7) |
 
 ### 2.1 Find step
 
@@ -71,7 +72,8 @@ Opcodes:
 | Constrain found set | a find restricted to the found set (key 13) | the reply is the new found set (confirmed) |
 | Extend found set | a plain find | union with the found set (confirmed) |
 | Find Matching Records | a plain find on the field's value | (confirmed) |
-| Sort, Show All, Show Omitted | nothing (all records come from `[T].[13]`) | client side (confirmed) |
+| Sort | no program: `0x5C` DOWNLOAD_LIST of every record of the found set (3 000 records: one request, a 76 KB reply), then the client sorts | client side, also for 3 000 records (confirmed, §7) |
+| Show All, Show Omitted | nothing (all records come from `[T].[13]`) | client side (confirmed) |
 | Find on a related field | find on the related table, projection, join back to the layout's table | the join result (`[3].[5]`) is the found set (confirmed) |
 
 ## 3. Indexes
@@ -163,23 +165,81 @@ FileMaker Server answered the records whose date has every component inside ever
 - After a projection the source is the projected set: the host takes the source field's keys of those records. (confirmed by results)
 - The result is every record of the table whose target field has one of the keys, in the value index. (confirmed)
 
-## 6. basecraft-server
+## 6. Summary step
+
+A summary field on a layout, or a calculation that reads one, makes the client send one program per summary field while it does not hold the found set's records (all records just shown, a found set fresh from a find). One step, opcode `0f`, and its own inputs in node `[1].[1].[1]`. (confirmed)
+
+| Key | Meaning |
+|---|---|
+| 2 | destination, `[3].[1]` (confirmed) |
+| 4, 7 | file id, program identifier, as in find steps (confirmed) |
+| 5 | the table, one component written as a three-octet path integer: `d0 00 03` = table 131 (`80 03`) (confirmed) |
+| 10 | the summary field: a key of the table, a key of the field, u16 repetition (`04 03 d0 00 03` `02 01 04` `00 01` = field 4 of table 131) (confirmed) |
+| 11, 12 | `ff ff`, `00 00` (to verify) |
+| 21 | length-prefixed integer: the current record's id, where a running total stops and whose value a fraction of total divides (to verify: 1 and 2 seen, each the id of the found set's first record) |
+| 22 | length-prefixed integer, 1 in every capture (to verify) |
+
+Node `[1].[1].[1]` (confirmed unless tagged):
+
+| Path or key | Content |
+|---|---|
+| `[5]` | the found set, key 0 a record-id set (a bitmap for 750 of 3 000 records); empty: all the records of the table |
+| key 2 | `00` when `[5]` holds a set |
+| key 10 | the window's last sort, even when the found set is no longer sorted: u32 count, then per sort field its table key, field key, u16 repetition and options; the descending order changes one octet (to verify: the other octets) |
+| key 240 | u32 0 (to verify) |
+| `[9].[0]` | the summary values the client already has, by field id, as 17-octet numbers (Total `02 00 01 00 10 00 16 84 62 …` = 1 475 682); `[9].[255].[F]` likewise for running summaries (to verify). The host does not need them |
+| `[254]` key 0x8003 | u32 1 (to verify) |
+
+Reply (confirmed): node `[3].[1]` holding key 0, a u32 length and the value as text, and key 0x12, u32 21; then u32 length and 19 zero octets as for finds:
+
+```
+80 20 01 80 06 00 0b 00 00 00 07 "1475682" 03 12 00 00 00 15 40 40
+```
+
+The text is the number with `.` as decimal point whatever the file's locale, at most 16 decimals, no 0 before the point: `491.894`, `291.9447116645369719`, `.0002249807207786`. (confirmed)
+
+What FileMaker Server answered over 3 000 records (amounts 1 to 999) and over 750 of them (confirmed):
+
+| Summary | All records | Found set |
+|---|---|---|
+| Total | 1475682 | 375813 |
+| Count | 3000 | 750 |
+| Average | 491.894 | 501.084 |
+| Maximum, Minimum | 999, 1 | 994, 2 |
+| Standard deviation | 291.9447116645369719 | 294.3920433326452752 |
+| Fraction of total | .0002249807207786 (the current record's 332 over the total) | .0008834180829295 |
+| Running total | 332 (up to the current record, the first) | 332 |
+
+Not captured: weighted averages, sub-totaled fractions, restarted running totals, lists, empty results, and a running summary over a sorted set (the client computes those itself, §7).
+
+## 7. Sort, sub-summaries, GetSummary and Perform Script on Server
+
+- **Sort** sends no program. The client downloads every record of the found set with `0x5C` DOWNLOAD_LIST (one request for 3 000 records) and sorts them itself. (confirmed)
+- Once the client has the records, it computes summaries, running totals, sub-summaries and `GetSummary` itself: after a sort no `0f` step is sent, and its values differ from the host's only in the decimal separator, which the client localises. (confirmed)
+- A find makes the found set unsorted again: the next summaries come from the host. (confirmed)
+- An unstored calculation that reads a summary field (`cTot = Total`) is computed by the client from the summary value. (confirmed)
+- **Perform Script on Server** is not a query program but its own opcode, `0x1E` ([commands.md](commands.md) §3).
+
+## 8. basecraft-server
 
 `crates/server/src/find.rs` runs find, projection and join steps over the file's indexes. A sub-index the file lacks is computed from the records with BaseCraft's index keys and kept until the file changes; FileMaker Server writes such indexes into the file, basecraft-server keeps them in memory.
 
 An unstored calculation is evaluated per record with BaseCraft's formula engine (`calc.rs`, the same as for stored calculations, [schema.md](schema.md) §4.1), and its index is computed from the results. Kind 9 patterns are matched against the record values read in the file's date order.
 
+Summary steps read the field's definition in the file and its values over the found set; the numbers are computed with BaseCraft's decimal arithmetic (`cal02`), which gives FileMaker Server's digits, standard deviations included. Running totals stop at the current record in record-id order (the order of an unsorted found set).
+
 Joins with `≠`, `<`, `≤`, `>` and `≥` compare index keys (which sort as the values do) and scan the target index; `×` matches every record. Pairs on the same target field must hold for one key of that field, so `≥` and `≤` pairs make a range: FileMaker Pro 26 shows the same type-ahead portal rows on a local file.
 
-Not done: unstored calculations that read related fields, globals or summaries (they read as empty), kind 9 on timestamp fields, time and timestamp fields without an index, and opcodes not seen.
+Not done: unstored calculations that read related fields, globals or summaries (they read as empty), kind 9 on timestamp fields, time and timestamp fields without an index, weighted averages, sub-totaled fractions and restarted running totals (computed as plain ones), and opcodes not seen.
 
-## 7. Replay against FileMaker Server's replies
+## 9. Replay against FileMaker Server's replies
 
 The captured programs were replayed against basecraft-server on a copy of the hosted file taken before the session, with the session's other commands (uploads, `UPDATE_TABLE`, locks) run in order between them, so that each program meets the file in the state FileMaker Server had:
 
 | Programs | Identical | Different |
 |---|---|---|
 | 87 (finds, portals, related finds, constrain, omit, Find Matching, finds on stored and unstored calculations, date patterns, `2a`/`2b` structure steps) | 87 | 0 |
+| 35 (second session: summaries of every kind over all records and over found sets, finds, `2b` structure steps) | 35 | 0 |
 
 Earlier replays on the copy taken after the session differed on the `2a` and `2b` steps: they read counters that later uploads had moved on, not a fault of the steps.
 

@@ -230,6 +230,26 @@ impl Store {
         Some((def.data_type(), lang, out))
     }
 
+    /// The definition of `field` of base table `table`.
+    pub fn field(&self, table: u32, field: u32) -> Option<fmp12::schema::Field> {
+        fmp12::schema::tables(&self.file)
+            .ok()?
+            .into_iter()
+            .find(|t| t.id == table)?
+            .fields
+            .remove(&field)
+    }
+
+    /// The file's number and date formats, for reading stored values.
+    pub fn number_locale(&self) -> cal02::Locale {
+        let loc = fmp12::schema::locale(&self.file);
+        cal02::Locale {
+            decimal: loc.as_ref().map_or('.', |l| l.decimal),
+            // ponytail: year-first files read as day-first.
+            month_first: loc.is_ok_and(|l| l.date_order == fmp12::schema::DateOrder::Mdy),
+        }
+    }
+
     /// Each record's value of the stored calculation `field` of base table
     /// `table`; `None` for any other field.
     fn stored_calc(&self, table: u32, field: u32) -> Option<BTreeMap<u32, String>> {
@@ -249,16 +269,10 @@ impl Store {
         use fmstore::fields::DataType as T;
         use fmstore::index as ix;
         let mut idx = find::Index::new();
-        let (Some((ty, lang, values)), Ok(loc)) =
-            (self.values(table, field), fmp12::schema::locale(&self.file))
-        else {
+        let Some((ty, lang, values)) = self.values(table, field) else {
             return idx;
         };
-        let loc = cal02::Locale {
-            decimal: loc.decimal,
-            // ponytail: year-first files read as day-first.
-            month_first: loc.date_order == fmp12::schema::DateOrder::Mdy,
-        };
+        let loc = self.number_locale();
         for (id, text) in values {
             let typed = |t| {
                 ix::typed_keys(&text, t, &loc)

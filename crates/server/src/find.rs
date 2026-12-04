@@ -22,6 +22,7 @@ pub type Index = BTreeMap<(u8, Vec<u8>), Ids>;
 const FIND: u8 = 0x0A;
 const PROJECT: u8 = 0x0B;
 const JOIN: u8 = 0x0C;
+const SUM: u8 = 0x0F;
 /// Structure steps (schema.md §5).
 const INSERT: u8 = 0x28;
 const EXISTS: u8 = 0x29;
@@ -44,6 +45,26 @@ pub fn run(st: &mut Store, program: &[Entry]) -> Option<Vec<u8>> {
             step.get(&0).and_then(|v| v.first().copied())
         {
             structure(st, program, op, &step, &mut vals);
+            continue;
+        }
+        if step.get(&0).and_then(|v| v.first()) == Some(&SUM) {
+            let at = [vec![1], fmp12::save::path_elem(n)];
+            let (Some(dest), Some(text)) = (path(2), summary(st, program, &at, &step)) else {
+                eprintln!("  query step {n}: summary not computed");
+                return None;
+            };
+            let mut value = (text.len() as u32).to_be_bytes().to_vec();
+            value.extend_from_slice(text.as_bytes());
+            vals.push(Entry {
+                path: dest.clone(),
+                item: vec![0x80],
+            });
+            for (key, data) in [(0, value), (0x12, 21u32.to_be_bytes().to_vec())] {
+                vals.push(Entry {
+                    path: dest.clone(),
+                    item: fmp12::write::encode(&fmp12::write::Item::Kv { key, data }),
+                });
+            }
             continue;
         }
         let table = step
@@ -182,6 +203,116 @@ fn structure(
             }
         }
     }
+}
+
+/// `0x0F`: the value of a summary field over a found set (find.md §6).
+/// Key 10 names the field (table key, field key, u16 repetition); the
+/// step's node `[1]` holds the found set at `[5]` (all the records of the
+/// table when `[5]` is empty); key 21 is the current record, where running
+/// totals and counts stop and whose value a fraction of total divides.
+/// The text is the number as FileMaker writes it, `.` as decimal point.
+fn summary(
+    st: &Store,
+    program: &[Entry],
+    at: &[Vec<u8>],
+    step: &BTreeMap<u32, Vec<u8>>,
+) -> Option<String> {
+    use cal02::{Context, Number};
+    use fmp12::schema::SummaryOp as Op;
+    let mut spec = step.get(&10)?.as_slice();
+    let (table, field) = (key_int(&mut spec)?, key_int(&mut spec)?);
+    let def = st.field(table, field)?;
+    let s = def.summary()?;
+    let tkey = fmp12::save::path_elem(table);
+    let set = [at, &[vec![1], vec![5]]].concat();
+    let found = if program.iter().any(|e| e.path == set && e.item != [0x80]) {
+        ids_at(program, &set)
+    } else {
+        st.all_records(&tkey)
+    };
+    // ponytail: running summaries in record-id order; a sorted found set
+    // is summarised by the client, which then has every record.
+    let current = step.get(&0x15).and_then(|v| fmp12::save::read_len_int(v));
+    let upto = |r: u32| !def.summary_running() || current.is_none_or(|c| u64::from(r) <= c);
+    let (_, _, values) = st.values(&tkey, s.field)?;
+    let texts: Vec<(u32, &String)> = values
+        .iter()
+        .filter(|(r, t)| found.contains(r) && !t.is_empty() && upto(**r))
+        .map(|(r, t)| (*r, t))
+        .collect();
+    let loc = st.number_locale();
+    let num = |t: &str| cal02::text_to_number(t, &loc).ok().flatten();
+    let nums: Vec<Number> = texts.iter().filter_map(|(_, t)| num(t)).collect();
+    let ctx = Context::default();
+    let int = |n: usize| Number::from_i64(n as i64);
+    let sum = || {
+        nums.iter()
+            .try_fold(None::<Number>, |a, x| match a {
+                None => Some(Some(x.clone())),
+                Some(a) => a.add(x).ok().map(Some),
+            })
+            .flatten()
+    };
+    let pick = |greater: bool| {
+        nums.iter().cloned().reduce(|a, b| {
+            if b.compare(&a).is_gt() == greater {
+                b
+            } else {
+                a
+            }
+        })
+    };
+    let value = match s.op {
+        Op::Count => Some(int(texts.len())),
+        Op::List => {
+            return Some(
+                texts
+                    .iter()
+                    .map(|(_, t)| t.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\r"),
+            );
+        }
+        Op::Total => sum(),
+        Op::Average => sum().and_then(|t| t.div(&int(nums.len()), &ctx).ok()),
+        Op::Minimum => pick(false),
+        Op::Maximum => pick(true),
+        // √((nΣx² − (Σx)²) / (n(n − 1))), or n² by population.
+        Op::StandardDeviation if nums.len() < 2 => None,
+        Op::StandardDeviation => (|| {
+            let n = int(nums.len());
+            let sq: Vec<Number> = nums.iter().map(|x| x.mul(x).ok()).collect::<Option<_>>()?;
+            let s2 = sq.iter().try_fold(Number::zero(), |a, x| a.add(x).ok())?;
+            let s1 = sum()?;
+            let top = n.mul(&s2).ok()?.sub(&s1.mul(&s1).ok()?).ok()?;
+            let m = if def.summary_population() {
+                n.clone()
+            } else {
+                n.sub(&int(1)).ok()?
+            };
+            top.div(&n.mul(&m).ok()?, &ctx).ok()?.sqrt(&ctx).ok()
+        })(),
+        Op::FractionOfTotal => {
+            let mine = current
+                .and_then(|c| values.get(&u32::try_from(c).ok()?))
+                .and_then(|t| num(t));
+            mine.zip(sum()).and_then(|(x, t)| x.div(&t, &ctx).ok())
+        }
+    };
+    let dot = cal02::Locale {
+        decimal: '.',
+        month_first: false,
+    };
+    Some(value.map(|v| v.to_text(&dot)).unwrap_or_default())
+}
+
+/// One key of a step value: u8 octet count, components; the last
+/// component as an integer.
+fn key_int(b: &mut &[u8]) -> Option<u32> {
+    let (&n, rest) = b.split_first()?;
+    let k = rest.get(..usize::from(n))?;
+    *b = &rest[usize::from(n)..];
+    store::components(k).last().and_then(|c| fmp12::path_int(c))
 }
 
 /// The steps `[1].[n]` in order, each as key → value.
@@ -866,6 +997,132 @@ mod tests {
         assert_eq!(st.query(&program), None);
         // An empty program still answers an empty node [3].
         assert!(st.query(&[]).is_some());
+    }
+
+    #[test]
+    fn summaries_over_found_sets() {
+        use fmp12::schema::{DataType, SummaryOp as Op};
+        use fmp12::schema_edit::{Editor, FieldSpec};
+        let new = fmp12::schema_edit::new_file("Sales").unwrap_or_else(|e| panic!("{e:?}"));
+        let file = fmp12::File::from_bytes(new).unwrap_or_else(|e| panic!("{e}"));
+        let mut ed = Editor::open(&file).unwrap_or_else(|e| panic!("{e}"));
+        let t = ed.table_id("Sales").unwrap_or_else(|| panic!());
+        let amount = ed
+            .add_field(t, &FieldSpec::new("Amount", DataType::Number))
+            .unwrap_or_else(|e| panic!("{e}"));
+        let mut sums = BTreeMap::new();
+        for (name, op, running) in [
+            ("Total", Op::Total, false),
+            ("Cnt", Op::Count, false),
+            ("Avg", Op::Average, false),
+            ("Mx", Op::Maximum, false),
+            ("Mn", Op::Minimum, false),
+            ("SD", Op::StandardDeviation, false),
+            ("Frac", Op::FractionOfTotal, false),
+            ("Run", Op::Total, true),
+        ] {
+            let mut f = FieldSpec::summary(name, op, amount);
+            if let fmp12::schema_edit::FieldType::Summary { running: r, .. } = &mut f.field_type {
+                *r = running;
+            }
+            sums.insert(name, ed.add_field(t, &f).unwrap_or_else(|e| panic!("{e}")));
+        }
+        let file = ed
+            .finish()
+            .and_then(fmp12::File::from_bytes)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let records = [3, 1, 4, 1, 5]
+            .iter()
+            .enumerate()
+            .map(|(i, a)| (i as u32 + 1, BTreeMap::from([(amount, a.to_string())])))
+            .collect();
+        let dir = std::env::temp_dir().join(format!("bcsrv-sum-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
+        let path = dir.join("Sum.fmp12");
+        let bytes = fmp12::save::save_records(&file, &BTreeMap::from([(t, records)]));
+        std::fs::write(&path, bytes.unwrap_or_else(|e| panic!("{e}")))
+            .unwrap_or_else(|e| panic!("{e}"));
+        let mut st = Store::open(&path).unwrap_or_else(|e| panic!("{e}"));
+
+        // A program as FileMaker Pro sends it (find.md §6): table and field
+        // keys, the found set at [1].[1].[1].[5], the current record.
+        let at = |p: &[u8]| p.iter().map(|&c| vec![c]).collect::<Key>();
+        let kv = |path: &[u8], key: u32, data: Vec<u8>| Entry {
+            path: at(path),
+            item: fmp12::write::encode(&fmp12::write::Item::Kv { key, data }),
+        };
+        let mark = |path: &[u8]| Entry {
+            path: at(path),
+            item: vec![0x80],
+        };
+        // The table as a three-octet path integer, as in the captures.
+        let tk = [0xd0, ((t - 0x80) >> 8) as u8, (t - 0x80) as u8];
+        let program = |field: u32, current: u64, set: &[u32]| {
+            let mut spec = vec![tk.len() as u8 + 1, tk.len() as u8];
+            spec.extend(&tk);
+            let fk = fmp12::save::path_elem(field);
+            spec.extend([fk.len() as u8 + 1, fk.len() as u8]);
+            spec.extend(fk);
+            spec.extend([0, 1]);
+            let mut p = vec![
+                mark(&[1]),
+                mark(&[1, 1]),
+                kv(&[1, 1], 0, vec![SUM]),
+                kv(&[1, 1], 2, hex("01 03 01 01")),
+                kv(&[1, 1], 10, spec),
+                kv(&[1, 1], 0x15, fmp12::save::len_int(current)),
+                mark(&[1, 1, 1]),
+                mark(&[1, 1, 1, 5]),
+            ];
+            if !set.is_empty() {
+                p.extend(store::id_set_entries(
+                    &at(&[1, 1, 1, 5]),
+                    &set.iter().copied().collect(),
+                ));
+            }
+            fmp12::write::sort(&mut p);
+            p
+        };
+        let text = |reply: Vec<u8>| -> String {
+            // 80 20 01 80 <key 0: u32 length + text> <key 0x12 = 21> 40 40
+            let v = fmstore::stream::decode(&reply).unwrap_or_else(|e| panic!("{e:?}"));
+            let found = v.iter().find_map(|i| match &i.event {
+                fmstore::stream::Event::Value { key, value, .. } if key == &[0] => {
+                    Some(value.clone())
+                }
+                _ => None,
+            });
+            String::from_utf8(found.unwrap_or_else(|| panic!("{reply:02x?}"))[4..].to_vec())
+                .unwrap_or_else(|e| panic!("{e}"))
+        };
+        let mut get = |name: &str, current: u64, set: &[u32]| {
+            text(
+                st.query(&program(sums[name], current, set))
+                    .unwrap_or_else(|| panic!("refused")),
+            )
+        };
+        assert_eq!(get("Total", 1, &[]), "14");
+        assert_eq!(get("Cnt", 1, &[]), "5");
+        assert_eq!(get("Avg", 1, &[]), "2.8");
+        assert_eq!(get("Mx", 1, &[]), "5");
+        assert_eq!(get("Mn", 1, &[]), "1");
+        assert_eq!(get("SD", 1, &[]), "1.7888543819998318");
+        // Record 3 (4) over 14; the running total up to record 3.
+        assert_eq!(get("Frac", 3, &[]), ".2857142857142857");
+        assert_eq!(get("Run", 3, &[]), "8");
+        // Over the found set {2, 4}.
+        assert_eq!(get("Total", 2, &[2, 4]), "2");
+        assert_eq!(get("Cnt", 2, &[2, 4]), "2");
+        // The reply's shape, as FileMaker Server's.
+        let r = st
+            .query(&program(sums["Cnt"], 1, &[]))
+            .unwrap_or_else(|| panic!());
+        assert_eq!(
+            r,
+            hex("80 20 01 80 06 00 05 00 00 00 01 35 03 12 00 00 00 15 40 40")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
