@@ -27,6 +27,7 @@ use serde_json::{Value as Json, json};
 const RECORDS: usize = 50_000;
 const TOUCH: u32 = 1;
 const SPIN: u32 = 2;
+const CREATE: u32 = 3;
 
 fn ok<T, E: std::fmt::Debug>(r: Result<T, E>) -> T {
     r.unwrap_or_else(|e| panic!("{e:?}"))
@@ -52,7 +53,7 @@ struct Ids {
 fn fixture(records: usize, tag: &str) -> (PathBuf, Ids) {
     let (dir, fx) = common::build(tag);
     let path = dir.join("Test.fmp12");
-    let cache = std::env::temp_dir().join(format!("bcsrv_perf_{records}_v3.fmp12"));
+    let cache = std::env::temp_dir().join(format!("bcsrv_perf_{records}_v4.fmp12"));
     let ids = Ids {
         table: fx.table,
         id: fx.id,
@@ -161,6 +162,25 @@ fn fixture(records: usize, tag: &str) -> (PathBuf, Ids) {
                 ),
                 step(id::END_LOOP, StepParams::None),
                 exit("$i"),
+            ],
+        },
+        // A new record, then parameter turns of a loop before the commit.
+        Script {
+            id: CREATE,
+            name: "Create".into(),
+            options: 8,
+            steps: vec![
+                step(id::NEW_RECORD, StepParams::None),
+                set_var("$i", "0"),
+                step(id::LOOP, StepParams::None),
+                set_var("$i", "$i + 1"),
+                step(
+                    id::EXIT_LOOP_IF,
+                    StepParams::Condition(calc("$i >= GetAsNumber ( Get ( ScriptParameter ) )")),
+                ),
+                step(id::END_LOOP, StepParams::None),
+                step(id::COMMIT, StepParams::None),
+                exit("Get ( RecordID )"),
             ],
         },
     ];
@@ -536,6 +556,38 @@ fn shared_database_in_step() {
     assert_eq!(total(&call(addr, "GET", &rec(11), &auth, None)), count);
 
     read_during_script(&host, ids.table, "1000");
+
+    // A client takes a serial number while a script creating a record
+    // runs: the script's record is not saved (301), no value repeats.
+    let worker = {
+        let host = host.clone();
+        std::thread::spawn(move || psos(&host, CREATE, "3000"))
+    };
+    while host.files[0].db.try_lock().is_ok() && !worker.is_finished() {
+        std::thread::yield_now();
+    }
+    // Past the script's start, where it reads what clients did so far.
+    std::thread::sleep(Duration::from_millis(200));
+    let taken = ok(store().next_serial(&tp, ids.id));
+    assert!(!worker.is_finished(), "the script ended before the client");
+    let ran = ok(worker.join());
+    assert_eq!((ran.error, ran.changes.len()), (301, 0));
+    let ran = psos(&host, CREATE, "1");
+    assert_eq!((ran.error, ran.changes.len()), (0, 1));
+    let f = ok(fmp12::File::open(dir.join("Test.fmp12")));
+    let db = ok(engine::Database::load_as(&f, "Admin", "test123"));
+    let t = some(db.tables.into_iter().find(|t| t.id == ids.table));
+    let serials: Vec<&String> = t
+        .records
+        .iter()
+        .filter_map(|r| r.values.get(&ids.id))
+        .collect();
+    let unique: std::collections::BTreeSet<_> = serials.iter().collect();
+    assert_eq!(unique.len(), serials.len(), "a serial number repeats");
+    assert!(
+        !serials.contains(&&taken),
+        "the client's {taken} was given again"
+    );
     remove(&dir);
 }
 

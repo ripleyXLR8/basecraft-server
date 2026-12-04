@@ -139,7 +139,8 @@ pub struct Saved {
 /// Runs `f` on the hosted file's database as `account`, then saves the
 /// records it changed, unless one of them is locked by a session other
 /// than `owner`, was committed by another session during the run, or
-/// is a new record whose id a client was given. `Err` when the account
+/// is a new record whose id a client was given or of a table whose
+/// serial number a client took meanwhile. `Err` when the account
 /// does not log in or the file does not load (3), or `f` fails (nothing
 /// is saved). Globals set during the run are not saved.
 ///
@@ -390,6 +391,12 @@ fn conflict(st: &Store, owner: u64, changed: &[(u32, (u32, u32))]) -> Option<&'s
         }
         if code == notify::RECORD_NEW && r <= st.allocated_record(t) {
             return Some("a new record's id was handed to a client");
+        }
+        // A client took a serial number of the table while the run gave
+        // its new records theirs from the value read before: they could
+        // be the same.
+        if code == notify::RECORD_NEW && st.behind.serials.iter().any(|(st, _)| *st == t) {
+            return Some("a client took a serial number during the run");
         }
     }
     None
