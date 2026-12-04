@@ -1401,6 +1401,15 @@ mod tests {
         let r = t.download(&mut s, &[vec![2], vec![254]]);
         assert_eq!(r[r.len() - 3..], [1, 0, 0]);
         assert_eq!(r[r.len() - 5..r.len() - 3], [0, 4]);
+        // Nothing else: the accounts (verifiers) and privilege sets stay
+        // behind the login.
+        for k in [
+            vec![vec![23], vec![1]],
+            vec![vec![23], vec![1], vec![5]],
+            vec![vec![23]],
+        ] {
+            assert_eq!(t.download(&mut s, &k), [&DONE[..22], &[0; 6]].concat());
+        }
         let rec = vec![t.table(), vec![5], vec![1]];
         assert_eq!(t.download(&mut s, &rec), [&DONE[..22], &[0; 6]].concat());
         assert_eq!(t.run(&mut s, 0x5C, &[0]), code(err::NO_PRIVILEGE));
