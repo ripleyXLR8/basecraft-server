@@ -4,22 +4,32 @@ A server, written in Rust, that hosts FileMaker `.fmp12` files for several users
 
 **Not affiliated with Claris International Inc.** FileMaker is a trademark of Claris International Inc.
 
-> **Early work.** FileMaker Pro 26 can open a file hosted by basecraft-server, browse it, find records, edit, create and delete records, and change its structure (fields, tables, relationships, layouts, scripts, value lists). Large files work too: a commit on a 40 000-record file writes only what changed and takes a fraction of a second. Container fields work too, files of several megabytes included. Scripts run on the server with Perform Script on Server. Much is still missing (schedules, thumbnails and streaming). Follow the progress, milestone by milestone, in [docs/STATUS.md](docs/STATUS.md).
+> **Early work.** FileMaker Pro 26 can open a file hosted by basecraft-server, browse it, find records, edit, create and delete records, and change its structure (fields, tables, relationships, layouts, scripts, value lists). Large files work too: a commit on a 40 000-record file writes only what changed and takes a fraction of a second. Container fields work too, files of several megabytes included. Scripts run on the server with Perform Script on Server. Web apps and BaseCraft's File › Open Remote reach the files through the FileMaker Data API. Much is still missing (schedules, thumbnails and streaming). Follow the progress, milestone by milestone, in [docs/STATUS.md](docs/STATUS.md).
 
 ```
 basecraft-server --databases DIR [--bind IP] [--port 5003] [--name NAME]
                  [--tls-cert PEM --tls-key PEM | --tls-self-signed] [--https-port 443]
+                 [--max-body-mb 256]
 ```
 
-Every `.fmp12` file at the top of `DIR` is hosted. With a TLS option, clients that open with a TLS handshake get TLS on the same port and the others are served in clear ([docs/protocol/tls.md](docs/protocol/tls.md)); FileMaker Pro only stays in TLS with a certificate that Windows trusts, for the host name it was given (not an IP address). FileMaker Pro uploads container data above about 1 MB to the HTTPS port (443 by default, `0` turns it off), which uses the TLS certificate or a self-signed one ([docs/protocol/containers.md](docs/protocol/containers.md) §6). Back up the folder first: commits are written to the files.
+Every `.fmp12` file at the top of `DIR` is hosted. With a TLS option, clients that open with a TLS handshake get TLS on the same port and the others are served in clear ([docs/protocol/tls.md](docs/protocol/tls.md)); FileMaker Pro only stays in TLS with a certificate that Windows trusts, for the host name it was given (not an IP address). FileMaker Pro uploads container data above about 1 MB to the HTTPS port (443 by default, `0` turns it off), which uses the TLS certificate or a self-signed one ([docs/protocol/containers.md](docs/protocol/containers.md) §6).
+
+The same port serves the FileMaker Data API at `/fmi/data/vLatest/` ([docs/protocol/data-api.md](docs/protocol/data-api.md)): accounts whose privilege set has the `fmrest` extended privilege log in with Basic authentication and get a token that expires after 15 minutes without use. Request bodies, container uploads included, are limited to `--max-body-mb` (256 MB by default). For example:
+
+```
+curl -k -X POST https://host/fmi/data/vLatest/databases/Contacts/sessions -u api -H "Content-Type: application/json" -d "{}"
+curl -k https://host/fmi/data/vLatest/databases/Contacts/layouts/Contacts/records -H "Authorization: Bearer <token>"
+```
+
+Back up the folder first: commits are written to the files.
 
 ## Progress
 
 | Measure | Count |
 |---|---|
-| Documented | 20 of 35 milestones |
-| Implemented | 14 of 35 |
-| Verified with FileMaker Pro 26 | 16 of 35 |
+| Documented | 21 of 35 milestones |
+| Implemented | 16 of 35 |
+| Verified with FileMaker Pro 26 | 18 of 35 |
 
 The details, area by area, are in [docs/STATUS.md](docs/STATUS.md).
 
@@ -28,7 +38,7 @@ The details, area by area, are in [docs/STATUS.md](docs/STATUS.md).
 | You want to… | Use |
 |---|---|
 | Open, design, browse or script a `.fmp12` file on your own computer, or in the browser | [**BaseCraft**](https://github.com/ripleyXLR8/basecraft), the desktop app |
-| Work on a file already hosted by FileMaker Server | [BaseCraft](https://github.com/ripleyXLR8/basecraft#remote-files-filemaker-server-data-api), via **File › Open Remote…** (Data API) |
+| Work on a file already hosted by FileMaker Server or basecraft-server | [BaseCraft](https://github.com/ripleyXLR8/basecraft#remote-files-filemaker-server-data-api), via **File › Open Remote…** (Data API) |
 | Share a file with several users over the network | **basecraft-server** (this project), early stage |
 
 basecraft-server reads and writes `.fmp12` files with BaseCraft's `fmp12` crate.

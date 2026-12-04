@@ -1,0 +1,583 @@
+//! The FileMaker Data API (API-01, docs/protocol/data-api.md) over the
+//! HTTPS port, in clear HTTP on 127.0.0.1: raw calls, then BaseCraft's own
+//! Data API client (`remote`, File › Open Remote) against the server.
+
+mod common;
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::Arc;
+
+use basecraft_server::hosting::Host;
+use basecraft_server::{Config, http, tls};
+use fmp12::schema::DataType;
+use fmp12::schema_edit::{Editor, FieldSpec};
+use fmp12::scripts::{Calc, Script, Step, StepParams, id};
+use fmp12::security::{self, Account, Security};
+use serde_json::{Value as Json, json};
+
+fn ok<T, E: std::fmt::Debug>(r: Result<T, E>) -> T {
+    r.unwrap_or_else(|e| panic!("{e:?}"))
+}
+
+/// The common test file plus Age (number) and Photo (container) fields,
+/// every field on the Contacts layout, script Echo, `fmrest` for the full
+/// access set and an account `api` / test123 in it.
+fn fixture(tag: &str) -> (std::path::PathBuf, Arc<Host>) {
+    let (dir, fx) = common::build(tag);
+    let path = dir.join("Test.fmp12");
+    let file = ok(fmp12::File::open(&path));
+    let mut ed = ok(Editor::open(&file));
+    ok(ed.add_field(fx.table, &FieldSpec::new("Age", DataType::Number)));
+    ok(ed.add_field(fx.table, &FieldSpec::new("Photo", DataType::Container)));
+    let file = ok(fmp12::File::from_bytes(ok(ed.finish())));
+
+    let tables = ok(fmp12::schema::tables(&file));
+    let t = tables
+        .iter()
+        .find(|t| t.name == "Contacts")
+        .unwrap_or_else(|| panic!("no table"));
+    let mut ls = ok(fmp12::layouts::layouts(&file));
+    let l = ls
+        .iter_mut()
+        .find(|l| l.name == "Contacts")
+        .unwrap_or_else(|| panic!("no layout"));
+    let body = l
+        .parts
+        .iter()
+        .find(|p| p.kind == 4)
+        .cloned()
+        .unwrap_or_else(|| panic!("no body"));
+    let first = l.objects.iter().map(|o| o.id).max().unwrap_or(0) + 1;
+    for (i, (oid, fid)) in (first..).zip(t.fields.keys()).enumerate() {
+        let x = 10.0 + 114.0 * i as f64;
+        l.objects.push(fmp12::layouts::LayoutObject {
+            id: oid,
+            kind: 1,
+            bounds: fmp12::layouts::Bounds {
+                top: body.top + 4.0,
+                left: x,
+                bottom: body.top + 24.0,
+                right: x + 110.0,
+            },
+            field: Some((l.table_occurrence, *fid as u64, 1)),
+            ..Default::default()
+        });
+        l.width = l.width.max(x + 120.0);
+    }
+    let file = ok(fmp12::File::from_bytes(ok(fmp12::save::save_layouts(
+        &file, &ls,
+    ))));
+
+    let names = ok(fmp12::calc::FileNames::load(&file));
+    let calc = ok(fmp12::calc::compile(
+        "\"echo:\" & Get ( ScriptParameter )",
+        0,
+        &names,
+    ))
+    .tokens;
+    let mut exit = Step::new(id::EXIT_SCRIPT);
+    exit.params = StepParams::ExitScript(Some(Calc(calc)));
+    let mut list = ok(fmp12::scripts::scripts(&file));
+    list.push(Script {
+        id: list.iter().map(|s| s.id).max().unwrap_or(0) + 1,
+        name: "Echo".into(),
+        options: 8,
+        steps: vec![exit],
+    });
+    let file = ok(fmp12::File::from_bytes(ok(
+        fmp12::scripts_save::save_scripts(&file, &list),
+    )));
+
+    let sec = ok(Security::load(&file));
+    let admin = ok(sec.login("Admin", "test123"));
+    let full = admin.privileges().id;
+    let mut new = sec.clone();
+    new.add_account(Account::new("api", "test123", full));
+    for x in new.extended.iter_mut().filter(|x| x.keyword == "fmrest") {
+        x.sets.insert(full);
+    }
+    ok(std::fs::write(
+        &path,
+        ok(security::save(&file, &admin, &new)),
+    ));
+    let host = ok(Host::open_dir(&dir, || 0x1234_5678));
+    (dir, Arc::new(host))
+}
+
+/// Serves the HTTPS port on 127.0.0.1 (clear HTTP is answered too).
+fn serve(host: Arc<Host>, max_body: u64) -> (SocketAddr, Arc<Config>) {
+    let l = ok(TcpListener::bind("127.0.0.1:0"));
+    let addr = ok(l.local_addr());
+    let (cert, _) = ok(tls::self_signed(vec!["localhost".into()]));
+    let mut config = Config::new("test".into(), host);
+    config.max_body = max_body;
+    let config = Arc::new(config);
+    let c = config.clone();
+    std::thread::spawn(move || http::serve(l, Arc::new(cert), c));
+    (addr, config)
+}
+
+struct Http {
+    addr: SocketAddr,
+}
+
+impl Http {
+    /// Status, headers and body of one request.
+    fn raw(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, String)],
+        body: &[u8],
+    ) -> (u16, String, Vec<u8>) {
+        let mut s = ok(TcpStream::connect(self.addr));
+        let mut head = format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n",
+            body.len()
+        );
+        for (k, v) in headers {
+            head.push_str(&format!("{k}: {v}\r\n"));
+        }
+        head.push_str("\r\n");
+        ok(s.write_all(head.as_bytes()));
+        ok(s.write_all(body));
+        let mut r = BufReader::new(s);
+        let mut status = String::new();
+        ok(r.read_line(&mut status));
+        let code = status
+            .split(' ')
+            .nth(1)
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0);
+        let (mut len, mut hs) = (0usize, String::new());
+        loop {
+            let mut h = String::new();
+            ok(r.read_line(&mut h));
+            if h.trim().is_empty() {
+                break;
+            }
+            if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                len = v.trim().parse().unwrap_or(0);
+            }
+            hs.push_str(&h);
+        }
+        let mut out = vec![0; len];
+        ok(r.read_exact(&mut out));
+        (code, hs, out)
+    }
+
+    fn json(&self, method: &str, path: &str, auth: &str, body: Option<Json>) -> (u16, Json) {
+        let mut h = vec![("Authorization", auth.to_string())];
+        let b = body.map(|b| b.to_string()).unwrap_or_default();
+        if !b.is_empty() {
+            h.push(("Content-Type", "application/json".into()));
+        }
+        let (code, _, out) = self.raw(method, path, &h, b.as_bytes());
+        (code, ok(serde_json::from_slice(&out)))
+    }
+}
+
+fn code(j: &Json) -> &str {
+    j["messages"][0]["code"].as_str().unwrap_or("?")
+}
+
+const BASIC_API: &str = "Basic YXBpOnRlc3QxMjM="; // api:test123
+const DB: &str = "/fmi/data/vLatest/databases/Test";
+
+#[test]
+fn sessions_records_finds_scripts() {
+    let (dir, host) = fixture("dataapi");
+    let (addr, config) = serve(host.clone(), 1 << 20);
+    let h = Http { addr };
+
+    // Log in: wrong password, an account whose set lacks fmrest, no file.
+    let (s, j) = h.json(
+        "POST",
+        &format!("{DB}/sessions"),
+        "Basic YXBpOndyb25n",
+        Some(json!({})),
+    );
+    assert_eq!((s, code(&j)), (401, "212"), "{j}");
+    // user:test123
+    let (s, j) = h.json(
+        "POST",
+        &format!("{DB}/sessions"),
+        "Basic dXNlcjp0ZXN0MTIz",
+        Some(json!({})),
+    );
+    assert_eq!((s, code(&j)), (401, "9"), "{j}");
+    let (s, j) = h.json(
+        "POST",
+        "/fmi/data/v1/databases/Nope/sessions",
+        BASIC_API,
+        Some(json!({})),
+    );
+    assert_eq!((s, code(&j)), (401, "802"), "{j}");
+
+    let (_, hs, out) = h.raw(
+        "POST",
+        &format!("{DB}/sessions"),
+        &[
+            ("Authorization", BASIC_API.into()),
+            ("Content-Type", "application/json".into()),
+        ],
+        b"{}",
+    );
+    let j: Json = ok(serde_json::from_slice(&out));
+    assert_eq!(code(&j), "0");
+    let token = j["response"]["token"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert_eq!(token.len(), 64);
+    assert!(
+        hs.contains(&format!("X-FM-Data-Access-Token: {token}")),
+        "{hs}"
+    );
+    let auth = format!("Bearer {token}");
+
+    // A bad token, and the product and database lists.
+    let (s, j) = h.json("GET", &format!("{DB}/layouts"), "Bearer nope", None);
+    assert_eq!((s, code(&j)), (401, "952"));
+    let (_, j) = h.json("GET", "/fmi/data/vLatest/productInfo", "", None);
+    assert_eq!(j["response"]["productInfo"]["dateFormat"], "MM/dd/yyyy");
+    let (_, j) = h.json("GET", "/fmi/data/vLatest/databases", BASIC_API, None);
+    assert_eq!(j["response"]["databases"], json!([{"name": "Test"}]));
+    let (_, j) = h.json("GET", "/fmi/data/vLatest/validateSession", &auth, None);
+    assert_eq!(code(&j), "0");
+
+    // Layouts, scripts, metadata.
+    let (_, j) = h.json("GET", &format!("{DB}/layouts"), &auth, None);
+    assert_eq!(j["response"]["layouts"][0]["name"], "Contacts", "{j}");
+    let (_, j) = h.json("GET", &format!("{DB}/scripts"), &auth, None);
+    assert_eq!(
+        j["response"]["scripts"],
+        json!([{"name": "Echo", "isFolder": false}])
+    );
+    let (_, j) = h.json("GET", &format!("{DB}/layouts/Contacts"), &auth, None);
+    let meta = &j["response"]["fieldMetaData"];
+    let names: Vec<&str> = meta
+        .as_array()
+        .map(|a| a.iter().filter_map(|f| f["name"].as_str()).collect())
+        .unwrap_or_default();
+    assert_eq!(names, ["Id", "Name", "City", "Age", "Photo"], "{j}");
+    assert_eq!(meta[3]["result"], "number");
+    assert_eq!(meta[4]["result"], "container");
+    assert_eq!(meta[0]["autoEnter"], true);
+    let (s, j) = h.json("GET", &format!("{DB}/layouts/Nope"), &auth, None);
+    assert_eq!((s, code(&j)), (500, "105"));
+
+    // Records: range and sort.
+    let path = format!("{DB}/layouts/Contacts/records");
+    let (_, j) = h.json("GET", &path, &auth, None);
+    let info = &j["response"]["dataInfo"];
+    assert_eq!(
+        (
+            info["totalRecordCount"].as_u64(),
+            info["foundCount"].as_u64(),
+            info["returnedCount"].as_u64()
+        ),
+        (Some(3), Some(3), Some(3)),
+        "{j}"
+    );
+    assert_eq!(info["database"], "Test");
+    assert_eq!(j["response"]["data"][0]["fieldData"]["Name"], "Ada");
+    assert_eq!(j["response"]["data"][0]["fieldData"]["Id"], 1);
+    assert_eq!(j["response"]["data"][0]["recordId"], "1");
+    let sort = "%5B%7B%22fieldName%22%3A%22Name%22%2C%22sortOrder%22%3A%22descend%22%7D%5D";
+    let (_, j) = h.json(
+        "GET",
+        &format!("{path}?_offset=2&_limit=1&_sort={sort}"),
+        &auth,
+        None,
+    );
+    assert_eq!(j["response"]["data"][0]["fieldData"]["Name"], "Alan", "{j}");
+    assert_eq!(j["response"]["dataInfo"]["returnedCount"], 1);
+
+    // Create, edit with modId, a stale modId, duplicate, delete.
+    let (_, j) = h.json(
+        "POST",
+        &path,
+        &auth,
+        Some(json!({"fieldData": {"Name": "Linus", "Age": 29}, "script": "Echo", "script.param": "x"})),
+    );
+    assert_eq!(code(&j), "0", "{j}");
+    assert_eq!(j["response"]["scriptResult"], "echo:x");
+    assert_eq!(j["response"]["scriptError"], "0");
+    let id = j["response"]["recordId"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let m0 = j["response"]["modId"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let rec = format!("{path}/{id}");
+    let (_, j) = h.json(
+        "PATCH",
+        &rec,
+        &auth,
+        Some(json!({"fieldData": {"City": "Helsinki"}, "modId": m0})),
+    );
+    assert_eq!(code(&j), "0", "{j}");
+    let m1: u32 = j["response"]["modId"]
+        .as_str()
+        .and_then(|m| m.parse().ok())
+        .unwrap_or(0);
+    assert!(m1 > m0.parse().unwrap_or(99), "{m0} -> {m1}");
+    let (s, j) = h.json(
+        "PATCH",
+        &rec,
+        &auth,
+        Some(json!({"fieldData": {"City": "Stale"}, "modId": m0})),
+    );
+    assert_eq!((s, code(&j)), (500, "306"));
+    let (s, j) = h.json(
+        "PATCH",
+        &rec,
+        &auth,
+        Some(json!({"fieldData": {"Nope": "x"}})),
+    );
+    assert_eq!((s, code(&j)), (500, "102"));
+    let (_, j) = h.json("GET", &rec, &auth, None);
+    let r = &j["response"]["data"][0];
+    assert_eq!(
+        (
+            r["fieldData"]["City"].as_str(),
+            r["fieldData"]["Age"].as_u64()
+        ),
+        (Some("Helsinki"), Some(29)),
+        "{j}"
+    );
+    assert_eq!(r["fieldData"]["Id"], 4, "serial");
+    let (_, j) = h.json("POST", &rec, &auth, Some(json!({})));
+    let dup = j["response"]["recordId"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert_ne!(dup, id, "{j}");
+    let (_, j) = h.json("DELETE", &format!("{path}/{dup}"), &auth, None);
+    assert_eq!(code(&j), "0");
+    let (s, j) = h.json("GET", &format!("{path}/{dup}"), &auth, None);
+    assert_eq!((s, code(&j)), (500, "101"));
+
+    // The edit is in the file on disk.
+    let again = ok(fmp12::File::open(dir.join("Test.fmp12")));
+    let db = ok(engine::Database::load_as(&again, "Admin", "test123"));
+    let t = db.tables.iter().find(|t| t.name == "Contacts");
+    assert_eq!(t.map(|t| t.records.len()), Some(4));
+
+    // Finds: a range with an omit request, no match, sort.
+    let find = format!("{DB}/layouts/Contacts/_find");
+    let (_, j) = h.json(
+        "POST",
+        &find,
+        &auth,
+        Some(
+            json!({"query": [{"Id": "<4"}, {"Name": "==Grace", "omit": "true"}],
+                    "sort": [{"fieldName": "Name", "sortOrder": "ascend"}]}),
+        ),
+    );
+    let names: Vec<&str> = j["response"]["data"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|r| r["fieldData"]["Name"].as_str())
+                .collect()
+        })
+        .unwrap_or_default();
+    assert_eq!(names, ["Ada", "Alan"], "{j}");
+    let (s, j) = h.json(
+        "POST",
+        &find,
+        &auth,
+        Some(json!({"query": [{"Name": "Nobody"}]})),
+    );
+    assert_eq!((s, code(&j)), (500, "401"));
+    assert_eq!(j["response"]["dataInfo"]["foundCount"], 0, "{j}");
+
+    // Run a script.
+    let (_, j) = h.json(
+        "GET",
+        &format!("{DB}/layouts/Contacts/script/Echo?script.param=hi%20%C3%A9"),
+        &auth,
+        None,
+    );
+    assert_eq!(
+        (
+            j["response"]["scriptResult"].as_str(),
+            j["response"]["scriptError"].as_str()
+        ),
+        (Some("echo:hi é"), Some("0")),
+        "{j}"
+    );
+    let (s, j) = h.json(
+        "GET",
+        &format!("{DB}/layouts/Contacts/script/Nope"),
+        &auth,
+        None,
+    );
+    assert_eq!((s, code(&j)), (500, "104"));
+
+    // A record another session holds is refused with 301.
+    let key = vec![
+        fmp12::save::path_elem(t.map_or(0, |t| t.id)),
+        vec![5],
+        fmp12::save::path_elem(1),
+    ];
+    if let Ok(mut st) = host.files[0].store.lock() {
+        st.locks.insert(key.clone(), (u64::MAX, 9));
+    }
+    let (s, j) = h.json(
+        "PATCH",
+        &format!("{path}/1"),
+        &auth,
+        Some(json!({"fieldData": {"City": "Paris"}})),
+    );
+    assert_eq!((s, code(&j)), (500, "301"), "{j}");
+    if let Ok(mut st) = host.files[0].store.lock() {
+        st.locks.remove(&key);
+    }
+
+    // Container upload, then the URL in the record serves the data.
+    let boundary = "bndry";
+    let mut body = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"upload\"; filename=\"../../evil.txt\"\r\nContent-Type: text/plain\r\n\r\n"
+    )
+    .into_bytes();
+    body.extend_from_slice(b"hello container");
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    let (_, _, out) = h.raw(
+        "POST",
+        &format!("{path}/1/containers/Photo/1"),
+        &[
+            ("Authorization", auth.clone()),
+            (
+                "Content-Type",
+                format!("multipart/form-data; boundary={boundary}"),
+            ),
+        ],
+        &body,
+    );
+    let j: Json = ok(serde_json::from_slice(&out));
+    assert_eq!(code(&j), "0", "{j}");
+    let (_, j) = h.json("GET", &format!("{path}/1"), &auth, None);
+    let url = j["response"]["data"][0]["fieldData"]["Photo"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        url.starts_with("http://127.0.0.1/Streaming_SSL/MainDB/") && url.contains(".txt?"),
+        "{url}"
+    );
+    let (s, _, data) = h.raw("GET", url.trim_start_matches("http://127.0.0.1"), &[], b"");
+    assert_eq!((s, data.as_slice()), (200, &b"hello container"[..]));
+    let (s, _, _) = h.raw("GET", "/Streaming_SSL/MainDB/0123.txt", &[], b"");
+    assert_eq!(s, 404);
+
+    // Globals are refused for a field that is not global.
+    let (s, j) = h.json(
+        "PATCH",
+        &format!("{DB}/globals"),
+        &auth,
+        Some(json!({"globalFields": {"Contacts::Name": "x"}})),
+    );
+    assert_eq!((s, code(&j)), (500, "102"));
+
+    // A body above the limit is refused before it is read.
+    let mut c = ok(TcpStream::connect(addr));
+    ok(c.write_all(
+        format!(
+            "POST {path} HTTP/1.1
+Content-Length: {}
+
+",
+            (1 << 20) + 1
+        )
+        .as_bytes(),
+    ));
+    let mut status = String::new();
+    ok(BufReader::new(c).read_line(&mut status));
+    assert!(status.starts_with("HTTP/1.1 413"), "{status}");
+
+    // Log out: the token is gone.
+    let (_, j) = h.json("DELETE", &format!("{DB}/sessions/{token}"), "", None);
+    assert_eq!(code(&j), "0");
+    let (s, j) = h.json("GET", &format!("{DB}/layouts"), &auth, None);
+    assert_eq!((s, code(&j)), (401, "952"));
+    drop(config);
+}
+
+/// BaseCraft's Data API client (File › Open Remote) against the server.
+#[test]
+fn basecraft_remote_client() {
+    use remote::{Client, FindRequest, Kind, Options, Query, Target};
+    let (_dir, host) = fixture("dataapi-remote");
+    let (addr, _config) = serve(host, 1 << 20);
+    let target = ok(Target::parse(&format!(
+        "http://127.0.0.1:{}/Test",
+        addr.port()
+    )));
+    let o = Options::default();
+    let wrong = Client::login(&target, "api", "wrong", o)
+        .err()
+        .map(|e| e.kind());
+    assert_eq!(wrong, Some(Kind::Login));
+    let dbs = ok(remote::databases(&target.host, "api", "test123", o));
+    assert_eq!(dbs, ["Test"]);
+    let c = ok(Client::login(&target, "api", "test123", o));
+    assert_eq!(ok(c.layouts()), ["Contacts"]);
+    assert_eq!(ok(c.scripts()), ["Echo"]);
+    let meta = ok(c.layout("Contacts"));
+    assert_eq!(meta.fields.len(), 5);
+    let page = ok(c.records(
+        "Contacts",
+        &Query {
+            sort: vec![("Name".into(), true)],
+            ..Default::default()
+        },
+    ));
+    assert_eq!(page.records[0].fields["Name"], "Grace");
+    let found = ok(c.find(
+        "Contacts",
+        &[FindRequest {
+            criteria: vec![("City".into(), "London".into())],
+            omit: false,
+        }],
+        &Query::default(),
+    ));
+    assert_eq!(found.records.len(), 1);
+    let none = ok(c.find(
+        "Contacts",
+        &[FindRequest {
+            criteria: vec![("City".into(), "Nowhere".into())],
+            omit: false,
+        }],
+        &Query::default(),
+    ));
+    assert!(none.records.is_empty());
+    let (id, m0) = ok(c.create("Contacts", &[("Name".into(), "Remote".into())]));
+    let m1 = ok(c.edit("Contacts", id, &[("City".into(), "Here".into())], Some(m0)));
+    assert!(m1 > m0);
+    let stale = c.edit("Contacts", id, &[("City".into(), "X".into())], Some(m0));
+    assert_eq!(stale.err().and_then(|e| e.code()), Some(306));
+    let m2 = ok(c.upload("Contacts", id, "Photo", 1, "p.png", b"\x89PNG data"));
+    assert!(m2 > m1);
+    let r = ok(c.record("Contacts", id));
+    assert_eq!(ok(c.container(&r.fields["Photo"])), b"\x89PNG data");
+    let run = ok(c.run_script("Contacts", "Echo", Some("hi")));
+    assert_eq!((run.error, run.result.as_deref()), (0, Some("echo:hi")));
+    ok(c.delete("Contacts", id));
+    assert_eq!(
+        c.record("Contacts", id).err().and_then(|e| e.code()),
+        Some(101)
+    );
+    // The engine view BaseCraft opens.
+    let (_remote, db) = ok(remote::source::Remote::open(c));
+    assert!(
+        db.tables
+            .iter()
+            .any(|t| t.name == "Contacts" && t.records.len() == 3)
+    );
+}

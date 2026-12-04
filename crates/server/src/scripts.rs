@@ -86,73 +86,26 @@ impl Host for ServerHost<'_> {
     }
 }
 
-/// Stored values by table id, record id.
-type Snapshot = BTreeMap<u32, BTreeMap<u32, BTreeMap<u32, String>>>;
+/// Modification count and stored values by table id, record id.
+type Snapshot = BTreeMap<u32, BTreeMap<u32, (u32, BTreeMap<u32, String>)>>;
 
 fn snapshot(db: &Database) -> Snapshot {
     db.tables
         .iter()
         .map(|t| {
-            let recs = t.records.iter().map(|r| (r.id, r.values.clone()));
+            let recs = t
+                .records
+                .iter()
+                .map(|r| (r.id, (r.modifications, r.values.clone())));
             (t.id, recs.collect())
         })
         .collect()
 }
 
-/// Runs `req` against the hosted file as `account`, then saves the records
-/// it changed. Records locked by another session (`owner` is the caller)
-/// are not overwritten: nothing is saved and the error is 301.
-// ponytail: the caller holds the store lock for the whole run, so other
-// sessions of the file wait for a long script; run on a snapshot and
-// merge if that shows.
-pub fn run(st: &mut Store, owner: u64, account: &str, password: &str, req: &Request) -> Ran {
-    let fail = |error| Ran {
-        error,
-        ..Ran::default()
-    };
-    // ponytail: the whole file is loaded per run; keep a database per
-    // file if large files run scripts often.
-    let mut db = match Database::load_as(&st.file, account, password) {
-        Ok(db) => db,
-        Err(e) => {
-            eprintln!("  server script: file not loaded: {e}");
-            return fail(UNAVAILABLE);
-        }
-    };
-    let mut eng = match script::Engine::load(&st.file) {
-        Ok(e) => e,
-        Err(e) => {
-            eprintln!("  server script: scripts not read: {e}");
-            return fail(UNAVAILABLE);
-        }
-    };
-    for s in eng.scripts.iter_mut().flat_map(|s| s.steps.iter_mut()) {
-        if NOT_ON_SERVER.contains(&s.id) {
-            // The engine matches some steps by their parameters alone.
-            s.id = SKIPPED;
-            s.params = fmp12::scripts::StepParams::Other;
-        }
-    }
-    // ponytail: the session starts on the first layout of a table, not on
-    // the file's "Switch to layout" open option.
-    let layout = db
-        .layouts
-        .iter()
-        .find(|l| l.table_occurrence != 0)
-        .map_or(0, |l| l.id);
-    let before = snapshot(&db);
-    let mut host = ServerHost {
-        window: Window::new(&db, layout),
-        db: &mut db,
-    };
-    let out = eng.perform(&mut host, req.script, Some(Value::text(&req.parameter)));
-    let mut ran = Ran {
-        result: out.result.to_text(),
-        error: out.last_error,
-        changes: Vec::new(),
-    };
-    let after = snapshot(&db);
-    for (t, recs) in &after {
+/// The record notifications between two snapshots: code and `[T].[5].[R]`.
+fn changes(before: &Snapshot, after: &Snapshot) -> Vec<(u32, Key)> {
+    let mut out = Vec::new();
+    for (t, recs) in after {
         let old = before.get(t);
         for (r, v) in recs {
             let code = match old.and_then(|o| o.get(r)) {
@@ -160,38 +113,138 @@ pub fn run(st: &mut Store, owner: u64, account: &str, password: &str, req: &Requ
                 Some(o) if o != v => notify::RECORD_EDIT,
                 Some(_) => continue,
             };
-            ran.changes.push((code, record_key(*t, *r)));
+            out.push((code, record_key(*t, *r)));
         }
         for r in old.into_iter().flat_map(|o| o.keys()) {
             if !recs.contains_key(r) {
-                ran.changes
-                    .push((notify::RECORD_DELETE, record_key(*t, *r)));
+                out.push((notify::RECORD_DELETE, record_key(*t, *r)));
             }
         }
     }
-    if ran.changes.is_empty() {
-        return ran;
+    out
+}
+
+/// How the save after [`transact`] went.
+#[derive(Debug, Default)]
+pub struct Saved {
+    /// Notifications of the records saved: code and `[T].[5].[R]`.
+    pub changes: Vec<(u32, Key)>,
+    /// 0, or why nothing was saved: 301 when a changed record is locked
+    /// by another session, 3 when the file could not be written.
+    pub error: u32,
+}
+
+/// Loads the hosted file as `account`, runs `f` on it, then saves the
+/// records it changed, unless one of them is locked by a session other
+/// than `owner`. `Err` when the file does not load (3) or `f` fails
+/// (nothing is saved).
+// ponytail: the caller holds the store lock and the whole file is
+// loaded per call; keep a database per file if large files show it.
+pub fn transact<T>(
+    st: &mut Store,
+    owner: u64,
+    account: &str,
+    password: &str,
+    f: impl FnOnce(&mut Database, &fmp12::File) -> Result<T, u32>,
+) -> Result<(T, Saved), u32> {
+    let mut db = Database::load_as(&st.file, account, password).map_err(|e| {
+        eprintln!("  file not loaded for {account:?}: {e}");
+        UNAVAILABLE
+    })?;
+    let before = snapshot(&db);
+    let out = f(&mut db, &st.file)?;
+    let mut saved = Saved {
+        changes: changes(&before, &snapshot(&db)),
+        error: 0,
+    };
+    if saved.changes.is_empty() {
+        return Ok((out, saved));
     }
-    if ran
+    if saved
         .changes
         .iter()
         .any(|(_, k)| st.locks.get(k).is_some_and(|(o, _)| *o != owner))
     {
-        eprintln!("  server script: a changed record is in use, nothing saved");
-        ran.changes.clear();
-        ran.error = RECORD_IN_USE;
-        return ran;
+        eprintln!("  a changed record is in use, nothing saved");
+        saved.changes.clear();
+        saved.error = RECORD_IN_USE;
+        return Ok((out, saved));
     }
-    let saved = db
+    let written = db
         .save(&st.file)
         .map_err(|e| e.to_string())
         .and_then(|b| st.replace(b));
-    if let Err(e) = saved {
-        eprintln!("  server script: changes not saved: {e}");
-        ran.changes.clear();
-        ran.error = UNAVAILABLE;
+    if let Err(e) = written {
+        eprintln!("  changes not saved: {e}");
+        saved.changes.clear();
+        saved.error = UNAVAILABLE;
     }
-    ran
+    Ok((out, saved))
+}
+
+/// The file's scripts for the host: steps FileMaker Server does not run
+/// return 3.
+pub fn engine(file: &fmp12::File) -> Result<script::Engine, u32> {
+    let mut eng = script::Engine::load(file).map_err(|e| {
+        eprintln!("  server script: scripts not read: {e}");
+        UNAVAILABLE
+    })?;
+    for s in eng.scripts.iter_mut().flat_map(|s| s.steps.iter_mut()) {
+        if NOT_ON_SERVER.contains(&s.id) {
+            // The engine matches some steps by their parameters alone.
+            s.id = SKIPPED;
+            s.params = fmp12::scripts::StepParams::Other;
+        }
+    }
+    Ok(eng)
+}
+
+/// The first layout of a table, where a server session starts.
+// ponytail: not the file's "Switch to layout" open option.
+pub fn first_layout(db: &Database) -> u32 {
+    db.layouts
+        .iter()
+        .find(|l| l.table_occurrence != 0)
+        .map_or(0, |l| l.id)
+}
+
+/// Runs script `id` in `window`; the outcome and the window at its end.
+pub fn perform(
+    db: &mut Database,
+    eng: &mut script::Engine,
+    window: Window,
+    id: u32,
+    parameter: &str,
+) -> (script::Outcome, Window) {
+    let mut host = ServerHost { db, window };
+    let out = eng.perform(&mut host, id, Some(Value::text(parameter)));
+    (out, host.window)
+}
+
+/// Runs `req` against the hosted file as `account`, then saves the records
+/// it changed. Records locked by another session (`owner` is the caller)
+/// are not overwritten: nothing is saved and the error is 301.
+pub fn run(st: &mut Store, owner: u64, account: &str, password: &str, req: &Request) -> Ran {
+    let r = transact(st, owner, account, password, |db, file| {
+        let mut eng = engine(file)?;
+        let window = Window::new(db, first_layout(db));
+        Ok(perform(db, &mut eng, window, req.script, &req.parameter).0)
+    });
+    match r {
+        Ok((out, saved)) => Ran {
+            result: out.result.to_text(),
+            error: if saved.error != 0 {
+                saved.error
+            } else {
+                out.last_error
+            },
+            changes: saved.changes,
+        },
+        Err(error) => Ran {
+            error,
+            ..Ran::default()
+        },
+    }
 }
 
 fn record_key(table: u32, record: u32) -> Key {

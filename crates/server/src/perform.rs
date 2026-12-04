@@ -63,10 +63,15 @@ struct Open {
 
 static OWNERS: AtomicU64 = AtomicU64::new(1);
 
+/// A new lock owner, as each session has (Data API sessions too).
+pub fn new_owner() -> u64 {
+    OWNERS.fetch_add(1, Ordering::Relaxed)
+}
+
 impl Session {
     pub fn new(salt: [u8; 16]) -> Self {
         Session {
-            owner: OWNERS.fetch_add(1, Ordering::Relaxed),
+            owner: new_owner(),
             salt,
             outbox: Arc::default(),
             back: Vec::new(),

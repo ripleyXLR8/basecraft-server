@@ -1,17 +1,19 @@
-//! The host's HTTPS port (docs/protocol/containers.md §6): FileMaker Pro
-//! uploads container data larger than about 1 MB there, then names the
-//! uploaded file in `UPLOAD_BINARY`. Only the three requests it sends are
-//! served: the list of database folders, the upload folders of a file, and
-//! the upload itself.
+//! The host's HTTPS port. FileMaker Pro uploads container data larger
+//! than about 1 MB there (docs/protocol/containers.md §6), then names the
+//! uploaded file in `UPLOAD_BINARY`: the list of database folders, the
+//! upload folders of a file, and the upload itself. The FileMaker Data API
+//! (`/fmi/data/…`, dataapi.rs) and the container URLs it hands out
+//! (`/Streaming_SSL/…`) are served here too. Request bodies above
+//! `Config::max_body` are refused with 413.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::Config;
 use crate::containers::safe_join;
 use crate::tls::Link;
+use crate::{Config, dataapi};
 
 /// Folder of uploads under the database folder, as FileMaker Server names
 /// it; its URI is `MainDB/UploadTemp_FMS/<session key>/…`.
@@ -99,6 +101,36 @@ fn respond(w: &mut impl Write, status: &str, result: i32, body: &str) -> io::Res
     )
 }
 
+fn status_text(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        404 => "Not Found",
+        411 => "Length Required",
+        413 => "Payload Too Large",
+        _ => "Internal Server Error",
+    }
+}
+
+fn send(w: &mut impl Write, r: &dataapi::Reply, close: bool) -> io::Result<()> {
+    let mut head = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: {}\r\n",
+        r.status,
+        status_text(r.status),
+        r.content_type,
+        r.body.len(),
+        if close { "close" } else { "keep-alive" }
+    );
+    for (k, v) in &r.headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str("\r\n");
+    w.write_all(head.as_bytes())?;
+    w.write_all(&r.body)?;
+    w.flush()
+}
+
 fn connection(link: &Link, config: &Config) -> io::Result<()> {
     let mut r = BufReader::new(link);
     let mut w = link;
@@ -107,6 +139,59 @@ fn connection(link: &Link, config: &Config) -> io::Result<()> {
             .header("Content-Length")
             .and_then(|v| v.parse().ok())
             .unwrap_or(0);
+        let refuse = |status: u16| dataapi::Reply {
+            status,
+            content_type: "text/plain",
+            headers: Vec::new(),
+            body: status_text(status).as_bytes().to_vec(),
+        };
+        // ponytail: chunked bodies are refused; every client seen sends a length.
+        if req
+            .header("Transfer-Encoding")
+            .is_some_and(|v| !v.eq_ignore_ascii_case("identity"))
+        {
+            eprintln!(
+                "https {} {}: chunked body refused",
+                req.method,
+                dataapi::loggable(&req.path)
+            );
+            return send(&mut w, &refuse(411), true);
+        }
+        if len > config.max_body {
+            eprintln!(
+                "https {} {}: body of {len} octets refused",
+                req.method,
+                dataapi::loggable(&req.path)
+            );
+            return send(&mut w, &refuse(413), true);
+        }
+        if req.path.starts_with("/fmi/") || req.path.starts_with("/Streaming") {
+            if req
+                .header("Expect")
+                .is_some_and(|v| v.eq_ignore_ascii_case("100-continue"))
+            {
+                w.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
+            }
+            let mut body = Vec::new();
+            (&mut r).take(len).read_to_end(&mut body)?;
+            eprintln!("https {} {}", req.method, dataapi::loggable(&req.path));
+            let reply = if req.path.starts_with("/fmi/") {
+                dataapi::handle(
+                    config,
+                    &dataapi::Req {
+                        method: &req.method,
+                        target: &req.path,
+                        headers: &req.headers,
+                        body: &body,
+                        tls: link.is_tls(),
+                    },
+                )
+            } else {
+                dataapi::stream(config, &req.path)
+            };
+            send(&mut w, &reply, false)?;
+            continue;
+        }
         let key = req.header("X-FMS-Session-Key").unwrap_or_default();
         // The session key is the connection id (high 32 bits) and the
         // header session id: only live sessions may use this port.

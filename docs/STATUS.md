@@ -7,13 +7,13 @@ Last updated: 2026-12-04.
 | Measure | Count |
 |---|---|
 | Documented | 21 of 35 milestones |
-| Implemented | 15 of 35 |
-| Verified with FileMaker Pro 26 | 17 of 35 |
+| Implemented | 16 of 35 |
+| Verified with FileMaker Pro 26 | 18 of 35 |
 
 ```
 Documented   ▓▓▓▓▓▓▓▓▓▓▓▓░░░░░░░░  21/35
-Implemented  ▓▓▓▓▓▓▓▓▓░░░░░░░░░░░  15/35
-Verified     ▓▓▓▓▓▓▓▓▓▓░░░░░░░░░░  17/35
+Implemented  ▓▓▓▓▓▓▓▓▓░░░░░░░░░░░  16/35
+Verified     ▓▓▓▓▓▓▓▓▓▓░░░░░░░░░░  18/35
 ```
 
 ## What each column means
@@ -63,7 +63,7 @@ Protocol documentation, in our own words: [docs/protocol/](protocol/).
 
 | Milestone | Prio | Documented | Code | Tests | FileMaker Pro |
 |---|---|---|---|---|---|
-| API-01 Data API (`/fmi/data`) | 2 | ✅ public doc | ⬜ | — | ⬜ |
+| API-01 Data API (`/fmi/data`) | 2 | ✅ public doc + capture ([data-api.md](protocol/data-api.md)); not yet compared call by call with FileMaker Server 26 | ✅ sessions (Basic login with `fmrest`, bearer tokens, 15-minute expiry), product info, databases, layouts, scripts, metadata, records, finds, create, edit with `modId`, duplicate, delete, globals, the three script slots, run script, container uploads and URLs; body limit `--max-body-mb`. Not yet: `portalData` writes, related `fieldData`, `dateformats` 1 and 2, folders | 4 | ✅ a record edited through the Data API shows at once in FileMaker Pro 26; an edit of a record FileMaker Pro has open gets 301 |
 | API-02 OData v4 | 3 | ⬜ | ⬜ | — | ⬜ |
 | API-03 Admin API v2 (`/fmi/admin/api/v2`) | 3 | ✅ public doc | ⬜ | — | ⬜ |
 
@@ -114,4 +114,5 @@ Protocol documentation, in our own words: [docs/protocol/](protocol/).
 | 2026-12-04 | Summaries, sort and Perform Script on Server (NET-13, [find.md](protocol/find.md) §6–7, [commands.md](protocol/commands.md)): captured on a 3 000-record table, a sort is done by the client after one `DOWNLOAD_LIST` of the found set, and so are sub-summaries, running totals and `GetSummary` on a sorted set; while the found set is unsorted the client asks the host for each summary field with a `QUERY` summary step. basecraft-server answers total, count, average, minimum, maximum, standard deviation, fraction of total and running totals over all records or a found set, digit for digit like FileMaker Server (35 more captured programs replayed, 122 in all). Perform Script on Server (`0x1E`) gets error 3: FileMaker Pro 26's script carries on with `Get ( LastError )` = 3. Checked with FileMaker Pro 26 on basecraft-server: the same summary values as on FileMaker Server, sort and `GetSummary` by region. |
 | 2026-12-04 | Value lists (NET-13, [find.md](protocol/find.md) §8, [commands.md](protocol/commands.md)): captured on lists fed by one field, two fields, the second only, sorted by the second, related values only, numbers, dates, multi-line text and 4 000 values, shown as pop-up menus, drop-down lists, checkboxes and radio buttons and read by `ValueListItems`. The client asks the host with a `QUERY` value-list step (opcode `13`): one row per index key with its first record's texts, long lists in 1000-octet parts. Related values come from a join step and custom values from the schema, both without the host's help. basecraft-server answers the 22 programs of the session octet for octet like FileMaker Server (144 in all); FileMaker Pro 26 shows the same lists on basecraft-server as on FileMaker Server. |
 | 2026-12-04 | Containers (NET-12, [containers.md](protocol/containers.md)): captured inserting, exporting and replacing pictures, PDF and other files from 1 KB to 12 MB. Files above about 1 MB go to the host's HTTPS port first (`GET /fmws` file list, upload folders, `PUT` of the file, keyed by the connection and session ids), then a short `UPLOAD_BINARY` names the upload; reading back uses `DOWNLOAD_WITH_LOCK` pieces of about 1 MB on port 5003. basecraft-server now serves that HTTPS port, reads the `UPLOAD_BINARY` stack as captured (16 octets on top, not 14), counts a container field's change in a commit, and sends long downloads in pieces FileMaker Pro accepts. Checked with FileMaker Pro 26 on basecraft-server: a picture shows, five files export byte-identical (up to 12 MB), replace and record delete persist after closing and reopening. Also: a request for a live session on an extra TCP connection is now served with that session ([find.md](protocol/find.md) §8). |
+| 2026-12-04 | Data API (API-01, [data-api.md](protocol/data-api.md)): `/fmi/data/v1`, `v2` and `vLatest` on the HTTPS port, from the public Claris documentation and recorded replies of FileMaker Server 26. Log in with an account whose set has `fmrest`, then layouts, scripts, metadata, records, finds, edits with `modId`, scripts before and after a request, globals and containers. Each call loads the file as its account and saves through the Perform Script on Server path: a record a FileMaker Pro client has open gets 301, and saved changes are announced to the FileMaker Pro clients. Checked with FileMaker Pro 26: an edit through the Data API shows at once in its window. BaseCraft's own Data API client (File › Open Remote) works against basecraft-server. |
 | 2026-12-04 | Perform Script on Server (HOST-04, [scripts.md](protocol/scripts.md)): captured with and without "Wait for completion", with a parameter, an `Exit Script` result, a failing find, steps FileMaker Server does not run, record changes and a four-second script. The host runs the script in a session of its own with BaseCraft's script engine (pinned to its current main), saves the records it changed and announces them; the caller gets the result and the server error in the reply, the changes and an end-of-script message `0x2000` in the back channel, or as a `Notify` when it does not wait. Checked with FileMaker Pro 26: the same `Get ( ScriptResult )`, `Get ( LastError )`, records and timings as on FileMaker Server. |

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use basecraft_server::{Config, hosting, random_u64, serve, tls};
 
-const USAGE: &str = "usage: basecraft-server [--port N] [--bind IP] [--name NAME] [--databases DIR]                      [--tls-cert PEM --tls-key PEM | --tls-self-signed] [--https-port N]";
+const USAGE: &str = "usage: basecraft-server [--port N] [--bind IP] [--name NAME] [--databases DIR]                      [--tls-cert PEM --tls-key PEM | --tls-self-signed] [--https-port N] [--max-body-mb N]";
 
 fn main() -> ExitCode {
     // ponytail: IPv4 only by default (NET-01 B-1 wants IPv4 and IPv6); use --bind :: for IPv6.
@@ -20,6 +20,7 @@ fn main() -> ExitCode {
     let mut cert: Option<PathBuf> = None;
     let mut key: Option<PathBuf> = None;
     let mut self_signed = false;
+    let mut max_body = basecraft_server::DEFAULT_MAX_BODY;
 
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -31,6 +32,7 @@ fn main() -> ExitCode {
         let ok = match (a.as_str(), v) {
             ("--port", Some(v)) => v.parse().map(|p| port = p).is_ok(),
             ("--https-port", Some(v)) => v.parse().map(|p| https_port = p).is_ok(),
+            ("--max-body-mb", Some(v)) => v.parse::<u64>().map(|m| max_body = m << 20).is_ok(),
             ("--bind", Some(v)) => v.parse().map(|b| bind = b).is_ok(),
             ("--name", Some(v)) => {
                 name = v;
@@ -133,12 +135,13 @@ fn main() -> ExitCode {
     let mut config = Config::new(name, Arc::new(host));
     config.tls = tls;
     config.https_port = https_port;
+    config.max_body = max_body;
     let config = Arc::new(config);
     if let Some(cert) = https {
         let addr = SocketAddr::new(bind, https_port);
         match TcpListener::bind(addr) {
             Ok(l) => {
-                eprintln!("HTTPS (container uploads) on {addr}");
+                eprintln!("HTTPS (Data API, container uploads) on {addr}");
                 let c = config.clone();
                 std::thread::spawn(move || basecraft_server::http::serve(l, cert, c));
             }

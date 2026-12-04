@@ -7,6 +7,7 @@ These pages describe the protocol that FileMaker Pro 26 uses to work with a file
 | [interfaces.md](interfaces.md) | the remote interface, the marshalling of each operation, the command frame inside `Perform`, the opcode table |
 | [architecture.md](architecture.md) | server processes and ports, what data travels, sessions, locking, notifications |
 | [commands.md](commands.md) | per-opcode argument stacks and replies seen in a live session, and the order of commands for open → edit → commit |
+| [data-api.md](data-api.md) | the FileMaker Data API on the HTTPS port: URLs, sessions, records, finds, scripts, containers, errors |
 | [scripts.md](scripts.md) | Perform Script on Server: request, reply, back-channel messages, what the client gets |
 | [notifications.md](notifications.md) | two clients: record in use, change notifications, resumption after a lost connection |
 | [schema.md](schema.md) | schema edits: uploads, `UPDATE_TABLE`, structure steps of `QUERY`, cache checks, what the host changes itself |

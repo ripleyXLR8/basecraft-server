@@ -146,8 +146,10 @@ dependencies = [
  "fmstore",
  "hmac",
  "rcgen",
+ "remote",
  "rustls",
  "script",
+ "serde_json",
  "sha1",
 ]
 
