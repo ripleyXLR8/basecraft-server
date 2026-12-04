@@ -7,12 +7,12 @@ Last updated: 2026-12-04.
 | Measure | Count |
 |---|---|
 | Documented | 24 of 35 milestones |
-| Implemented | 19 of 35 |
+| Implemented | 20 of 35 |
 | Verified with FileMaker Pro 26 | 19 of 35 |
 
 ```
 Documented   ▓▓▓▓▓▓▓▓▓▓▓▓▓▓░░░░░░  24/35
-Implemented  ▓▓▓▓▓▓▓▓▓▓▓░░░░░░░░░  19/35
+Implemented  ▓▓▓▓▓▓▓▓▓▓▓░░░░░░░░░  20/35
 Verified     ▓▓▓▓▓▓▓▓▓▓▓░░░░░░░░░  19/35
 ```
 
@@ -65,7 +65,7 @@ Protocol documentation, in our own words: [docs/protocol/](protocol/).
 |---|---|---|---|---|---|
 | API-01 Data API (`/fmi/data`) | 2 | ✅ public doc + capture ([data-api.md](protocol/data-api.md)); not yet compared call by call with FileMaker Server 26 | ✅ sessions (Basic login with `fmrest`, bearer tokens, 15-minute expiry), product info, databases, layouts, scripts, metadata, records, finds, create, edit with `modId`, duplicate, delete, globals, the three script slots, run script, container uploads and URLs; body limit `--max-body-mb`. Not yet: `portalData` writes, related `fieldData`, `dateformats` 1 and 2, folders | 4 | ✅ a record edited through the Data API shows at once in FileMaker Pro 26; an edit of a record FileMaker Pro has open gets 301 |
 | API-02 OData v4 | 3 | ⬜ | ⬜ | — | ⬜ |
-| API-03 Admin API v2 (`/fmi/admin/api/v2`) | 3 | ✅ public doc | ⬜ | — | ⬜ |
+| API-03 Admin API v2 (`/fmi/admin/api/v2`) | 3 | ✅ public doc ([admin-api.md](admin/admin-api.md)); error codes and several field names to verify against FileMaker Server 26 | ✅ login and logout (bearer tokens, 15-minute expiry), server metadata and status (stop, start), general and security settings (read only), databases (list, open, close, pause, resume, flush, close or act on all, removal into `Removed_by_admin`), clients (list, disconnect with grace time), backup and script schedules through the schedule file (list, create, edit, run, delete), Data API on or off. Not yet: messages to clients, other schedule kinds, setting changes beyond the Data API switch, uploads and downloads | 7 | ⬜ |
 
 ## Administration
 
@@ -85,7 +85,7 @@ Protocol documentation, in our own words: [docs/protocol/](protocol/).
 | SEC-02 Server certificates and TLS | 2 | 🟡 public doc + capture ([tls.md](protocol/tls.md) §3) | 🚧 `--tls-cert`/`--tls-key` (PEM), `--tls-self-signed`; certificate requests, import and renewal to do | 1 | ✅ PEM certificate trusted by Windows |
 | SEC-03 External accounts (LDAP/AD, OAuth) | 4 | ⬜ | ⬜ | — | ⬜ |
 | SEC-04 Hosting encrypted files | 4 | ⬜ | ⬜ | — | ⬜ |
-| SEC-05 Administrator accounts | 3 | ⬜ | ⬜ | — | ⬜ |
+| SEC-05 Administrator accounts | 3 | 🟡 own design ([admin-api.md](admin/admin-api.md) §2.1) | 🚧 one administrator in a file (`admin-password`, `--admin`), PBKDF2-HMAC-SHA256 hash. Not yet: several administrators, roles, lock-out | 2 | — |
 
 ## Out of scope
 
@@ -120,3 +120,4 @@ Protocol documentation, in our own words: [docs/protocol/](protocol/).
 | 2026-12-04 | Backups and schedules (HOST-02, HOST-03, [admin/backups.md](admin/backups.md)), from the public Claris documentation and a running FileMaker Server's event log: a backup copies each hosted file while holding its store lock, so files stay open and no commit is half in the copy, into `<schedule>_<YYYY-MM-DD>_<HHMM>` folders of the backup folder (`_InProgress` while running), with the container folders, hard links for unchanged files, keep N, verify (reopened and checked with BaseCraft's consistency check) and clone. `basecraft-server backup` backs up a folder offline; `--backups` and the console's `backup` make an on-demand one. A JSON schedule file runs backups and scripts daily, weekly or every N minutes; a script schedule runs as an account with the server's script engine and announces its changes to the clients. Writes and deletes stay inside the backup folder. Progressive backups documented, not implemented. |
 | 2026-12-04 | Server scripts and the Data API on large files (HOST-04, API-01, [scripts.md](protocol/scripts.md) §5, [data-api.md](protocol/data-api.md) §8): the hosted file is loaded once into a database shared by server scripts and Data API calls, kept in step with every commit (records committed by FileMaker Pro clients are read again one by one), and their changes are written like a client's commit, in place. The file is no longer held while a script runs: a FileMaker Pro read during a 6-second server script waited 5 ms instead of the whole script. On a 50 000-record file (release): Data API GET record 600 → 28 ms, `_find` 780 → 190 ms, PATCH 1.2 s → 0.55 s, a server script editing one record 1.16 → 0.53 s; most of what is left is the store reading its entries again after each save, as for a client's commit (`tests/perf.rs`). A record a client committed during the run, or whose id a client was given, gets 301, and so do new records of a table whose serial number a client took during the run. |
 | 2026-12-04 | Network access (SEC-01, [admin/security.md](admin/security.md)), from the public Claris documentation and FileMaker Pro 26 sessions: IP allow and deny lists (`--allow-ip`, `--deny-ip`, IPv4 and IPv6 ranges) close refused connections at once on port 5003 and the HTTPS port, and FileMaker Pro 26 reports the file as not found; the Hosts dialog lists only the files the account can open, or all of them with `--list-all-files` (the Data API's database names follow); `--max-clients` refuses further logins with 812 ("the host's capacity has been exceeded"); `--idle-minutes` closes idle sessions of privilege sets with "Disconnect user from server when idle". [Guest] sign-in works over the network (the client sends the guest's stored name); inactive accounts get 210 and must-change ones 211. Fixed: the values of `[2]` are served before a login, so FileMaker Pro resumes a session after a lost connection instead of quitting. |
+| 2026-12-04 | Admin API (API-03, SEC-05, [admin/admin-api.md](admin/admin-api.md)), from the public Claris documentation: `/fmi/admin/api/v2` on the HTTPS port. One server administrator in a file made by `basecraft-server admin-password` (PBKDF2-HMAC-SHA256 hash, no plain password stored or logged); Basic login gives a bearer token that lapses after 15 minutes unused; plain HTTP only from the same machine. Server status (stop closes every file), databases (open, close, pause, resume; closing disconnects the file's FileMaker Pro sessions; removal moves the file into `Removed_by_admin` inside the database folder, never deletes), clients (list, disconnect: CloseConnection, the session ends and cannot resume), backup and script schedules read from and written to the schedule file, and the Data API switch. Messages to FileMaker Pro clients are not supported yet. |

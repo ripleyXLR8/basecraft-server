@@ -1,0 +1,433 @@
+//! API-03 (docs/admin/admin-api.md): the Admin API's login, refusals,
+//! server and database calls, removal, schedules and the Data API switch.
+//! Client disconnects are tested with a FileMaker Pro session in
+//! tests/hosting.rs.
+
+mod common;
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::Arc;
+use std::time::Duration;
+
+use basecraft_server::admin::Account;
+use basecraft_server::hosting::{FileState, Host};
+use basecraft_server::schedule::Scheduler;
+use basecraft_server::{Config, http, tls};
+use serde_json::{Value as Json, json};
+
+fn ok<T, E: std::fmt::Debug>(r: Result<T, E>) -> T {
+    r.unwrap_or_else(|e| panic!("{e:?}"))
+}
+
+const BASE: &str = "/fmi/admin/api/v2";
+
+/// Status and body of one clear-HTTP request from 127.0.0.1.
+fn call(addr: SocketAddr, method: &str, path: &str, auth: &str, body: Option<Json>) -> (u16, Json) {
+    let body = body.map(|b| b.to_string()).unwrap_or_default();
+    let mut s = ok(TcpStream::connect(addr));
+    let head = format!(
+        "{method} {BASE}{path} HTTP/1.1\r\nHost: x\r\nAuthorization: {auth}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    ok(s.write_all(head.as_bytes()));
+    let mut r = BufReader::new(s);
+    let mut line = String::new();
+    ok(r.read_line(&mut line));
+    let status = line
+        .split(' ')
+        .nth(1)
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(0);
+    let mut len = 0;
+    loop {
+        let mut h = String::new();
+        ok(r.read_line(&mut h));
+        if h.trim().is_empty() {
+            break;
+        }
+        if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+            len = v.trim().parse().unwrap_or(0);
+        }
+    }
+    let mut b = vec![0; len];
+    ok(r.read_exact(&mut b));
+    (status, serde_json::from_slice(&b).unwrap_or(Json::Null))
+}
+
+fn code(j: &Json) -> &str {
+    j["messages"][0]["code"].as_str().unwrap_or("?")
+}
+
+/// "Basic admin:correct horse" (base64).
+const GOOD: &str = "Basic YWRtaW46Y29ycmVjdCBob3JzZQ==";
+/// "Basic admin:wrong"
+const WRONG: &str = "Basic YWRtaW46d3Jvbmc=";
+
+struct T {
+    addr: SocketAddr,
+    config: Arc<Config>,
+    dir: std::path::PathBuf,
+}
+
+fn start(tag: &str, idle: Duration) -> T {
+    let (dir, _) = common::build(tag);
+    let host = Arc::new(ok(Host::open_dir(&dir, basecraft_server::random_u64)));
+    let acct = dir.with_extension("admin.json");
+    ok(Account::save(&acct, "admin", "correct horse", 1000));
+    let text = ok(std::fs::read_to_string(&acct));
+    assert!(!text.contains("correct horse"), "no plain password on disk");
+    let sched = dir.with_extension("schedules.json");
+    ok(std::fs::write(
+        &sched,
+        r#"{"schedules": [{"name": "Hand", "at": "01:00", "backup": {"keep": 2}}]}"#,
+    ));
+    let mut c = Config::new("test-host".into(), host.clone());
+    c.admin = Some(ok(Account::load(&acct)));
+    c.admin_api.idle = idle;
+    let backups = dir.with_extension("backups");
+    let s = Arc::new(Scheduler::new(host, Some(sched), Some(backups)));
+    s.reload();
+    c.scheduler = Some(s);
+    let config = Arc::new(c);
+    let l = ok(TcpListener::bind("127.0.0.1:0"));
+    let addr = ok(l.local_addr());
+    let (cert, _) = ok(tls::self_signed(vec!["localhost".into()]));
+    let c2 = config.clone();
+    std::thread::spawn(move || http::serve(l, Arc::new(cert), c2));
+    T { addr, config, dir }
+}
+
+fn login(t: &T) -> String {
+    let (st, j) = call(t.addr, "POST", "/user/auth", GOOD, None);
+    assert_eq!((st, code(&j)), (200, "0"), "{j}");
+    format!(
+        "Bearer {}",
+        j["response"]["token"].as_str().unwrap_or_default()
+    )
+}
+
+#[test]
+fn login_refusals_and_expiry() {
+    let t = start("api03-auth", Duration::from_millis(400));
+    // No or wrong credentials.
+    assert_eq!(call(t.addr, "POST", "/user/auth", "", None).0, 401);
+    let (st, j) = call(t.addr, "POST", "/user/auth", WRONG, None);
+    assert_eq!((st, code(&j)), (401, "212"));
+    assert_eq!(
+        call(
+            t.addr,
+            "POST",
+            "/user/auth",
+            "Basic Ym9iOmNvcnJlY3QgaG9yc2U=",
+            None
+        )
+        .0,
+        401
+    );
+    // No, bad token.
+    let (st, j) = call(t.addr, "GET", "/server/status", "", None);
+    assert_eq!((st, code(&j)), (401, "952"));
+    assert_eq!(
+        call(t.addr, "GET", "/databases", "Bearer nope", None).0,
+        401
+    );
+    // A token works, and each use keeps it alive.
+    let tok = login(&t);
+    for _ in 0..3 {
+        std::thread::sleep(Duration::from_millis(200));
+        let (st, j) = call(t.addr, "GET", "/server/status", &tok, None);
+        assert_eq!(
+            (st, j["response"]["status"].as_str()),
+            (200, Some("RUNNING"))
+        );
+    }
+    // Unused past its idle time: refused.
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(call(t.addr, "GET", "/server/status", &tok, None).0, 401);
+    // Logged out: refused.
+    let tok = login(&t);
+    let raw = tok.trim_start_matches("Bearer ");
+    assert_eq!(
+        call(t.addr, "DELETE", &format!("/user/auth/{raw}"), "", None).0,
+        200
+    );
+    assert_eq!(call(t.addr, "GET", "/server/status", &tok, None).0, 401);
+    assert_eq!(
+        call(t.addr, "DELETE", &format!("/user/auth/{raw}"), "", None).0,
+        401
+    );
+    // Licences and the rest: not supported.
+    let tok = login(&t);
+    assert_eq!(call(t.addr, "GET", "/license/info", &tok, None).0, 501);
+    let _ = std::fs::remove_dir_all(&t.dir);
+}
+
+#[test]
+fn server_and_database_calls() {
+    let t = start("api03-db", Duration::from_secs(60));
+    let tok = login(&t);
+    let (st, j) = call(t.addr, "GET", "/server/metadata", &tok, None);
+    assert_eq!(
+        (st, j["response"]["serverName"].as_str()),
+        (200, Some("test-host"))
+    );
+    let (_, j) = call(t.addr, "GET", "/server/config/general", &tok, None);
+    assert_eq!(j["response"]["useSchedules"], true);
+    assert_eq!(
+        call(t.addr, "GET", "/server/config/security", &tok, None).0,
+        200
+    );
+
+    let (_, j) = call(t.addr, "GET", "/databases", &tok, None);
+    let r = &j["response"];
+    assert_eq!(
+        (r["totalDBCount"].as_u64(), r["openDBCount"].as_u64()),
+        (Some(1), Some(1))
+    );
+    let db = &r["databases"][0];
+    assert_eq!(
+        (db["filename"].as_str(), db["status"].as_str()),
+        (Some("Test.fmp12"), Some("NORMAL"))
+    );
+    assert!(db["size"].as_u64().unwrap_or(0) > 0);
+    let id = db["id"].as_str().unwrap_or_default().to_string();
+    let f = &t.config.host.files[0];
+    let patch = |status: &str| {
+        call(
+            t.addr,
+            "PATCH",
+            &format!("/databases/{id}"),
+            &tok,
+            Some(json!({"status": status, "messageText": "bye"})),
+        )
+    };
+    assert_eq!(
+        patch("PAUSED").1["response"]["database"]["status"],
+        "PAUSED"
+    );
+    assert_eq!(f.state(), FileState::Paused);
+    assert_eq!(patch("PAUSED").0, 409);
+    assert_eq!(patch("RESUMED").0, 200);
+    assert_eq!(f.state(), FileState::Open);
+    assert_eq!(patch("FLUSHED").0, 200);
+    assert_eq!(patch("PRESNAPSHOT").0, 400);
+    assert_eq!(
+        call(
+            t.addr,
+            "PATCH",
+            "/databases/99",
+            &tok,
+            Some(json!({"status": "CLOSED"}))
+        )
+        .0,
+        404
+    );
+    // Removal needs a closed file.
+    assert_eq!(
+        call(t.addr, "DELETE", &format!("/databases/{id}"), &tok, None).0,
+        409
+    );
+    // All files: closed, then the server stopped and started again.
+    let (st, j) = call(
+        t.addr,
+        "PATCH",
+        "/databases",
+        &tok,
+        Some(json!({"status": "CLOSED"})),
+    );
+    assert_eq!(
+        (st, j["response"]["databases"][0]["status"].as_str()),
+        (200, Some("CLOSED"))
+    );
+    let (_, j) = call(
+        t.addr,
+        "PATCH",
+        "/server/status",
+        &tok,
+        Some(json!({"status": "STOPPED"})),
+    );
+    assert_eq!(j["response"]["status"], "STOPPED");
+    assert_eq!(patch("OPENED").0, 409);
+    call(
+        t.addr,
+        "PATCH",
+        "/server/status",
+        &tok,
+        Some(json!({"status": "RUNNING"})),
+    );
+    assert_eq!(f.state(), FileState::Open);
+    assert_eq!(patch("CLOSED").0, 200);
+
+    // Removed: moved into Removed_by_admin inside the database folder,
+    // then gone from the list; a second copy of the name gets a new name.
+    let (st, j) = call(t.addr, "DELETE", &format!("/databases/{id}"), &tok, None);
+    assert_eq!(
+        (st, j["response"]["database"]["filename"].as_str()),
+        (200, Some("Test.fmp12"))
+    );
+    assert!(!t.dir.join("Test.fmp12").exists());
+    assert!(t.dir.join("Removed_by_admin").join("Test.fmp12").is_file());
+    let (_, j) = call(t.addr, "GET", "/databases", &tok, None);
+    assert_eq!(j["response"]["totalDBCount"], 0);
+    assert_eq!(patch("OPENED").0, 404);
+    let _ = std::fs::remove_dir_all(&t.dir);
+}
+
+#[test]
+fn data_api_switch() {
+    let t = start("api03-fmdapi", Duration::from_secs(60));
+    let tok = login(&t);
+    let product = |addr| {
+        let mut s = ok(TcpStream::connect(addr));
+        ok(s.write_all(b"GET /fmi/data/vLatest/productInfo HTTP/1.1\r\nHost: x\r\n\r\n"));
+        let mut line = String::new();
+        ok(BufReader::new(s).read_line(&mut line));
+        line
+    };
+    assert!(product(t.addr).contains(" 200 "));
+    let (st, j) = call(
+        t.addr,
+        "PATCH",
+        "/fmdapi/config",
+        &tok,
+        Some(json!({"enabled": false})),
+    );
+    assert_eq!((st, j["response"]["enabled"].as_bool()), (200, Some(false)));
+    assert!(product(t.addr).contains(" 503 "));
+    assert_eq!(
+        call(t.addr, "GET", "/fmdapi/config", &tok, None).1["response"]["enabled"],
+        false
+    );
+    call(
+        t.addr,
+        "PATCH",
+        "/fmdapi/config",
+        &tok,
+        Some(json!({"enabled": true})),
+    );
+    assert!(product(t.addr).contains(" 200 "));
+    let _ = std::fs::remove_dir_all(&t.dir);
+}
+
+/// The schedule file stays the only store: each call reads it, each
+/// change is written to it and the scheduler reads it again.
+#[test]
+fn schedules_round_trip_through_the_file() {
+    let t = start("api03-sched", Duration::from_secs(60));
+    let file = t.dir.with_extension("schedules.json");
+    let tok = login(&t);
+    let (st, j) = call(t.addr, "GET", "/schedules", &tok, None);
+    assert_eq!(st, 200);
+    let hand = &j["response"]["schedules"][0];
+    assert_eq!(
+        (hand["name"].as_str(), hand["id"].as_u64()),
+        (Some("Hand"), Some(1))
+    );
+    assert_eq!(hand["backupType"]["maxBackups"], 2);
+
+    // A script schedule: the password goes to the file, never back out.
+    let (st, j) = call(
+        t.addr,
+        "POST",
+        "/schedules/filemakerscript",
+        &tok,
+        Some(json!({
+            "name": "Clean", "enabled": false, "startTimeStamp": "2026-12-04 02:30:00",
+            "weekly": {"daysOfTheWeek": ["MON", "WED"]},
+            "filemakerScriptType": {"resource": "Test", "fmScriptName": "Clean",
+                "fmScriptAccount": "Admin", "fmScriptPassword": "test123", "timeLimit": 5, "autoAbort": true},
+        })),
+    );
+    assert_eq!(st, 200, "{j}");
+    assert_eq!(j["response"]["schedule"]["id"], 2);
+    assert!(!j.to_string().contains("test123"));
+    let on_disk: Json = ok(serde_json::from_str(&ok(std::fs::read_to_string(&file))));
+    let s = &on_disk["schedules"][1];
+    assert_eq!(
+        (s["at"].as_str(), s["script"]["password"].as_str()),
+        (Some("02:30"), Some("test123"))
+    );
+    assert_eq!(s["days"], json!(["MON", "WED"]));
+    let loaded = |t: &T| {
+        t.config
+            .scheduler
+            .as_ref()
+            .and_then(|s| {
+                s.schedules.lock().ok().map(|l| {
+                    l.iter()
+                        .map(|s| (s.name.clone(), s.enabled))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .unwrap_or_default()
+    };
+    assert_eq!(
+        loaded(&t),
+        [("Hand".to_string(), true), ("Clean".to_string(), false)]
+    );
+
+    // A backup schedule, enabled then disabled, then run now.
+    let (st, j) = call(
+        t.addr,
+        "POST",
+        "/schedules/backup",
+        &tok,
+        Some(
+            json!({"name": "Nightly", "startTimeStamp": "2026-12-04 23:00:00", "daily": {"dailyDays": 1},
+            "backupType": {"resourceType": "ALL_DB", "maxBackups": 3}}),
+        ),
+    );
+    assert_eq!(st, 200, "{j}");
+    let (st, _) = call(
+        t.addr,
+        "PATCH",
+        "/schedules/3",
+        &tok,
+        Some(json!({"enabled": false})),
+    );
+    assert_eq!(st, 200);
+    assert_eq!(loaded(&t)[2], ("Nightly".to_string(), false));
+    let (st, _) = call(
+        t.addr,
+        "PATCH",
+        "/schedules/3",
+        &tok,
+        Some(json!({"status": "RUNNING"})),
+    );
+    assert_eq!(st, 200);
+    let backups = t.dir.with_extension("backups");
+    assert!(
+        ok(std::fs::read_dir(&backups)).count() > 0,
+        "the backup ran"
+    );
+
+    // What the scheduler would refuse is refused, and the file stays.
+    let before = ok(std::fs::read_to_string(&file));
+    let (st, _) = call(
+        t.addr,
+        "POST",
+        "/schedules/backup",
+        &tok,
+        Some(json!({"name": "../escape", "backupType": {}})),
+    );
+    assert_eq!(st, 400);
+    let (st, _) = call(
+        t.addr,
+        "PATCH",
+        "/schedules/3",
+        &tok,
+        Some(json!({"name": "Hand"})),
+    );
+    assert_eq!(st, 400);
+    assert_eq!(ok(std::fs::read_to_string(&file)), before);
+
+    // Deleted from the file.
+    assert_eq!(call(t.addr, "DELETE", "/schedules/2", &tok, None).0, 200);
+    assert_eq!(call(t.addr, "GET", "/schedules/2", &tok, None).0, 404);
+    assert!(!ok(std::fs::read_to_string(&file)).contains("Clean"));
+    assert_eq!(loaded(&t).len(), 2);
+    let _ = std::fs::remove_dir_all(&t.dir);
+    let _ = std::fs::remove_dir_all(&backups);
+    let _ = std::fs::remove_file(&file);
+}

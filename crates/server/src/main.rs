@@ -8,7 +8,8 @@ use basecraft_server::{Config, hosting, random_u64, serve, tls};
 const USAGE: &str = "usage: basecraft-server [--port N] [--bind IP] [--name NAME] [--databases DIR]                      [--tls-cert PEM --tls-key PEM | --tls-self-signed] [--https-port N] [--max-body-mb N]
                        [--backups DIR] [--schedules FILE]
                        [--allow-ip CIDR,...] [--deny-ip CIDR,...] [--max-clients N]
-                       [--idle-minutes N] [--list-all-files]
+                       [--idle-minutes N] [--list-all-files] [--admin FILE]
+       basecraft-server admin-password --user NAME --file FILE   (password read from standard input)
        basecraft-server backup --databases DIR --to DIR [--name NAME] [--keep N] [--verify] [--clone]";
 
 /// `backup`: the files of a database folder as they are on disk.
@@ -82,6 +83,52 @@ fn backup_cmd(args: impl Iterator<Item = String>) -> ExitCode {
     }
 }
 
+/// `admin-password`: writes the server administrator file (SEC-05) with
+/// a PBKDF2 hash of the password read from standard input.
+fn admin_password_cmd(args: impl Iterator<Item = String>) -> ExitCode {
+    let (mut user, mut file) = (None, None);
+    let mut args = args;
+    while let Some(a) = args.next() {
+        match (a.as_str(), args.next()) {
+            ("--user", Some(v)) => user = Some(v),
+            ("--file", Some(v)) => file = Some(PathBuf::from(v)),
+            _ => {
+                eprintln!("{USAGE}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    let (Some(user), Some(file)) = (user, file) else {
+        eprintln!("{USAGE}");
+        return ExitCode::from(2);
+    };
+    eprintln!("password for {user:?} (one line on standard input):");
+    let mut line = String::new();
+    if std::io::stdin().read_line(&mut line).is_err() {
+        return ExitCode::FAILURE;
+    }
+    let password = line.trim_end_matches(['\r', '\n']);
+    if password.len() < 8 {
+        eprintln!("the password needs at least 8 characters");
+        return ExitCode::FAILURE;
+    }
+    match basecraft_server::admin::Account::save(
+        &file,
+        &user,
+        password,
+        basecraft_server::admin::ROUNDS,
+    ) {
+        Ok(()) => {
+            eprintln!("administrator {user:?} written to {}", file.display());
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> ExitCode {
     // ponytail: IPv4 only by default (NET-01 B-1 wants IPv4 and IPv6); use --bind :: for IPv6.
     let mut bind = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
@@ -107,6 +154,11 @@ fn main() -> ExitCode {
         args.next();
         return backup_cmd(args);
     }
+    if args.peek().map(String::as_str) == Some("admin-password") {
+        args.next();
+        return admin_password_cmd(args);
+    }
+    let mut admin = None;
     while let Some(a) = args.next() {
         if a == "--tls-self-signed" {
             self_signed = true;
@@ -152,6 +204,16 @@ fn main() -> ExitCode {
                 backups = Some(v.into());
                 true
             }
+            ("--admin", Some(v)) => match basecraft_server::admin::Account::load(v.as_ref()) {
+                Ok(a) => {
+                    admin = Some(a);
+                    true
+                }
+                Err(e) => {
+                    eprintln!("--admin: {e}");
+                    return ExitCode::FAILURE;
+                }
+            },
             ("--schedules", Some(v)) => {
                 schedules = Some(v.into());
                 true
@@ -255,6 +317,7 @@ fn main() -> ExitCode {
             }
         },
     };
+    let mut scheduler = None;
     if backups.is_some() || schedules.is_some() {
         let s = Arc::new(basecraft_server::schedule::Scheduler::new(
             host.clone(),
@@ -263,8 +326,14 @@ fn main() -> ExitCode {
         ));
         s.spawn();
         s.console();
+        scheduler = Some(s);
     }
     let mut config = Config::new(name, host);
+    config.scheduler = scheduler;
+    if let Some(a) = &admin {
+        eprintln!("Admin API: administrator {:?}", a.user);
+    }
+    config.admin = admin;
     config.tls = tls;
     config.https_port = https_port;
     config.max_body = max_body;

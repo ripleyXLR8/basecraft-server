@@ -11,7 +11,8 @@ basecraft-server --databases DIR [--bind IP] [--port 5003] [--name NAME]
                  [--tls-cert PEM --tls-key PEM | --tls-self-signed] [--https-port 443]
                  [--max-body-mb 256] [--backups DIR] [--schedules FILE]
                  [--allow-ip CIDR,...] [--deny-ip CIDR,...] [--max-clients N]
-                 [--idle-minutes N] [--list-all-files]
+                 [--idle-minutes N] [--list-all-files] [--admin FILE]
+basecraft-server admin-password --user NAME --file FILE
 basecraft-server backup --databases DIR --to DIR [--name NAME] [--keep N] [--verify] [--clone]
 ```
 
@@ -30,12 +31,20 @@ Backups ([docs/admin/backups.md](docs/admin/backups.md)): `--backups DIR` is the
 
 Network access ([docs/admin/security.md](docs/admin/security.md)): FileMaker Pro clients need an account whose privilege set has `fmapp`, Data API callers one with `fmrest`; the Hosts dialog lists only the files the account can open (`--list-all-files` lists them all). `--allow-ip` and `--deny-ip` take IPv4 and IPv6 addresses or ranges (`10.0.0.0/8`, `fe80::/10`) and apply to port 5003 and the HTTPS port; a refused client's connection is closed at once. `--max-clients` limits the FileMaker Pro clients logged in at once (others get error 812), and `--idle-minutes` disconnects idle clients whose privilege set has "Disconnect user from server when idle". For example, `--allow-ip 192.168.1.0/24 --deny-ip 192.168.1.66 --max-clients 20 --idle-minutes 60`.
 
+Admin API ([docs/admin/admin-api.md](docs/admin/admin-api.md)): `basecraft-server admin-password --user admin --file admin.json` reads a password on standard input and writes the server administrator's name and password hash; start the server with `--admin admin.json`. The FileMaker Admin API v2 at `/fmi/admin/api/v2/` on the HTTPS port then stops and starts the server, opens, closes, pauses, resumes and removes databases (a removed file moves into `Removed_by_admin` inside the database folder), lists and disconnects FileMaker Pro clients, edits and runs the schedules of `--schedules`, and turns the Data API on or off. For example:
+
+```
+curl -k -X POST https://host/fmi/admin/api/v2/user/auth -u admin
+curl -k https://host/fmi/admin/api/v2/databases -H "Authorization: Bearer <token>"
+curl -k -X PATCH https://host/fmi/admin/api/v2/databases/2 -H "Authorization: Bearer <token>" -H "Content-Type: application/json" -d "{\"status\": \"CLOSED\"}"
+```
+
 ## Progress
 
 | Measure | Count |
 |---|---|
 | Documented | 24 of 35 milestones |
-| Implemented | 19 of 35 |
+| Implemented | 20 of 35 |
 | Verified with FileMaker Pro 26 | 19 of 35 |
 
 The details, area by area, are in [docs/STATUS.md](docs/STATUS.md).

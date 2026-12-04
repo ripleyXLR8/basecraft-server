@@ -95,6 +95,16 @@ impl Outbox {
         }
     }
 
+    /// Sends a GIOP CloseConnection and shuts the TCP connection down
+    /// (an administrator's disconnect).
+    pub fn hang_up(&self) {
+        let Ok(s) = self.0.lock() else { return };
+        if let Some(mut w) = s.stream.as_ref() {
+            let _ = w.write_all(&giop::encode_close_connection(2));
+            let _ = w.socket().shutdown(std::net::Shutdown::Both);
+        }
+    }
+
     pub fn send(&self, b: &[u8]) -> io::Result<()> {
         let s = self.0.lock().map_err(|_| io::ErrorKind::Other)?;
         match s.stream.as_ref() {
