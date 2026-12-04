@@ -16,8 +16,9 @@ use crate::stack::Key;
 /// What a download finds under a key.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Found {
-    /// The entries under the key, as a stream relative to it.
-    Node(Vec<u8>),
+    /// The entries under the key, as a stream relative to it, and the
+    /// offset where each entry starts.
+    Node(Vec<u8>, Vec<usize>),
     /// The key names one value of its parent node.
     Value(Vec<u8>),
     Missing,
@@ -55,7 +56,7 @@ pub struct Change {
 
 pub struct Store {
     pub path: PathBuf,
-    file: fmp12::File,
+    pub(crate) file: fmp12::File,
     pub entries: Vec<Entry>,
     pub security: Security,
     /// `[2]` key 254, which the LOGIN key mixes in (authentication.md §3.2).
@@ -142,14 +143,27 @@ impl Store {
             .filter(|e| e.path.starts_with(key))
             .collect();
         if !under.is_empty() {
-            return Found::Node(stream(under.into_iter(), key.len()));
+            let (b, marks) = stream_marks(under.into_iter(), key.len());
+            return Found::Node(b, marks);
         }
-        match key.split_last() {
-            Some((last, parent)) => fmp12::path_int(last)
-                .and_then(|k| self.value(parent, k))
-                .map_or(Found::Missing, Found::Value),
-            None => Found::Missing,
-        }
+        let Some((last, parent)) = key.split_last() else {
+            return Found::Missing;
+        };
+        // A long key (a container's `FILE` stream) names its value by
+        // its octets (containers.md §4).
+        let long = || {
+            self.entries.iter().filter(|e| e.path == parent).find_map(
+                |e| match fmp12::chunk::parse(&e.item).ok()?.first()? {
+                    Chunk::KvLong { key, data } if *key == last.as_slice() => Some(data.to_vec()),
+                    _ => None,
+                },
+            )
+        };
+        let value = match last.len() {
+            1..=3 => fmp12::path_int(last).and_then(|k| self.value(parent, k)),
+            _ => long(),
+        };
+        value.map_or(Found::Missing, Found::Value)
     }
 
     /// The records `ids` of the node `base` (e.g. `[129].[5]`) in one stream.
@@ -742,7 +756,7 @@ impl Store {
 
     /// Builds the file from `entries`, rebuilds the indexes of `tables`,
     /// checks the result and replaces the file on disk atomically.
-    fn rewrite(&mut self, mut entries: Vec<Entry>, tables: &[u32]) -> Result<()> {
+    pub(crate) fn rewrite(&mut self, mut entries: Vec<Entry>, tables: &[u32]) -> Result<()> {
         if !self.writable {
             return Err("file not writable: a rewrite would lose unreached data".into());
         }
@@ -809,7 +823,7 @@ fn bump(entries: &mut Vec<Entry>, rec: &[Vec<u8>]) {
 }
 
 /// A node marker.
-fn mark(path: &[Vec<u8>]) -> Entry {
+pub(crate) fn mark(path: &[Vec<u8>]) -> Entry {
     Entry {
         path: path.to_vec(),
         item: vec![0x80],
@@ -818,7 +832,7 @@ fn mark(path: &[Vec<u8>]) -> Entry {
 
 /// Value `key` of the node at `path` in `entries`, as a length-prefixed
 /// integer (0 when missing).
-fn kv_len_int(entries: &[Entry], path: &[Vec<u8>], key: u32) -> u64 {
+pub(crate) fn kv_len_int(entries: &[Entry], path: &[Vec<u8>], key: u32) -> u64 {
     entries
         .iter()
         .filter(|e| e.path == path)
@@ -830,7 +844,7 @@ fn kv_len_int(entries: &[Entry], path: &[Vec<u8>], key: u32) -> u64 {
 }
 
 /// Removes value `key` of the node at `path`.
-fn remove_kv(entries: &mut Vec<Entry>, path: &[Vec<u8>], key: u32) {
+pub(crate) fn remove_kv(entries: &mut Vec<Entry>, path: &[Vec<u8>], key: u32) {
     entries.retain(|e| {
         e.path != path
             || !matches!(fmp12::chunk::parse(&e.item).ok().as_deref(), Some([Chunk::Kv { key: k, .. }]) if *k == key)
@@ -838,7 +852,7 @@ fn remove_kv(entries: &mut Vec<Entry>, path: &[Vec<u8>], key: u32) {
 }
 
 /// Sets value `key` of the node at `path`, replacing the old one.
-fn set_kv(entries: &mut Vec<Entry>, path: &[Vec<u8>], key: u32, data: Vec<u8>) {
+pub(crate) fn set_kv(entries: &mut Vec<Entry>, path: &[Vec<u8>], key: u32, data: Vec<u8>) {
     remove_kv(entries, path, key);
     entries.push(Entry {
         path: path.to_vec(),
@@ -948,9 +962,17 @@ pub fn components(mut b: &[u8]) -> Vec<Vec<u8>> {
 /// moves between paths as pops and pushes, then a pop per level left
 /// and one more for the base itself (commands.md, `0x5A` replies).
 pub fn stream<'a>(es: impl Iterator<Item = &'a Entry>, base: usize) -> Vec<u8> {
+    stream_marks(es, base).0
+}
+
+/// [`stream`] and the offset where each entry starts, so that a long
+/// stream can be sent in pieces that end between entries.
+pub fn stream_marks<'a>(es: impl Iterator<Item = &'a Entry>, base: usize) -> (Vec<u8>, Vec<usize>) {
     let mut out = Vec::new();
+    let mut marks = Vec::new();
     let mut prev: &[Vec<u8>] = &[];
     for e in es {
+        marks.push(out.len());
         let rel = &e.path[base..];
         let common = prev.iter().zip(rel).take_while(|(a, b)| a == b).count();
         out.extend(std::iter::repeat_n(0x40, prev.len() - common));
@@ -961,7 +983,7 @@ pub fn stream<'a>(es: impl Iterator<Item = &'a Entry>, base: usize) -> Vec<u8> {
         prev = rel;
     }
     out.extend(std::iter::repeat_n(0x40, prev.len() + 1));
-    out
+    (out, marks)
 }
 
 /// Push of one path component.

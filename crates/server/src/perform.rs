@@ -36,6 +36,9 @@ pub struct Session {
     pub outbox: Arc<Outbox>,
     /// Messages for the back channel of the next `Perform` reply.
     pub back: Vec<u8>,
+    /// `reply_capacity` of the `Perform` being served: longer downloads
+    /// are sent in pieces (containers.md §4).
+    pub cap: usize,
     open: BTreeMap<u32, Open>,
 }
 
@@ -62,6 +65,7 @@ impl Session {
             salt,
             outbox: Arc::default(),
             back: Vec::new(),
+            cap: 0x10_0000,
             open: BTreeMap::new(),
         }
     }
@@ -159,6 +163,10 @@ pub fn perform(host: &Host, s: &mut Session, server: &str, peer: &str, cmd: &[u8
         }
         (op, Some(f)) if s.logged_in(f.id) => match op {
             0x5C => download_list(f, &mut p),
+            0x58 => upload_binary(f, &mut p),
+            0x57 => adjust_refcount(f, &mut p),
+            0x61 => verify_container(f, &mut p),
+            0x5F => download_file(f, &mut p),
             0x56 => query(f, &mut p),
             0x59 => compare_mod_counts(f, &mut p),
             0x3C | 0x3D => lock(host, f, s, op, &mut p),
@@ -370,8 +378,14 @@ fn login(host: &Host, f: &Hosted, s: &mut Session, p: &mut Pop) -> Option<Vec<u8
 
 /// `0x5A` / `0x0F`. Before a login only the file information `[2]` and
 /// `[23].[1].[1]` are served (what FileMaker Pro reads to log in).
+/// A node whose stream does not fit `reply_capacity` goes in pieces that
+/// end between entries; the 18-octet position in the reply's
+/// error-information block comes back in the next request
+/// (containers.md §4).
 fn download(f: &Hosted, s: &Session, h: &Header, p: &mut Pop) -> Option<Vec<u8>> {
     let key = p.key()?;
+    p.u8();
+    let from = p.raw(22).map_or(0, resume_at);
     let public = key == [vec![2]] || key == [vec![23], vec![1], vec![1]];
     let found = if s.logged_in(h.file) || public {
         f.store.lock().ok()?.download(&key)
@@ -380,7 +394,18 @@ fn download(f: &Hosted, s: &Session, h: &Header, p: &mut Pop) -> Option<Vec<u8>>
     };
     let mut r = Push::default();
     match &found {
-        Found::Node(b) => r.data(b).raw(&[0; 21]).u8(2).u16(0),
+        Found::Node(b, marks) => {
+            let (piece, next) = piece(b, marks, from, room(s.cap));
+            let mut pos = [0u8; 21];
+            if let Some(n) = next {
+                // FileMaker Server's position has two 8-octet halves and
+                // ends `00 01`; the offset goes in both halves.
+                pos[..8].copy_from_slice(&(n as u64).to_be_bytes());
+                pos[8..16].copy_from_slice(&(n as u64).to_be_bytes());
+                pos[17] = 1;
+            }
+            r.data(piece).raw(&pos).u8(2).u16(0)
+        }
         Found::Value(v) => r.raw(&DONE).raw(v).u16(v.len() as u16).u8(1).u16(0),
         Found::Missing => r.raw(&DONE[..22]).raw(&[0; 6]),
     };
@@ -390,27 +415,149 @@ fn download(f: &Hosted, s: &Session, h: &Header, p: &mut Pop) -> Option<Vec<u8>>
         r.0.truncate(r.0.len() - 2);
     }
     let size = match &found {
-        Found::Node(b) | Found::Value(b) => b.len(),
+        Found::Node(b, _) | Found::Value(b) => b.len(),
         Found::Missing => 0,
     };
-    eprintln!("  download {} -> {size} octets", show(&key));
+    eprintln!("  download {} from {from} -> {size} octets", show(&key));
     Some(r.done())
 }
 
-/// `0x5C`: records of a node, by id.
+/// Room for a piece of a long download: the reply's capacity, but no
+/// more than the 1 MiB a command stack may hold (interfaces.md §2.2: a
+/// larger reply made FileMaker Pro report a lack of memory), less the
+/// reply's own fields.
+fn room(cap: usize) -> usize {
+    cap.min(0x10_0000).saturating_sub(512)
+}
+
+/// Where a continued download resumes: the reply's position block (its
+/// first 8 octets: the offset in the stream) comes back at octets 4 to 22
+/// of the request's error-information block; `ff ff` at its end means
+/// the start.
+fn resume_at(b: &[u8]) -> usize {
+    if b[20..] == [0xff, 0xff] {
+        return 0;
+    }
+    let mut o = [0u8; 8];
+    o.copy_from_slice(&b[4..12]);
+    usize::try_from(u64::from_be_bytes(o)).unwrap_or(0)
+}
+
+/// The part of `b` from `from` that fits `room`, cut where an entry
+/// starts (`marks`), and the offset of the rest, if any.
+fn piece<'a>(b: &'a [u8], marks: &[usize], from: usize, room: usize) -> (&'a [u8], Option<usize>) {
+    let from = from.min(b.len());
+    if b.len() - from <= room {
+        return (&b[from..], None);
+    }
+    let end = marks
+        .iter()
+        .copied()
+        .filter(|&m| m > from && m - from <= room)
+        .max()
+        // An entry larger than the room: cut inside it.
+        .unwrap_or(from + room);
+    (&b[from..end], Some(end))
+}
+
+/// `0x5C`: records of a node, by id (kind 0), or the values of a node
+/// that a list of keys names (kind 1: a stored container's streams
+/// without its data, containers.md §3).
 fn download_list(f: &Hosted, p: &mut Pop) -> Option<Vec<u8>> {
-    p.u8()?;
+    let kind = p.u8()?;
     let base = p.key()?;
     p.u8()?;
     let list = p.block()?;
-    let ids = store::ids_in([list]);
-    let b = f.store.lock().ok()?.download_list(&base, &ids);
+    let st = f.store.lock().ok()?;
+    let b = if kind == 1 {
+        let keys = store::parse_stream(&[], list).ok()?;
+        crate::containers::select(&st.entries, &base, &keys)
+    } else {
+        let ids = store::ids_in([list]);
+        st.download_list(&base, &ids)
+    };
     eprintln!(
-        "  download list {} {ids:?} -> {} octets",
+        "  download list {} kind {kind} -> {} octets",
         show(&base),
         b.len()
     );
     Some(Push::default().data(&b).raw(&[0; 21]).done())
+}
+
+/// `0x58` UPLOAD_BINARY (containers.md §2): from the top, 16 octets
+/// (zero), the open-storage folder as a text, the field key, the table
+/// key, u8, the error-information block and the container's stream. The
+/// reply names the container's id in the table's store.
+fn upload_binary(f: &Hosted, p: &mut Pop) -> Option<Vec<u8>> {
+    p.raw(16)?;
+    let folder = p.text()?;
+    let field = fmp12::path_int(p.key()?.first()?)?;
+    let table = p.key()?.into_iter().next()?;
+    p.u8()?;
+    let item = store::parse_stream(&[], p.block()?).ok()?;
+    let mut st = f.store.lock().ok()?;
+    match st.upload_binary(&table, field, &folder, &item) {
+        Ok((id, again)) => {
+            let note = if again { " (stored already)" } else { "" };
+            eprintln!("  container of field {field} -> id {id}{note}");
+            let e = if again {
+                crate::containers::ALREADY_STORED
+            } else {
+                0
+            };
+            let id = [fmp12::save::path_elem(id)];
+            Some(Push::default().raw(&DONE).u32(0).key(&id).u16(e).done())
+        }
+        Err(e) => {
+            eprintln!("  container of field {field} refused: {e}");
+            Some(code(err::FILE_LOCKED))
+        }
+    }
+}
+
+/// `0x57` ADJUST_REFCOUNT: i32 change on top, the stored container's key;
+/// the reply is the new use count (containers.md §2).
+fn adjust_refcount(f: &Hosted, p: &mut Pop) -> Option<Vec<u8>> {
+    let delta = p.u32()? as i32;
+    let key = p.key()?;
+    let n = f.store.lock().ok()?.adjust_refcount(&key, delta);
+    eprintln!("  use count of {} {delta:+} -> {n:?}", show(&key));
+    Some(Push::default().u32(n.unwrap_or(0)).done())
+}
+
+/// `0x61` VERIFY_CONTAINER: u8, the container id, the table key.
+fn verify_container(f: &Hosted, p: &mut Pop) -> Option<Vec<u8>> {
+    p.u8()?;
+    let id = p.key()?.into_iter().next()?;
+    let table = p.key()?.into_iter().next()?;
+    Some(code(f.store.lock().ok()?.container_kind(&table, &id)))
+}
+
+/// `0x5F` DOWNLOAD_FILE (containers.md §5): from the top, u32 largest
+/// size, u32, u64 offset, the folder (components ended by U+E000), the
+/// file name, its MD5 in hex, the table key, the container id. The reply
+/// is the octets, their u32 count and u16 error 0.
+fn download_file(f: &Hosted, p: &mut Pop) -> Option<Vec<u8>> {
+    let max = p.u32()? as usize;
+    p.u32()?;
+    let offset = p.u64()?;
+    let folder = p.text()?.replace('\u{E000}', "/");
+    let name = p.text()?;
+    match f
+        .store
+        .lock()
+        .ok()?
+        .read_external(&folder, &name, offset, max)
+    {
+        Ok(b) => {
+            eprintln!("  file {folder}{name} from {offset} -> {} octets", b.len());
+            Some(Push::default().raw(&b).u32(b.len() as u32).u16(0).done())
+        }
+        Err(e) => {
+            eprintln!("  file {folder}{name}: {e}");
+            Some(code(err::UNAVAILABLE))
+        }
+    }
 }
 
 /// `0x56`: a query program (find.md); the reply is its node `[3]`.
@@ -690,9 +837,17 @@ fn listed(list: &[Entry]) -> Option<Vec<(Change, u32)>> {
                 },
                 _ => continue,
             },
-            3 => (int(2)?, notify::RECORD_EDIT),
+            // A container field's change is listed under its own
+            // sub-node `[T].[5].[R].[F]` (containers.md §5).
+            n if n >= 3 => (int(2)?, notify::RECORD_EDIT),
             _ => continue,
         };
+        if out
+            .iter()
+            .any(|(c, _): &(Change, u32)| c.table == e.path[0] && c.record == record)
+        {
+            continue;
+        }
         let change = Change {
             table: e.path[0].clone(),
             record,
@@ -1060,12 +1215,20 @@ mod tests {
                 item: item(id, v),
             })
             .collect();
+        let mut list = list;
+        // An edited container field: listed under `[T].[5].[R].[F]`, twice.
+        for _ in 0..2 {
+            list.push(Entry {
+                path: vec![t.clone(), vec![5], vec![7], vec![2]],
+                item: fmp12::save::kv_raw(&[1], b"x"),
+            });
+        }
         let got: Vec<(u32, bool)> = listed(&list)
             .unwrap_or_default()
             .into_iter()
             .map(|(c, _)| (c.record, c.delete))
             .collect();
-        assert_eq!(got, [(5, false), (300, true), (40_001, false)]);
+        assert_eq!(got, [(5, false), (300, true), (40_001, false), (7, false)]);
     }
 
     #[test]

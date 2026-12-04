@@ -3,16 +3,18 @@
 
 pub mod auth;
 pub mod calc;
+pub mod containers;
 pub mod find;
 pub mod fm;
 pub mod hosting;
+pub mod http;
 pub mod notify;
 pub mod perform;
 pub mod stack;
 pub mod store;
 pub mod tls;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
 use std::io::{self, BufReader};
 use std::net::{SocketAddr, TcpListener};
@@ -40,22 +42,18 @@ pub struct Config {
     /// Sessions whose TCP connection was lost, by connection id, kept for
     /// `idle_timeout`: FileMaker Pro resumes them on a new TCP connection
     /// (notifications.md §5).
-    pub parked: Mutex<HashMap<u32, (Instant, perform::Session)>>,
-    /// Connection ids handed out by `Connect` and not yet ended. A request
-    /// quoting any other id is refused (interfaces.md §1.4).
-    pub issued: Mutex<HashSet<u32>>,
+    pub parked: Mutex<HashMap<u32, (Instant, Shared)>>,
+    /// Sessions on a TCP connection, by connection id: FileMaker Pro may
+    /// send a request for one on another TCP connection (find.md §8).
+    pub live: Mutex<HashMap<u32, Shared>>,
     /// Set: clients that open with a TLS handshake get TLS, the others are
     /// served in clear (NET-14, tls.md).
     pub tls: Option<Arc<rustls::ServerConfig>>,
+    /// The HTTPS port announced in `Connect` (http.rs).
+    pub https_port: u16,
 }
 
 impl Config {
-    fn forget(&self, id: u32) {
-        if let Ok(mut i) = self.issued.lock() {
-            i.remove(&id);
-        }
-    }
-
     pub fn new(server_name: String, host: Arc<hosting::Host>) -> Self {
         // ponytail: a new id per run; persist it once the server has a data folder.
         let server_id = format!("{:016X}{:016X}", random_u64(), random_u64());
@@ -65,8 +63,9 @@ impl Config {
             server_id,
             host,
             parked: Mutex::default(),
-            issued: Mutex::default(),
+            live: Mutex::default(),
             tls: None,
+            https_port: 443,
         }
     }
 }
@@ -75,6 +74,20 @@ impl Config {
 /// unpredictable.
 // ponytail: the connection salt comes from here too; it only keys the
 // credential obfuscation, real confidentiality needs TLS (authentication.md §1).
+/// A session, used by the TCP connection that carries it and by the extra
+/// TCP connections FileMaker Pro opens for it.
+pub type Shared = Arc<Mutex<perform::Session>>;
+
+fn shared(s: perform::Session) -> Shared {
+    Arc::new(Mutex::new(s))
+}
+
+/// The session behind the lock; a poisoned lock (a panic in a handler) is
+/// still usable: each command leaves the session consistent.
+fn lock(s: &Shared) -> std::sync::MutexGuard<'_, perform::Session> {
+    s.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub fn random_u64() -> u64 {
     RandomState::new().hash_one(Instant::now())
 }
@@ -116,7 +129,7 @@ pub fn serve(listener: TcpListener, config: Arc<Config>) -> io::Result<()> {
                 stream: link.clone(),
                 active: None,
                 connected_at: Instant::now(),
-                session,
+                session: shared(session),
             };
             let end = c.run(&link);
             c.end();
@@ -138,7 +151,7 @@ struct Connection {
     /// Connection id of the current `Connect` (NET-02 B-1).
     active: Option<u32>,
     connected_at: Instant,
-    session: perform::Session,
+    session: Shared,
 }
 
 type Reply = (u32, Vec<u8>);
@@ -160,26 +173,45 @@ impl Connection {
             return;
         };
         let timeout = self.config.idle_timeout;
-        parked.retain(|id, (since, s)| {
+        parked.retain(|_, (since, s)| {
             let keep = since.elapsed() < timeout;
             if !keep {
-                s.close(host);
-                self.config.forget(*id);
+                lock(s).close(host);
             }
             keep
         });
-        let mut s = std::mem::replace(&mut self.session, perform::Session::new([0; 16]));
+        if let Some(id) = self.active {
+            self.unlist(id);
+        }
+        let s = std::mem::replace(&mut self.session, shared(perform::Session::new([0; 16])));
         match self.active {
             Some(id) => {
-                s.park(host);
+                lock(&s).park(host);
                 parked.insert(id, (Instant::now(), s));
             }
-            None => s.close(host),
+            None => lock(&s).close(host),
         }
     }
 
     fn write(&self, b: &[u8]) -> io::Result<()> {
-        self.session.outbox.send(b)
+        let outbox = lock(&self.session).outbox.clone();
+        outbox.send(b)
+    }
+
+    /// This connection's session is listed as live under `id`.
+    fn list(&self, id: u32) {
+        if let Ok(mut l) = self.config.live.lock() {
+            l.insert(id, self.session.clone());
+        }
+    }
+
+    /// Unlists `id` if it is this connection's session.
+    fn unlist(&self, id: u32) {
+        if let Ok(mut l) = self.config.live.lock()
+            && l.get(&id).is_some_and(|s| Arc::ptr_eq(s, &self.session))
+        {
+            l.remove(&id);
+        }
     }
 
     fn run(&mut self, stream: &Link) -> io::Result<&'static str> {
@@ -300,10 +332,9 @@ impl Connection {
                     a.unknown
                 );
                 let id = random_u64() as u32;
-                if let Ok(mut i) = self.config.issued.lock() {
-                    i.insert(id);
+                if let Some(old) = self.active.replace(id) {
+                    self.unlist(old);
                 }
-                self.active = Some(id);
                 self.connected_at = Instant::now();
                 let r = random_u64().to_le_bytes();
                 let r2 = random_u64().to_le_bytes();
@@ -314,11 +345,17 @@ impl Connection {
                 // The first 16 octets are the connection salt (authentication.md §1).
                 let mut salt = [0; 16];
                 salt.copy_from_slice(&header[..16]);
-                self.session.close(&self.config.host);
-                self.session = perform::Session::new(salt);
-                self.session.outbox.attach(self.stream.clone(), id);
-                let block =
-                    fm::server_block(&header, &self.config.server_name, &self.config.server_id);
+                lock(&self.session).close(&self.config.host);
+                let s = perform::Session::new(salt);
+                s.outbox.attach(self.stream.clone(), id);
+                self.session = shared(s);
+                self.list(id);
+                let block = fm::server_block(
+                    &header,
+                    &self.config.server_name,
+                    &self.config.server_id,
+                    self.config.https_port,
+                );
                 eprintln!("{} -> connection id {id:08x}", self.peer);
                 ok(fm::connect_reply(id, &block))
             }
@@ -327,22 +364,24 @@ impl Connection {
             "Reconnect" => {
                 let id = d.ulong()?;
                 read_ior(d)?;
-                self.check_id(id);
+                let _ = self.check_id(id);
                 ok(vec![u8::from(self.active == Some(id))])
             }
             "Disconnect" => {
                 let id = d.ulong()?;
-                if !self.check_id(id) {
+                if self.check_id(id).is_none() {
                     return Ok(exception("BAD_PARAM", 0));
                 }
-                self.config.forget(id);
-                self.active = None;
+                self.unlist(id);
+                if self.active == Some(id) {
+                    self.active = None;
+                }
                 ok(Vec::new())
             }
             // NET-02 B-7, B-8.
             "Tickle" => {
                 let c = fm::parse_command(d)?;
-                if !self.check_id(c.conn_id) {
+                if self.check_id(c.conn_id).is_none() {
                     return Ok(exception("BAD_PARAM", 0));
                 }
                 eprintln!(
@@ -354,9 +393,9 @@ impl Connection {
             }
             "Perform" => {
                 let a = fm::parse_perform(d)?;
-                if !self.check_id(a.conn_id) {
+                let Some(session) = self.check_id(a.conn_id) else {
                     return Ok(exception("BAD_PARAM", 0));
-                }
+                };
                 // interfaces.md §1.4.
                 let ok_size = |n: usize| (20..=0x20_0000).contains(&n);
                 if !ok_size(a.reply_capacity as usize) || !ok_size(a.command.len()) {
@@ -371,9 +410,11 @@ impl Connection {
                     a.command.len() - stack::HEADER_LEN
                 );
                 let peer = self.peer.to_string();
+                let mut session = lock(&session);
+                session.cap = a.reply_capacity as usize;
                 let reply = perform::perform(
                     &self.config.host,
-                    &mut self.session,
+                    &mut session,
                     &self.config.server_name,
                     &peer,
                     a.command,
@@ -385,21 +426,24 @@ impl Connection {
                         reply.len()
                     );
                 }
-                let back = std::mem::take(&mut self.session.back);
+                let back = std::mem::take(&mut session.back);
                 ok(fm::perform_reply(&reply, &back))
             }
             _ => Ok(exception("BAD_OPERATION", 0)),
         }
     }
 
-    /// A request quoting a parked connection id resumes that session on this
-    /// TCP connection (notifications.md §5). An id this host never issued, or
-    /// one that ended, is refused (false): FileMaker Server answers it with
-    /// `BAD_PARAM` and the client makes a fresh `Connect` (interfaces.md
-    /// §1.3). An id live on another TCP connection is served and logged.
-    fn check_id(&mut self, id: u32) -> bool {
+    /// The session a request quoting connection id `id` acts on. A parked
+    /// session resumes on this TCP connection (notifications.md §5). A
+    /// session live on another TCP connection is used from here as well:
+    /// FileMaker Pro opens an extra TCP connection to send a request while
+    /// one is in progress, quoting the same connection id (find.md §8). An id
+    /// this host never issued, or one that ended, is refused (`None`):
+    /// FileMaker Server answers it with `BAD_PARAM` and the client makes a
+    /// fresh `Connect` (interfaces.md §1.3).
+    fn check_id(&mut self, id: u32) -> Option<Shared> {
         if self.active == Some(id) {
-            return true;
+            return Some(self.session.clone());
         }
         let parked = self
             .config
@@ -408,30 +452,34 @@ impl Connection {
             .ok()
             .and_then(|mut p| p.remove(&id));
         match parked {
-            Some((since, mut s)) if since.elapsed() >= self.config.idle_timeout => {
-                s.close(&self.config.host);
-                self.config.forget(id);
+            Some((since, s)) if since.elapsed() >= self.config.idle_timeout => {
+                lock(&s).close(&self.config.host);
             }
             Some((_, s)) => {
                 eprintln!("{} resumes connection id {id:08x}", self.peer);
-                self.session.close(&self.config.host);
+                lock(&self.session).close(&self.config.host);
+                lock(&s).outbox.attach(self.stream.clone(), id);
                 self.session = s;
-                self.session.outbox.attach(self.stream.clone(), id);
-                self.active = Some(id);
-                return true;
+                if let Some(old) = self.active.replace(id) {
+                    self.unlist(old);
+                }
+                self.list(id);
+                return Some(self.session.clone());
             }
             None => {}
         }
-        let live = self.config.issued.lock().is_ok_and(|i| i.contains(&id));
-        eprintln!(
-            "{} warning: connection id {id:08x} is {}",
-            self.peer,
-            if live {
-                "not the active one"
-            } else {
-                "unknown: refused"
-            }
-        );
+        let live = self
+            .config
+            .live
+            .lock()
+            .ok()
+            .and_then(|l| l.get(&id).cloned());
+        if live.is_none() {
+            eprintln!(
+                "{} warning: connection id {id:08x} is unknown: refused",
+                self.peer
+            );
+        }
         live
     }
 }

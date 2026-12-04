@@ -139,6 +139,6 @@ The TCP connection between client B and the host was cut (a relay between them w
 - After a commit: one message per changed record (§3) to every other session subscribed to the file, delivered as in §2.2 after a 250 ms coalescing delay.
 - After a structure upload: a `2` message at the key's `UNLOCK`, then `3` for `[8]` when that lock goes.
 - After `UPDATE_TABLE` computed a stored calculation: a `0x201` message on `[T].[5]` in the back channel of the `UNLOCK` of `[T].[5]`, and as a `Notify` to the other sessions.
-- On TCP loss: locks and uncommitted uploads are dropped at once; the session (logins, subscription) is kept for the idle time-out (150 s). A request quoting that connection id on a new TCP connection resumes it. `Reconnect` resumes it too and answers TRUE, or FALSE for an unknown id.
+- On TCP loss: locks and uncommitted uploads are dropped at once; the session (logins, subscription) is kept for the idle time-out (150 s). A request quoting that connection id on a new TCP connection resumes it. `Reconnect` resumes it too and answers TRUE, or FALSE for an unknown id. A request quoting the id of a session still live on another TCP connection is served with that session, without moving it (the extra connections of find.md §8); requests of one session are served one at a time.
 
 Checked with two FileMaker Pro 26 clients on basecraft-server: the record-in-use alert names the other user, and the other client's window shows the committed value and the new record count. The `Notify` octets matched FileMaker Server's for the same changes. (confirmed)

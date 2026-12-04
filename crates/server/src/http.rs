@@ -1,0 +1,240 @@
+//! The host's HTTPS port (docs/protocol/containers.md §6): FileMaker Pro
+//! uploads container data larger than about 1 MB there, then names the
+//! uploaded file in `UPLOAD_BINARY`. Only the three requests it sends are
+//! served: the list of database folders, the upload folders of a file, and
+//! the upload itself.
+
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use crate::Config;
+use crate::containers::safe_join;
+use crate::tls::Link;
+
+/// Folder of uploads under the database folder, as FileMaker Server names
+/// it; its URI is `MainDB/UploadTemp_FMS/<session key>/…`.
+pub const UPLOAD_DIR: &str = "UploadTemp_FMS";
+
+/// Accepts connections forever, one thread per connection; TLS when the
+/// client starts with a handshake.
+pub fn serve(listener: TcpListener, tls: Arc<rustls::ServerConfig>, config: Arc<Config>) {
+    for sock in listener.incoming().flatten() {
+        let (tls, config) = (tls.clone(), config.clone());
+        std::thread::spawn(move || {
+            let peer = sock.peer_addr().map(|a| a.to_string()).unwrap_or_default();
+            let _ = sock.set_read_timeout(Some(config.idle_timeout));
+            let r = Link::accept(sock, Some(&tls)).and_then(|l| connection(&l, &config));
+            if let Err(e) = r {
+                eprintln!("{peer} https: {e}");
+            }
+        });
+    }
+}
+
+struct Request {
+    method: String,
+    path: String,
+    headers: Vec<(String, String)>,
+}
+
+impl Request {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+/// The request line and headers, `None` at the end of the connection.
+fn read_head(r: &mut impl BufRead) -> io::Result<Option<Request>> {
+    let mut lines = Vec::new();
+    let mut total = 0;
+    loop {
+        let mut l = String::new();
+        let n = r.read_line(&mut l)?;
+        if n == 0 {
+            return Ok(None);
+        }
+        total += n;
+        if total > 64 << 10 {
+            return Err(io::Error::other("request head too long"));
+        }
+        let l = l.trim_end_matches(['\r', '\n']).to_string();
+        if l.is_empty() {
+            if lines.is_empty() {
+                continue;
+            }
+            break;
+        }
+        lines.push(l);
+    }
+    let mut first = lines[0].split(' ');
+    let method = first.next().unwrap_or_default().to_string();
+    let path = first.next().unwrap_or_default().to_string();
+    let headers = lines[1..]
+        .iter()
+        .filter_map(|l| l.split_once(':'))
+        .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+        .collect();
+    Ok(Some(Request {
+        method,
+        path,
+        headers,
+    }))
+}
+
+fn respond(w: &mut impl Write, status: &str, result: i32, body: &str) -> io::Result<()> {
+    let ctype = if body.is_empty() {
+        ""
+    } else {
+        "Content-Type: application/json\r\n"
+    };
+    write!(
+        w,
+        "HTTP/1.1 {status}\r\n{ctype}Content-Length: {}\r\nConnection: keep-alive\r\nX-FMS-Result: {result}\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+fn connection(link: &Link, config: &Config) -> io::Result<()> {
+    let mut r = BufReader::new(link);
+    let mut w = link;
+    while let Some(req) = read_head(&mut r)? {
+        let len: u64 = req
+            .header("Content-Length")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let key = req.header("X-FMS-Session-Key").unwrap_or_default();
+        // The session key is the connection id (high 32 bits) and the
+        // header session id: only live sessions may use this port.
+        let live = key.parse::<u64>().ok().is_some_and(|k| {
+            config
+                .live
+                .lock()
+                .is_ok_and(|l| l.contains_key(&((k >> 32) as u32)))
+        });
+        let command = req.header("X-FMS-Command").unwrap_or_default();
+        eprintln!("https {} {} {command}", req.method, req.path);
+        if !live {
+            discard(&mut r, len)?;
+            respond(&mut w, "403 Forbidden", 1, "")?;
+            continue;
+        }
+        let rel = req.path.strip_prefix("/fmws").unwrap_or("/");
+        match (req.method.as_str(), command) {
+            ("GET", "getfilelist") => {
+                let body = file_list(config);
+                respond(&mut w, "200 OK", 0, &body)?;
+            }
+            ("GET", "getdatabaseuploadinfo") => {
+                let name = rel.trim_start_matches('/').trim_start_matches("MainDB/");
+                let stem = name.strip_suffix(".fmp12").unwrap_or(name);
+                let db = format!("MainDB/{UPLOAD_DIR}/{key}/");
+                let body = format!(
+                    "{{\n\t\"data\" : \n\t{{\n\t\t\"db-upload-uri\" : \"{db}\",\n\t\t\"rc-upload-uri\" : \"{db}RC_Data_FMS/{}/\"\n\t}},\n\t\"result\" : 0\n}}\n",
+                    json(stem)
+                );
+                respond(&mut w, "200 OK", 0, &body)?;
+            }
+            ("PUT", "upload") => {
+                if req
+                    .header("Expect")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("100-continue"))
+                {
+                    w.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
+                }
+                match upload_path(config, rel, key) {
+                    Some(p) => {
+                        save(&mut r, &p, len)?;
+                        eprintln!("https upload {len} octets to {}", p.display());
+                        respond(&mut w, "200 OK", 0, "")?;
+                    }
+                    None => {
+                        discard(&mut r, len)?;
+                        respond(&mut w, "403 Forbidden", 1, "")?;
+                    }
+                }
+            }
+            _ => {
+                discard(&mut r, len)?;
+                respond(&mut w, "404 Not Found", 1, "")?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Where an upload goes: `MainDB/UploadTemp_FMS/<key>/…` under the
+/// database folder, only in the session's own folder.
+fn upload_path(config: &Config, rel: &str, key: &str) -> Option<PathBuf> {
+    let rest = rel
+        .trim_start_matches('/')
+        .strip_prefix("MainDB/")?
+        .strip_prefix(UPLOAD_DIR)?
+        .strip_prefix('/')?;
+    let (k, _) = rest.split_once('/')?;
+    if k != key {
+        return None;
+    }
+    safe_join(&config.host.dir.join(UPLOAD_DIR), &percent_decode(rest)?)
+}
+
+/// `%xx` escapes of a URI path.
+fn percent_decode(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            let h = std::str::from_utf8(b.get(i + 1..i + 3)?).ok()?;
+            out.push(u8::from_str_radix(h, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn save(r: &mut impl Read, path: &PathBuf, len: u64) -> io::Result<()> {
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    let mut f = std::fs::File::create(path)?;
+    let n = io::copy(&mut r.take(len), &mut f)?;
+    if n != len {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "upload cut short",
+        ));
+    }
+    Ok(())
+}
+
+fn discard(r: &mut impl Read, len: u64) -> io::Result<()> {
+    io::copy(&mut r.take(len), &mut io::sink()).map(|_| ())
+}
+
+fn json(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// The database folder and each hosted file, as FileMaker Server lists them.
+fn file_list(config: &Config) -> String {
+    let entry = |path: &str, sub: bool| {
+        format!(
+            "\t\t{{\n\t\t\t\"AcceptEARPassword\" : false,\n\t\t\t\"AcceptEncrypted\" : true,\n\t\t\t\"AcceptUnencrypted\" : true,\n\t\t\t\"DenyGuestAndAutoLogin\" : false,\n\t\t\t\"RequiresDBPasswords\" : true,\n\t\t\t\"SupportSubfolder\" : {sub},\n\t\t\t\"displayPath\" : \"Databases/{p}\",\n\t\t\t\"uri\" : \"MainDB/{p}\"\n\t\t}}",
+            p = json(path)
+        )
+    };
+    let mut items = vec![entry("", true)];
+    items.extend(config.host.files.iter().map(|f| entry(&f.name, false)));
+    format!(
+        "{{\n\t\"data\" : \n\t[\n{}\n\t],\n\t\"result\" : 0\n}}\n",
+        items.join(",\n")
+    )
+}

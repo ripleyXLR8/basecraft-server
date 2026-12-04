@@ -5,12 +5,14 @@ use std::sync::Arc;
 
 use basecraft_server::{Config, hosting, random_u64, serve, tls};
 
-const USAGE: &str = "usage: basecraft-server [--port N] [--bind IP] [--name NAME] [--databases DIR]                      [--tls-cert PEM --tls-key PEM | --tls-self-signed]";
+const USAGE: &str = "usage: basecraft-server [--port N] [--bind IP] [--name NAME] [--databases DIR]                      [--tls-cert PEM --tls-key PEM | --tls-self-signed] [--https-port N]";
 
 fn main() -> ExitCode {
     // ponytail: IPv4 only by default (NET-01 B-1 wants IPv4 and IPv6); use --bind :: for IPv6.
     let mut bind = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
     let mut port = 5003u16;
+    // FileMaker Pro uploads container data above about 1 MB there (0: off).
+    let mut https_port = 443u16;
     let mut name = std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
         .unwrap_or_else(|_| "basecraft".into());
@@ -28,6 +30,7 @@ fn main() -> ExitCode {
         let v = args.next();
         let ok = match (a.as_str(), v) {
             ("--port", Some(v)) => v.parse().map(|p| port = p).is_ok(),
+            ("--https-port", Some(v)) => v.parse().map(|p| https_port = p).is_ok(),
             ("--bind", Some(v)) => v.parse().map(|b| bind = b).is_ok(),
             ("--name", Some(v)) => {
                 name = v;
@@ -114,9 +117,34 @@ fn main() -> ExitCode {
         env!("CARGO_PKG_VERSION"),
         if tls.is_some() { ", TLS and clear" } else { "" }
     );
+    let tls = tls.map(Arc::new);
+    // The HTTPS port uses the 5003 certificate, or a self-signed one.
+    let https = match &tls {
+        _ if https_port == 0 => None,
+        Some(t) => Some(t.clone()),
+        None => match tls::self_signed(vec![name.clone(), "localhost".into()]) {
+            Ok((t, _)) => Some(Arc::new(t)),
+            Err(e) => {
+                eprintln!("HTTPS: {e}");
+                None
+            }
+        },
+    };
     let mut config = Config::new(name, Arc::new(host));
-    config.tls = tls.map(Arc::new);
+    config.tls = tls;
+    config.https_port = https_port;
     let config = Arc::new(config);
+    if let Some(cert) = https {
+        let addr = SocketAddr::new(bind, https_port);
+        match TcpListener::bind(addr) {
+            Ok(l) => {
+                eprintln!("HTTPS (container uploads) on {addr}");
+                let c = config.clone();
+                std::thread::spawn(move || basecraft_server::http::serve(l, cert, c));
+            }
+            Err(e) => eprintln!("bind {addr}: {e}; large container uploads will fail"),
+        }
+    }
     match serve(listener, config) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

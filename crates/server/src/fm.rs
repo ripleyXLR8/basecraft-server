@@ -15,8 +15,11 @@ pub const CMD_OPEN: [u8; 4] = [0x29, 0x23, 0x00, 0x00];
 pub const CMD_LIST: [u8; 4] = [0x62, 0x13, 0x10, 0x00];
 /// W-9.
 pub const SERVER_PRODUCT: &str = "Server 26.0.3";
-/// W-10. Meaning unknown (NET-02 U3); the observed value is sent as is.
-pub const SERVER_PROPERTIES: &str = "port=443;ssl=true;clientPort=80;clientSSL=false;authID=";
+/// W-10: `port` is the host's HTTPS port, where FileMaker Pro uploads
+/// large container data (containers.md §6); the rest is sent as observed.
+pub fn server_properties(https_port: u16) -> String {
+    format!("port={https_port};ssl=true;clientPort=80;clientSSL=false;authID=")
+}
 
 const XOR: u8 = 0x5A;
 
@@ -86,7 +89,7 @@ pub fn parse_connect(d: &mut Decoder) -> Result<ConnectArgs> {
 }
 
 /// Server identification block (NET-02 B-4).
-pub fn server_block(header: &[u8; 18], name: &str, server_id: &str) -> Vec<u8> {
+pub fn server_block(header: &[u8; 18], name: &str, server_id: &str, https_port: u16) -> Vec<u8> {
     let mut b = header.to_vec();
     let mut field = |s: &str| {
         let x = xs_encode(s);
@@ -98,7 +101,7 @@ pub fn server_block(header: &[u8; 18], name: &str, server_id: &str) -> Vec<u8> {
     field(SERVER_PRODUCT);
     b.extend_from_slice(&[0x15, 0x20, 0x20]);
     b.extend_from_slice(&xs_encode(server_id));
-    let x = xs_encode(SERVER_PROPERTIES);
+    let x = xs_encode(&server_properties(https_port));
     b.push(x.len() as u8);
     b.extend_from_slice(&x);
     b.push(0);
@@ -237,7 +240,12 @@ mod tests {
              0098  342e0909 16673c3b 36293f61 3b2f2e32 131e6700 01000000 00",
         );
         let header: [u8; 18] = v2[8..26].try_into().unwrap_or_else(|_| panic!());
-        let block = server_block(&header, "fms-basecraft", "FFEEDDCCBBAA99887766554433221100");
+        let block = server_block(
+            &header,
+            "fms-basecraft",
+            "FFEEDDCCBBAA99887766554433221100",
+            443,
+        );
         assert_eq!(block.len(), 140);
         assert_eq!(connect_reply(0x4478_94D9, &block), v2);
     }

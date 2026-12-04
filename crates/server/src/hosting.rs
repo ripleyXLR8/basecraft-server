@@ -79,6 +79,8 @@ pub struct Hosted {
 /// The hosted files.
 #[derive(Default)]
 pub struct Host {
+    /// The database folder (empty when none).
+    pub dir: std::path::PathBuf,
     pub files: Vec<Hosted>,
     /// Sessions to notify of changes (`REQUEST_NOTIFICATION`).
     pub subs: Mutex<Vec<crate::notify::Sub>>,
@@ -115,6 +117,7 @@ impl Host {
             }
         }
         Ok(Host {
+            dir: dir.to_path_buf(),
             files,
             ..Host::default()
         })
