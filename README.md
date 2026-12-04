@@ -17,8 +17,8 @@ Every `.fmp12` file at the top of `DIR` is hosted. With a TLS option, clients th
 
 | Measure | Count |
 |---|---|
-| Documented | 18 of 35 milestones |
-| Implemented | 12 of 35 |
+| Documented | 19 of 35 milestones |
+| Implemented | 13 of 35 |
 | Verified with FileMaker Pro 26 | 15 of 35 |
 
 The details, area by area, are in [docs/STATUS.md](docs/STATUS.md).

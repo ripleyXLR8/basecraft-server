@@ -6,13 +6,13 @@ Last updated: 2026-12-04.
 
 | Measure | Count |
 |---|---|
-| Documented | 18 of 35 milestones |
-| Implemented | 12 of 35 |
+| Documented | 19 of 35 milestones |
+| Implemented | 13 of 35 |
 | Verified with FileMaker Pro 26 | 15 of 35 |
 
 ```
-Documented   ▓▓▓▓▓▓▓▓▓▓░░░░░░░░░░  18/35
-Implemented  ▓▓▓▓▓▓▓░░░░░░░░░░░░░  12/35
+Documented   ▓▓▓▓▓▓▓▓▓▓▓░░░░░░░░░  19/35
+Implemented  ▓▓▓▓▓▓▓░░░░░░░░░░░░░  13/35
 Verified     ▓▓▓▓▓▓▓▓▓░░░░░░░░░░░  15/35
 ```
 
@@ -43,7 +43,7 @@ Protocol documentation, in our own words: [docs/protocol/](protocol/).
 | NET-10 Change notifications to other clients | 2 | ✅ capture ([notifications.md](protocol/notifications.md)) | ✅ `Notify` on the client's own connection for record and structure changes, 250 ms coalescing | 3 | ✅ |
 | NET-11 End of session, reconnection | 1 | ✅ capture | ✅ close and connection loss release locks; a session resumes on a new TCP connection with its connection id; `Reconnect` | 2 | ✅ |
 | NET-12 Containers and streaming | 3 | ⬜ | ⬜ | — | ⬜ |
-| NET-13 Find, sort, summaries and scripts run on the server | 2 | 🟡 capture: finds and summaries ([find.md](protocol/find.md) §6); sort, sub-summaries and `GetSummary` are client side (§7); Perform Script on Server is `0x1E`; value-list reply to capture | 🚧 find, projection and join steps over the indexes (missing indexes computed), unstored calculations evaluated on the host, date patterns, summary steps (every kind; weighted, sub-totaled and restarted ones as plain); all 122 captured programs answered like FileMaker Server; Perform Script on Server refused with error 3 (script engine: HOST-04); value lists to do | 8 | ✅ finds, summaries, sort and `GetSummary`, Perform Script on Server refused |
+| NET-13 Find, sort, summaries, value lists and scripts run on the server | 2 | ✅ capture: finds, summaries and value lists ([find.md](protocol/find.md) §6, §8); sort, sub-summaries and `GetSummary` are client side (§7); Perform Script on Server is `0x1E`; weighted, sub-totaled and restarted summaries not captured | ✅ find, projection and join steps over the indexes (missing indexes computed), unstored calculations evaluated on the host, date patterns, summary steps (every kind; weighted, sub-totaled and restarted ones as plain), value-list steps (one or two fields, multi-line text, long lists in parts); all 144 captured programs answered like FileMaker Server; Perform Script on Server refused with error 3 (script engine: HOST-04) | 10 | ✅ finds, summaries, sort and `GetSummary`, value lists (pop-up menu, drop-down list, checkboxes, radio buttons, `ValueListItems`), Perform Script on Server refused |
 | NET-14 TLS | 2 | ✅ capture + public doc ([tls.md](protocol/tls.md)); `Notify` over TLS to check | ✅ TLS 1.2/1.3 and clear on one port, chosen by the first octet | 1 | ✅ trusted certificate and host name: green padlock, login, edit, commit |
 | NET-15 HTTPS tunnel | 3 | ⬜ | ⬜ | — | ⬜ |
 | NET-16 Persistent client cache | 3 | ⬜ | ⬜ | — | ⬜ |
@@ -112,3 +112,4 @@ Protocol documentation, in our own words: [docs/protocol/](protocol/).
 | 2026-12-03 | Tested with a real association file: joins with `≠`, `<`, `≤`, `>`, `≥` and `×` relationships (a type-ahead portal was empty, now shows the same rows as a local file); a connection id the host never issued gets `BAD_PARAM` as on FileMaker Server, so FileMaker Pro reconnects after a server restart instead of failing its logins with 212; `fmapp` shared with all users. |
 | 2026-12-03 | Second pass with the association file: a `Tickle` whose string padding is zero (not `CFM`) was refused, and FileMaker Pro then lost the file; a projection from a record-id set sent by the client returned nothing (a portal two relationships away was empty); a value-list step (`13`), not answered yet, made FileMaker Pro loop at full CPU and is now refused. Finds on text, numbers, dates, `*`, `=`, `==`, `!`, `...`, quotes and patterns found the same counts as a local copy. |
 | 2026-12-04 | Summaries, sort and Perform Script on Server (NET-13, [find.md](protocol/find.md) §6–7, [commands.md](protocol/commands.md)): captured on a 3 000-record table, a sort is done by the client after one `DOWNLOAD_LIST` of the found set, and so are sub-summaries, running totals and `GetSummary` on a sorted set; while the found set is unsorted the client asks the host for each summary field with a `QUERY` summary step. basecraft-server answers total, count, average, minimum, maximum, standard deviation, fraction of total and running totals over all records or a found set, digit for digit like FileMaker Server (35 more captured programs replayed, 122 in all). Perform Script on Server (`0x1E`) gets error 3: FileMaker Pro 26's script carries on with `Get ( LastError )` = 3. Checked with FileMaker Pro 26 on basecraft-server: the same summary values as on FileMaker Server, sort and `GetSummary` by region. |
+| 2026-12-04 | Value lists (NET-13, [find.md](protocol/find.md) §8, [commands.md](protocol/commands.md)): captured on lists fed by one field, two fields, the second only, sorted by the second, related values only, numbers, dates, multi-line text and 4 000 values, shown as pop-up menus, drop-down lists, checkboxes and radio buttons and read by `ValueListItems`. The client asks the host with a `QUERY` value-list step (opcode `13`): one row per index key with its first record's texts, long lists in 1000-octet parts. Related values come from a join step and custom values from the schema, both without the host's help. basecraft-server answers the 22 programs of the session octet for octet like FileMaker Server (144 in all); FileMaker Pro 26 shows the same lists on basecraft-server as on FileMaker Server. |

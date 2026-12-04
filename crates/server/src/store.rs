@@ -265,33 +265,13 @@ impl Store {
     /// whole values for text, typed keys read in the file's formats for
     /// numbers, dates and times.
     fn computed_index(&self, table: &[u8], field: u32) -> find::Index {
-        use fmp12::schema::DataType as D;
-        use fmstore::fields::DataType as T;
-        use fmstore::index as ix;
         let mut idx = find::Index::new();
         let Some((ty, lang, values)) = self.values(table, field) else {
             return idx;
         };
         let loc = self.number_locale();
         for (id, text) in values {
-            let typed = |t| {
-                ix::typed_keys(&text, t, &loc)
-                    .into_iter()
-                    .map(|k| (0, k))
-                    .collect()
-            };
-            let keys: Vec<(u8, Vec<u8>)> = match ty {
-                D::Text if text.is_empty() => vec![(0, ix::EMPTY_KEY.to_vec())],
-                D::Text => ix::value_keys(&text, lang)
-                    .map(|ks| ks.into_iter().map(|(s, k)| (s.byte(), k)).collect())
-                    .unwrap_or_default(),
-                D::Number => typed(T::Number),
-                D::Date => typed(T::Date),
-                D::Time => typed(T::Time),
-                D::Timestamp => typed(T::Timestamp),
-                _ => Vec::new(),
-            };
-            for k in keys {
+            for k in index_keys(&text, ty, lang, &loc) {
                 idx.entry(k).or_default().insert(id);
             }
         }
@@ -917,6 +897,37 @@ fn entry_item(e: &Entry) -> Option<(fmstore::tree::ItemKey, Vec<u8>)> {
             _ => None,
         },
         _ => None,
+    }
+}
+
+/// The index keys of one stored value, as (sub-index, key): words and
+/// whole values for text, a typed key read in the file's formats for
+/// numbers, dates and times.
+pub fn index_keys(
+    text: &str,
+    ty: fmp12::schema::DataType,
+    lang: fmstore::index::Lang,
+    loc: &cal02::Locale,
+) -> Vec<(u8, Vec<u8>)> {
+    use fmp12::schema::DataType as D;
+    use fmstore::fields::DataType as T;
+    use fmstore::index as ix;
+    let typed = |t| {
+        ix::typed_keys(text, t, loc)
+            .into_iter()
+            .map(|k| (0, k))
+            .collect()
+    };
+    match ty {
+        D::Text if text.is_empty() => vec![(0, ix::EMPTY_KEY.to_vec())],
+        D::Text => ix::value_keys(text, lang)
+            .map(|ks| ks.into_iter().map(|(s, k)| (s.byte(), k)).collect())
+            .unwrap_or_default(),
+        D::Number => typed(T::Number),
+        D::Date => typed(T::Date),
+        D::Time => typed(T::Time),
+        D::Timestamp => typed(T::Timestamp),
+        _ => Vec::new(),
     }
 }
 

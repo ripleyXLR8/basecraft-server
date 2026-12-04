@@ -69,6 +69,7 @@ What the client sent, in order. "→ n" gives the reply size in octets.
 | Find | `0x56` QUERY (the find request) → ids; `0x5A` of the found record; `0x56`, `0x5A` for its portal |
 | Sort | one `0x5A` on five records; on 3 000 records one `0x5C` DOWNLOAD_LIST of the whole found set. The sort itself happens on the client (confirmed, [find.md](find.md) §7) |
 | Summary fields | one `0x56` with a summary step per summary field, while the found set is unsorted ([find.md](find.md) §6) |
+| Value list from a field | one `0x56` with a value-list step the first time the list is needed; related values only: a join step and `0x5C` of the related records; custom values: nothing ([find.md](find.md) §8) |
 | Edit | the first keystroke sends `0x3C` LOCK on `[129].[5].[5]` |
 | Commit | `0x0E` UPLOAD_LIST_TO_TEMP (the changed fields), `0x46` COMMIT_RECORDS, `0x67` TRANSACTION_INFO. No UNLOCK: the commit releases the record lock (confirmed) |
 | New record | `0x47` CREATE_RECORD → record id; `0x48` NEXT_SERIAL; `0x56`; on commit `0x0E`, `0x46` |
@@ -140,6 +141,7 @@ Below the u32 and u8 at the top come five texts: the client's user name (shown t
 - Reply: the program's node `[3]` (the steps' record-id sets), u32 length, 19 zero octets; u16 error 0, also when nothing matches. (confirmed)
 - Full layout, finder encoding and how the client combines requests, omit, constrain and extend: [find.md](find.md).
 - Summary fields: a summary step, opcode `0f` ([find.md](find.md) §6). (confirmed)
+- Value lists fed by a field: a value-list step, opcode `13` ([find.md](find.md) §8). (confirmed)
 - Sort, Show All and Show Omitted send no QUERY. (confirmed)
 
 ### `0x3C` LOCK
@@ -223,7 +225,7 @@ FileMaker Pro 26.0.1 listed, opened, browsed, edited, extended and pruned a file
 | `0x0F` | as `0x5A` | as `0x5A` without the final u16 error |
 | `0x5A` missing | | 20 zero octets, `ff ff`, 6 zero octets |
 | `0x5C` | the id list is a stream of record-id set items | `80`, per record a push of its id and its entries, then a pop; one more pop; u32 length, 21 zero octets |
-| `0x56` | find, projection and join steps (find.md §2) | node `[3]` as a stream: `80`, per result `20 xx 80` + record-id set item + `40`, then `40`; u32 length, 19 zero octets. Byte-identical to FileMaker Server on all 122 captured programs (find.md §9) |
+| `0x56` | find, projection, join, summary and value-list steps (find.md §2) | node `[3]` as a stream: `80`, per result `20 xx 80` + record-id set item + `40`, then `40`; u32 length, 19 zero octets. Byte-identical to FileMaker Server on all 144 captured programs (find.md §10) |
 | `0x56` summary | summary step (find.md §6) | node `[3].[1]`: key 0 = u32 length + number text, key 0x12 = u32 21 |
 | `0x1E` | | u16 error 3 |
 | `0x3C` | | an item lock that exists: the item's modification count (key 252) as a length-prefixed integer, u8 2, u16 0; missing item: `00 00 00`; other locks: `00 00` |
