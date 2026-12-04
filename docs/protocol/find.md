@@ -265,7 +265,7 @@ u32   length, then the first field's text in UTF-8
 
 Not captured: lists from a field of another file, from a repeating field, or from an unstored calculation, and what key 10 changes.
 
-Live, FileMaker Pro 26 once opened a second connection to send one of two value-list programs it needed at the same moment; FileMaker Server answered it there, basecraft-server refuses programs from a connection that is not the session's, and the client then sent the program again on its first connection. (confirmed once)
+**Extra TCP connection.** Live, FileMaker Pro 26 opened a second TCP connection to send one of two value-list programs it needed at the same moment, while the first was still waiting for its reply (seen twice). On that connection its first request was the `Perform` itself, quoting the session's connection id: no `_is_a`, no `Connect`, no `Reconnect`; GIOP request ids start again at 2. When the reply came it closed that connection with a GIOP `CloseConnection`. (confirmed) The host must serve such a request with the session of that connection id (its logins and open files), and the end of the extra connection must not end the session. FileMaker Server does; basecraft-server does too since 2026-12-04 (before, it answered "not logged in" and the client sent the program again on its first connection). (confirmed)
 
 ## 9. basecraft-server
 

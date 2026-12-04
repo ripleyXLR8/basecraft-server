@@ -433,6 +433,26 @@ fn two_clients_lock_notify_resume() {
     let r = b.perform(0x5A, file, &st.done());
     let york = fmp12::save::encode_text("York");
     assert!(r.windows(york.len()).any(|w| w == york));
+
+    // A request for A's live session on an extra TCP connection, as
+    // FileMaker Pro sends one while another is in progress (find.md §8):
+    // served with A's login; closing that connection leaves A's session.
+    let s = ok(TcpStream::connect(addr));
+    ok(s.set_read_timeout(Some(Duration::from_secs(10))));
+    let mut extra = Client {
+        s,
+        id: 2,
+        conn: a.conn,
+        salt: a.salt,
+        notified: Vec::new(),
+        host_ids: Vec::new(),
+    };
+    let mut st = Push::default();
+    st.raw(&[0; 20]).raw(&[0xff, 0xff, 0]).key(&rec);
+    let r = extra.perform(0x5A, file, &st.done());
+    assert!(r.windows(york.len()).any(|w| w == york));
+    drop(extra);
+    std::thread::sleep(Duration::from_millis(300));
     assert_eq!(lock(&mut a, file, &rec)[..2], [1, 0]);
     let _ = std::fs::remove_dir_all(dir);
 }
