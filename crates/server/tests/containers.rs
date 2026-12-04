@@ -6,6 +6,7 @@
 mod common;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use basecraft_server::containers::{self, ALREADY_STORED};
 use basecraft_server::hosting::Host;
@@ -30,7 +31,7 @@ fn done() -> Vec<u8> {
 
 struct T {
     dir: PathBuf,
-    host: Host,
+    host: Arc<Host>,
     table: u32,
     pic: u32,
     open: u32,
@@ -88,7 +89,7 @@ fn setup(tag: &str) -> T {
         &entries,
     ));
     ok(std::fs::write(&path, bytes));
-    let host = ok(Host::open_dir(&dir, || 0x8786_5d2f));
+    let host = Arc::new(ok(Host::open_dir(&dir, || 0x8786_5d2f)));
     let t = T {
         dir,
         host,
@@ -232,7 +233,7 @@ impl T {
         let mut st = Push::default();
         st.data(stream).raw(&[0; 16]).u16(0xffff).u8(0);
         st.key(&[self.tp()]).key(&[fmp12::save::path_elem(field)]);
-        st.text(folder).raw(&[0; 14]);
+        st.text(folder).raw(&[0; 16]);
         self.run(s, 0x58, &st.done())
     }
 
@@ -468,4 +469,145 @@ fn safe_join_refuses_escapes() {
     for bad in ["../x", "a/../../x", "C:/x", "a\\..\\x"] {
         assert_eq!(containers::safe_join(b, bad), None, "{bad}");
     }
+}
+
+/// What FileMaker Pro sends in `UPLOAD_BINARY` once the data went over
+/// HTTPS (containers.md §6): an empty `FILE` stream and the node `[32]`
+/// naming it, with the upload folder at key 130.
+fn item_uploaded(name: &str, folder: &str) -> Vec<u8> {
+    let mut s = Stored::new(name, Vec::new());
+    s.streams.retain(|t, _| t == b"FNAM");
+    s.streams.insert(*b"FILE", Vec::new());
+    let mut b = vec![0x80];
+    b.extend(fmp12::save::kv_raw(&[2], &s.directory()));
+    b.extend(fmp12::save::kv_raw(&[4], &s.hash()));
+    b.extend([0x20, 0x20, 0x80, 0x18, 4]);
+    b.extend(b"FILE");
+    b.extend(fmp12::save::kv_raw(
+        &[130],
+        &fmp12::save::encode_text(folder),
+    ));
+    b.extend([0x40, 0x18, 4]);
+    b.extend(b"FILE");
+    b.extend(fmp12::write::encode(&fmp12::write::Item::KvLong {
+        key: b"FNAM".to_vec(),
+        data: s.streams[b"FNAM"].clone(),
+    }));
+    b.push(0x40);
+    b
+}
+
+/// Reads one HTTP reply: status line and headers, then the body.
+fn http_reply(r: &mut impl std::io::BufRead) -> (String, String) {
+    let mut head = String::new();
+    loop {
+        let mut l = String::new();
+        ok(r.read_line(&mut l));
+        if l == "\r\n" || l.is_empty() {
+            break;
+        }
+        head.push_str(&l);
+    }
+    let len = head
+        .lines()
+        .find_map(|l| l.strip_prefix("Content-Length: "))
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0);
+    let mut body = vec![0; len];
+    ok(r.read_exact(&mut body));
+    (head, String::from_utf8_lossy(&body).into_owned())
+}
+
+#[test]
+fn large_data_over_https() {
+    use std::io::{BufReader, Write};
+    let t = setup("ctr-https");
+    let mut s = t.session();
+    let mut config = basecraft_server::Config::new("test-host".into(), t.host.clone());
+    // A live session with connection id 7: session key 7 << 32 | 1.
+    let key = (7u64 << 32 | 1).to_string();
+    if let Ok(l) = config.live.get_mut() {
+        l.insert(7, Arc::new(std::sync::Mutex::new(Session::new(SALT))));
+    }
+    let config = Arc::new(config);
+    let l = ok(std::net::TcpListener::bind("127.0.0.1:0"));
+    let addr = ok(l.local_addr());
+    let (cert, _) = ok(basecraft_server::tls::self_signed(vec!["localhost".into()]));
+    std::thread::spawn(move || basecraft_server::http::serve(l, Arc::new(cert), config));
+    let sock = ok(std::net::TcpStream::connect(addr));
+    let mut w = ok(sock.try_clone());
+    let mut r = BufReader::new(sock);
+
+    // An unknown session key is refused.
+    ok(w.write_all(
+        b"GET /fmws HTTP/1.1
+X-FMS-Command: getfilelist
+X-FMS-Session-Key: 99
+
+",
+    ));
+    assert!(http_reply(&mut r).0.starts_with("HTTP/1.1 403"));
+    // The folders, then where to upload for the file.
+    ok(write!(
+        w,
+        "GET /fmws HTTP/1.1
+X-FMS-Command: getfilelist
+X-FMS-Session-Key: {key}
+
+"
+    ));
+    let (h, body) = http_reply(&mut r);
+    assert!(h.contains("X-FMS-Result: 0"));
+    assert!(body.contains("\"uri\" : \"MainDB/Test.fmp12\""));
+    ok(write!(
+        w,
+        "GET /fmws/MainDB/Test.fmp12 HTTP/1.1
+X-FMS-Command: getdatabaseuploadinfo
+X-FMS-Session-Key: {key}
+
+"
+    ));
+    let folder = format!("MainDB/UploadTemp_FMS/{key}/RC_Data_FMS/Test/");
+    assert!(
+        http_reply(&mut r)
+            .1
+            .contains(&format!("\"rc-upload-uri\" : \"{folder}\""))
+    );
+    // Another session's folder is refused; the own one is written.
+    let big = png(2_500_000);
+    let put = |k: &str| {
+        format!(
+            "PUT /fmws/{}big.png HTTP/1.1
+X-FMS-Command: upload
+X-FMS-Session-Key: {key}
+X-FMS-Rename: FILE
+Content-Length: {}
+Expect: 100-continue
+
+",
+            folder.replace(&key, k),
+            big.len()
+        )
+    };
+    for (k, status) in [("123", "HTTP/1.1 403"), (key.as_str(), "HTTP/1.1 200")] {
+        ok(w.write_all(put(k).as_bytes()));
+        assert!(http_reply(&mut r).0.starts_with("HTTP/1.1 100"));
+        ok(w.write_all(&big));
+        assert!(http_reply(&mut r).0.starts_with(status));
+    }
+
+    // `UPLOAD_BINARY` names the uploaded file: the host stores it inside
+    // the file (sliced) and removes the upload.
+    assert_eq!(
+        t.upload(&mut s, t.pic, "", &item_uploaded("big.png", &folder)),
+        uploaded(1, 0)
+    );
+    let st = t.stored();
+    assert_eq!(st[&1].data(), big);
+    assert_eq!(st[&1].name, "big.png");
+    let up = t.dir.join("UploadTemp_FMS").join(&key);
+    assert!(!up.join("RC_Data_FMS/Test/big.png").exists());
+    // An upload folder outside UploadTemp_FMS is refused.
+    let r = t.upload(&mut s, t.pic, "", &item_uploaded("big.png", "MainDB/../"));
+    assert_ne!(r[r.len() - 2..], [0, 0]);
 }

@@ -47,16 +47,28 @@ pub fn safe_join(base: &Path, rel: &str) -> Option<PathBuf> {
 
 /// The streams of an uploaded container, by tag: inline values
 /// (`KvLong`) and values sliced under `[tag]` (key 0 the size, keys 1…
-/// the slices). `[32]` holds the path of data sent beforehand over HTTP.
-pub fn streams(item: &[Entry]) -> (BTreeMap<[u8; 4], Vec<u8>>, bool) {
+/// the slices). `[32]` names data uploaded beforehand over HTTPS: the
+/// streams it lists (empty values named by their tag) and, at key 130,
+/// the upload folder (containers.md §6).
+pub fn streams(item: &[Entry]) -> (BTreeMap<[u8; 4], Vec<u8>>, Option<Uploaded>) {
     let mut out: BTreeMap<[u8; 4], Vec<u8>> = BTreeMap::new();
-    let mut by_http = false;
+    let mut http: Option<Uploaded> = None;
     for e in item {
         let Ok(chunks) = fmp12::chunk::parse(&e.item) else {
             continue;
         };
         for c in chunks {
+            let up = e.path.as_slice() == [vec![32]];
             match (e.path.as_slice(), c) {
+                (_, Chunk::Kv { key: 130, data }) if up => {
+                    http.get_or_insert_default().folder = fmp12::text(data);
+                }
+                (_, Chunk::Data(d)) if up => {
+                    if let Ok(tag) = <[u8; 4]>::try_from(d) {
+                        http.get_or_insert_default().tags.push(tag);
+                    }
+                }
+                (_, _) if up => {}
                 ([], Chunk::KvLong { key, data }) => {
                     if let Ok(tag) = <[u8; 4]>::try_from(key) {
                         out.insert(tag, data.to_vec());
@@ -67,12 +79,20 @@ pub fn streams(item: &[Entry]) -> (BTreeMap<[u8; 4], Vec<u8>>, bool) {
                         out.entry(tag).or_default().extend_from_slice(data);
                     }
                 }
-                ([n], _) if n.as_slice() == [32] => by_http = true,
                 _ => {}
             }
         }
     }
-    (out, by_http)
+    (out, http)
+}
+
+/// Container data uploaded over HTTPS before `UPLOAD_BINARY`.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Uploaded {
+    /// Streams whose data is the uploaded file.
+    pub tags: Vec<[u8; 4]>,
+    /// `MainDB/UploadTemp_FMS/<session key>/RC_Data_FMS/<file>/`.
+    pub folder: String,
 }
 
 /// Raw key of a value item: a short key as its path integer, a long key
@@ -148,9 +168,26 @@ impl Store {
         item: &[Entry],
     ) -> Result<(u32, bool)> {
         let t = fmp12::path_int(table).ok_or("bad table key")?;
-        let (mut streams, by_http) = streams(item);
-        if by_http {
-            return Err("container data sent over HTTP: not supported".into());
+        let (mut streams, http) = streams(item);
+        if let Some(up) = http {
+            // The uploaded file, named as the container (`FNAM`), in the
+            // folder the client uploaded to (http.rs).
+            let name = name_of(&Stored {
+                streams: streams.clone(),
+                ..Stored::default()
+            });
+            let rel = up
+                .folder
+                .strip_prefix("MainDB/")
+                .filter(|r| r.starts_with(crate::http::UPLOAD_DIR))
+                .ok_or("upload outside the upload folder")?;
+            let dir = self.path.parent().unwrap_or(Path::new("."));
+            let path = safe_join(dir, &format!("{rel}{name}")).ok_or("bad upload path")?;
+            let data = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            for tag in up.tags {
+                streams.insert(tag, data.clone());
+            }
+            let _ = std::fs::remove_file(&path);
         }
         let data_tag = streams
             .keys()

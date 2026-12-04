@@ -2,7 +2,7 @@
 
 What FileMaker Pro 26 and FileMaker Server 26 exchange when a user inserts, views, exports, replaces and deletes container data (pictures, PDF, any file) in a hosted file: data stored inside the file, and data stored outside it (open and secure external storage).
 
-Observed between FileMaker Pro 26.0.1 and FileMaker Server 26.0.3 on a test file (table Contacts) with three container fields: `Pic` (inside the file), `PicOpen` (open storage, folder `"Contacts/PicOpen/"`) and `PicSec` (secure storage, fewer folders). Inserted: a 383-octet PNG, a 386-octet PDF, a 200 KB PNG and a 3 MB file of random octets, with Insert File, then exported with Export Field Contents. A copy of the hosted file and its external folder was taken from the server afterwards.
+Observed between FileMaker Pro 26.0.1 and FileMaker Server 26.0.3 on two test files. The first (table Contacts) has with three container fields: `Pic` (inside the file), `PicOpen` (open storage, folder `"Contacts/PicOpen/"`) and `PicSec` (secure storage, fewer folders). Inserted: a 383-octet PNG, a 386-octet PDF, a 200 KB PNG and a 3 MB file of random octets, with Insert File, then exported with Export Field Contents. A copy of the hosted file and its external folder was taken from the server afterwards. The second (table Media, fields `Pic` and `Doc` inside the file) received generated files of 54 KB (PNG), 1 KB (PDF), 3.2 MB (PDF), 5.9 MB (PNG) and 12 MB (random octets), exported again with Export Field Contents.
 
 Tags: **(confirmed)** seen in the captures and consistent across them; **(to verify)** fits the bytes, needs a targeted capture.
 
@@ -35,7 +35,7 @@ After the user picks a file, the client sends one `0x58` per container, before i
 
 | From the top | Content |
 |---|---|
-| 14 octets | zero in every capture |
+| 16 octets | zero in every capture |
 | text | open storage: the folder the field's calculation gives (`Contacts/PicOpen/`); empty otherwise |
 | key | the field id (`[12]`) |
 | key | the table (`[129]`) |
@@ -85,7 +85,8 @@ Reply: `80`, the values of the node whose keys are listed, `40`, u32 length, 21 
   - each reply is a stream piece, u32 length, an 18-octet **position**, 3 zero octets, u8 2, u16 0; the pieces end between entries;
   - the client sends the same request again with the position in its error-information block (4 zero octets, then the 18 octets, in place of 16 zeros and `ff ff`);
   - the last reply has a zero position.
-  - The position's content is the host's own business: FileMaker Server's looks like page numbers and offsets. (confirmed for the mechanism; the meaning of its octets is not needed)
+  - FileMaker Server sent the **same** position in every piece of one download (two 8-octet halves that look like page numbers and offsets, then `00 01`), and the client repeated the same command header (transaction id included): the host keeps the progress itself. (confirmed, 12 MB in 12 pieces)
+  - The client does not accept every position: with the offset in the first half and zeros in the second, FileMaker Pro 26 stopped after the first piece and the export failed silently; with the offset in both halves it read all pieces (3.2, 5.9 and 12 MB exported byte-identical from basecraft-server). (confirmed; which check the client makes is to verify)
 
 **Outside the file.** Before export the client sends `VERIFY_CONTAINER` `0x61`, request from the top: u8 0, the item id, the table key; reply u16: **0** for an item kept outside the file, **5** for one inside. (confirmed for these two cases; a missing file: to verify)
 
@@ -112,33 +113,59 @@ Reply: the file's octets as stored (encrypted for secure storage: the client dec
 
 Replacing a picture in record 1 (confirmed): `0x61` on the old item, `0x57` +1 on it (→ 2), `0x58` of the new content (→ new id), `0x5C` kind 1, then `0x57` −1 twice on the old item (→ 1, → 0), and the record commit. At 0 the item had left the store in the file copied afterwards: its node, its id in `[1].[7]` and its index node in `[1].[8]`. The header's last id (key 0) stayed. (confirmed)
 
-Clearing a field without a new content: (to verify; the client is expected to send one `0x57` −1).
+Replacing a picture in a second session on another file (confirmed): `0x61`, `0x57` +1 on the old item (→ 2), `0x58` (new id), `0x5C` kind 1, **one** `0x57` −1 on the old item (→ 1), then `0x0E` and `0x46`. FileMaker Server left the old item in the store with a use count of 1 although no record used it any more, in the file copied afterwards. (confirmed)
+
+The record commit lists a changed container field under its own sub-node `[T].[5].[R].[F]` (the new reference at key 1), not as a field id in `[T].[5].[R]` as for other fields. (confirmed)
+
+Deleting a record that holds a container: only `0x3C` and `0x46` (key R = 3), no `0x57`; FileMaker Server kept the item's use count. (confirmed) Clearing a container field with Set Field and an empty text sent nothing: the field was not changed. (confirmed; clearing it with the Delete key is to capture)
 
 Whether FileMaker Server removes an external file whose item went to 0: (to verify).
 
 ## 6. Large data over HTTPS
 
-The 3 MB file was not sent on port 5003 (confirmed):
-1. The client sent, over HTTPS to the host's port 443, `GET /fmws` and `GET /fmws/MainDB/<file name>` (the first time only), then
-   ```
-   PUT /fmws/MainDB/UploadTemp_FMS/<session key>/RC_Data_FMS/BCSchema/blob.bin
-   X-FMS-Command: upload
-   X-FMS-Session-Key: <session key>
-   X-FMS-Rename: FILE
-   X-FMS-Append-Checksum: false
-   Expect: 100-continue
-   ```
-   with the file as body. The session key is the connection id (high 32 bits) and the session id (low 32 bits) as a decimal number. Reply `200`, header `X-FMS-Result: 0`.
-2. It then sent `0x58` with an empty `FILE` stream (`18 04 'FILE'`) and a node `[32]` holding `FILE` and, at key 130, the temporary folder `MainDB/UploadTemp_FMS/<session key>/RC_Data_FMS/BCSchema/`. The host moved the uploaded file into the item (sliced) or into external storage.
+Container data above about 1 MB does not travel on port 5003 when it is inserted (confirmed for 3 MB, 3.2 MB, 5.9 MB and 12 MB files; 200 KB and 54 KB went on port 5003). The client uploads the file to the host's HTTPS port first, then sends a short `0x58` that names it. Reading it back is not affected: export and display use `0x5A` pieces on port 5003 (§4), 12 MB in twelve replies of about 1 MB.
 
-The port and protocol come from the server identification block of `Connect` (`port=443;ssl=true`). The certificate of port 443 was not checked by the client: a self-signed one was accepted (confirmed). The 1 MB threshold between the two paths is (to verify): 200 KB went on port 5003.
+The port comes from the server identification block of `Connect` (`port=443;ssl=true`, interfaces.md §2). The client accepted a self-signed certificate on that port. (confirmed)
 
-The content of the two `GET` replies (1 680 and 188 octets) is (to verify).
+**Session key.** Every request carries `X-FMS-Session-Key`: the decimal value of the connection id (high 32 bits) and the session id of the command headers (low 32 bits). (confirmed)
+
+**Requests**, once per session for the first two, then one upload per file, each on a new TLS connection (confirmed):
+
+1. `GET /fmws` with `X-FMS-Command: getfilelist`, `X-FMS-File-Types: 3`, `Accept: application/json`. Reply `200`, `X-FMS-Result: 0`, a JSON object `{"data": [...], "result": 0}`; each entry has `AcceptEARPassword`, `AcceptEncrypted`, `AcceptUnencrypted`, `DenyGuestAndAutoLogin`, `RequiresDBPasswords`, `SupportSubfolder`, `displayPath` and `uri`: first the database folder (`"Databases/"`, `"MainDB/"`, `SupportSubfolder` true), then one entry per hosted file (`"Databases/BCCont.fmp12"`, `"MainDB/BCCont.fmp12"`).
+2. `GET /fmws/MainDB/<file name>` with `X-FMS-Command: getdatabaseuploadinfo` and `X-FMS-Create-Folder: 1`. Reply `200`, `X-FMS-Result: 0`, `X-FMS-Error:` (empty), and
+   ```
+   {"data": {"db-upload-uri": "MainDB/UploadTemp_FMS/<session key>/",
+             "rc-upload-uri": "MainDB/UploadTemp_FMS/<session key>/RC_Data_FMS/<file name without extension>/"},
+    "result": 0}
+   ```
+3. `PUT /fmws/<rc-upload-uri><name of the inserted file>` with `X-FMS-Command: upload`, `X-FMS-Rename: FILE`, `X-FMS-Append-Checksum: false`, `Content-Type: application/octet-stream`, `Content-Length` and `Expect: 100-continue`. The host answers `100 Continue`, reads the body, then `200` with `X-FMS-Result: 0` and an empty body.
+
+On FileMaker Server the files land in `Databases/UploadTemp_FMS/<session key>/RC_Data_FMS/<file>/` and are moved away by the `0x58` that names them (the empty folders stay). (confirmed)
+
+**The `0x58` that follows** has the stack of §2. Its stream (confirmed):
+
+```
+80
+  key 2    directory: 2 streams, FILE of length 0, FNAM
+  key 4    MD5 over the streams as sent (FILE empty)
+  [32] 80
+    18 04 'FILE'            the stream whose data was uploaded (an empty value named by its tag)
+    key 130                 text: the rc-upload-uri folder
+  40
+  18 04 'FILE'              empty data stream
+  FNAM                      kind and name; the name is the uploaded file's
+40
+```
+
+The host takes the uploaded file `<folder><FNAM name>` as the `FILE` stream, stores the item as in §2 (sliced, inside the file here) and **recomputes key 4** over the real data: the item in the file afterwards has the MD5 of `FILE` + data + `FNAM`, not the one the client sent. The reply is the usual one (new id, error 0). (confirmed on the hosted file copied afterwards)
+
+**Thumbnails and streaming.** Neither these sessions nor the earlier ones sent `DOWNLOAD_THUMBNAIL` `0x60`, `GET_CONTAINER_URL` `0x62` or `TRANSFER_CONTAINER` `0x63`, even for a 1400 × 1400 picture of 5.9 MB shown in a 260 × 200 field: the client reads the whole picture and scales it itself. (confirmed) When a host uses them (interactive containers, audio and video, web clients) is (to verify).
 
 ## 7. basecraft-server
 
-`crates/server/src/containers.rs` (`Store::upload_binary`, `adjust_refcount`, `container_kind`, `read_external`, `select`) and `perform.rs` (`0x58`, `0x57`, `0x61`, `0x5F`, `0x5C` kind 1, pieces of `0x5A`).
+`crates/server/src/containers.rs` (`Store::upload_binary`, `adjust_refcount`, `container_kind`, `read_external`, `select`), `perform.rs` (`0x58`, `0x57`, `0x61`, `0x5F`, `0x5C` kind 1, pieces of `0x5A`) and `http.rs` (the HTTPS port of §6).
 
 - Items are written as in §1, with BaseCraft's `fmp12::containers` for the secure-storage key, encryption and folder, and for the MD5.
 - External data goes to `RC_Data_FMS/<file name>/<base directory>/` next to the hosted file, as on FileMaker Server; the first base directory of the file serves every field.
-- Not done: the HTTPS path of §6 (data above about 1 MB), thumbnails, streaming URLs, the removal of an external file no longer used, base directories other than the first.
+- The HTTPS port (443 by default, `--https-port`, announced in `Connect`) serves the three requests of §6 for live sessions only (session key checked against the live connection ids, uploads only into the session's own folder) and stores uploads in `UploadTemp_FMS/` of the database folder, with the 5003 certificate or a self-signed one. `0x58` reads the named upload, stores it and deletes it.
+- Not done: thumbnails, streaming URLs, interactive containers, the removal of an external file no longer used, base directories other than the first, uploads left behind by a session that ends before its `0x58`.

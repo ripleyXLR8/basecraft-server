@@ -398,7 +398,10 @@ fn download(f: &Hosted, s: &Session, h: &Header, p: &mut Pop) -> Option<Vec<u8>>
             let (piece, next) = piece(b, marks, from, room(s.cap));
             let mut pos = [0u8; 21];
             if let Some(n) = next {
+                // FileMaker Server's position has two 8-octet halves and
+                // ends `00 01`; the offset goes in both halves.
                 pos[..8].copy_from_slice(&(n as u64).to_be_bytes());
+                pos[8..16].copy_from_slice(&(n as u64).to_be_bytes());
                 pos[17] = 1;
             }
             r.data(piece).raw(&pos).u8(2).u16(0)
@@ -481,12 +484,12 @@ fn download_list(f: &Hosted, p: &mut Pop) -> Option<Vec<u8>> {
     Some(Push::default().data(&b).raw(&[0; 21]).done())
 }
 
-/// `0x58` UPLOAD_BINARY (containers.md §2): from the top, 14 octets
+/// `0x58` UPLOAD_BINARY (containers.md §2): from the top, 16 octets
 /// (zero), the open-storage folder as a text, the field key, the table
 /// key, u8, the error-information block and the container's stream. The
 /// reply names the container's id in the table's store.
 fn upload_binary(f: &Hosted, p: &mut Pop) -> Option<Vec<u8>> {
-    p.raw(14)?;
+    p.raw(16)?;
     let folder = p.text()?;
     let field = fmp12::path_int(p.key()?.first()?)?;
     let table = p.key()?.into_iter().next()?;
@@ -834,9 +837,17 @@ fn listed(list: &[Entry]) -> Option<Vec<(Change, u32)>> {
                 },
                 _ => continue,
             },
-            3 => (int(2)?, notify::RECORD_EDIT),
+            // A container field's change is listed under its own
+            // sub-node `[T].[5].[R].[F]` (containers.md §5).
+            n if n >= 3 => (int(2)?, notify::RECORD_EDIT),
             _ => continue,
         };
+        if out
+            .iter()
+            .any(|(c, _): &(Change, u32)| c.table == e.path[0] && c.record == record)
+        {
+            continue;
+        }
         let change = Change {
             table: e.path[0].clone(),
             record,
@@ -1204,12 +1215,20 @@ mod tests {
                 item: item(id, v),
             })
             .collect();
+        let mut list = list;
+        // An edited container field: listed under `[T].[5].[R].[F]`, twice.
+        for _ in 0..2 {
+            list.push(Entry {
+                path: vec![t.clone(), vec![5], vec![7], vec![2]],
+                item: fmp12::save::kv_raw(&[1], b"x"),
+            });
+        }
         let got: Vec<(u32, bool)> = listed(&list)
             .unwrap_or_default()
             .into_iter()
             .map(|(c, _)| (c.record, c.delete))
             .collect();
-        assert_eq!(got, [(5, false), (300, true), (40_001, false)]);
+        assert_eq!(got, [(5, false), (300, true), (40_001, false), (7, false)]);
     }
 
     #[test]

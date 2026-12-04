@@ -7,6 +7,7 @@ pub mod containers;
 pub mod find;
 pub mod fm;
 pub mod hosting;
+pub mod http;
 pub mod notify;
 pub mod perform;
 pub mod stack;
@@ -48,6 +49,8 @@ pub struct Config {
     /// Set: clients that open with a TLS handshake get TLS, the others are
     /// served in clear (NET-14, tls.md).
     pub tls: Option<Arc<rustls::ServerConfig>>,
+    /// The HTTPS port announced in `Connect` (http.rs).
+    pub https_port: u16,
 }
 
 impl Config {
@@ -62,6 +65,7 @@ impl Config {
             parked: Mutex::default(),
             live: Mutex::default(),
             tls: None,
+            https_port: 443,
         }
     }
 }
@@ -346,8 +350,12 @@ impl Connection {
                 s.outbox.attach(self.stream.clone(), id);
                 self.session = shared(s);
                 self.list(id);
-                let block =
-                    fm::server_block(&header, &self.config.server_name, &self.config.server_id);
+                let block = fm::server_block(
+                    &header,
+                    &self.config.server_name,
+                    &self.config.server_id,
+                    self.config.https_port,
+                );
                 eprintln!("{} -> connection id {id:08x}", self.peer);
                 ok(fm::connect_reply(id, &block))
             }

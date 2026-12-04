@@ -78,6 +78,8 @@ What the client sent, in order. "→ n" gives the reply size in octets.
 | Run a script | no command beyond the downloads its steps need. Client-side steps run on the client (confirmed for Go to Layout, Show All Records, Go to Record) |
 | Perform Script on Server | `0x1E` (below) |
 | Schema change | `0x3C` on `[8]` and the items, `0x0F`, `0x56` structure steps, `0x52` HOST_TIMESTAMP; on OK per item `0x3D` LOCK_UPGRADE, `0x0D` UPLOAD_TO_HOST, `0x3E` UNLOCK; `0x49` UPDATE_TABLE; `0x3E` on `[8]`. Details per edit in [schema.md](schema.md) |
+| Insert into a container | `0x58` UPLOAD_BINARY (the data, or for more than about 1 MB a reference to a file uploaded beforehand over HTTPS), `0x5C` DOWNLOAD_LIST kind 1 of the new item, then the record commit (`0x0E`, `0x46`). Replace: `0x61`, `0x57` +1 on the old item, `0x58`, `0x57` −1 twice ([containers.md](containers.md) §2, §5, §6) |
+| Show or export a container | `0x5A` of the item's data stream, in pieces of at most 1 MiB; outside the file: `0x61` VERIFY_CONTAINER then `0x5F` DOWNLOAD_FILE ([containers.md](containers.md) §4) |
 | Reopen with a cached structure | `0x4E`, `0x3F`, `0x5A [23].[1].[1]`, `0x50`, then `0x59` COMPARE_MOD_COUNTS instead of the structure downloads ([schema.md](schema.md) §3) |
 | Idle | `Tickle` after about 60 s |
 | Close the file | one `0x3E` UNLOCK, then the client resets the TCP connection. No `0x51` LOGOUT, no `Disconnect` (confirmed for "close the last window", which also quits) |
