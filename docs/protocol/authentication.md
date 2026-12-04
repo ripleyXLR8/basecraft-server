@@ -142,10 +142,17 @@ The 30-octet pepper is the constant already used by BaseCraft's file reader:
 ### 4.3 Host check, in order
 
 1. Find the account by name in the opened file's account catalogue. FileMaker compares account names without regard to case. (to verify on the wire)
-2. If the account is inactive, or is not a FileMaker-authenticated account, refuse with 212. (to verify: exact code for an inactive account)
+2. If the account is not a FileMaker-authenticated account, refuse with 212. If it is inactive, refuse with 210, before the password is checked; FileMaker Pro 26 shows the same alert as for 212. (210 checked with FileMaker Pro 26 on basecraft-server; FileMaker Server's own code to verify)
 3. Compute `password_hash(password, stored salt)` and compare it with the stored hash. On a mismatch, answer 212. (confirmed)
 4. Check that the account's privilege set has the `fmapp` extended privilege. Before this was fixed in the test file, listing files with that account answered 9. (confirmed for `0x4D`; to verify for `0x50`)
-5. Apply the lock-out after repeated failures, and handle "must change password" (211). (to verify: counters and timing)
+5. "Must change password", or a password past its privilege set's expiry: 211 after a correct password; FileMaker Pro 26 then asks for a new password. (checked with FileMaker Pro 26 on basecraft-server)
+6. Apply the lock-out after repeated failures. (to verify: counters and timing)
+
+**Guest.** FileMaker Pro offers "Sign in as Guest" when the file's [Guest] account is active (it reads that from `[23].[1].[1]` before logging in). It then sends a normal LOGIN, or a file list request, whose account name is the guest account's stored name, `[` U+E002 `]`; the password is not checked. The guest account needs `fmapp` like any other. (seen with FileMaker Pro 26 on basecraft-server)
+
+**Before a login** the host serves `[2]` with its values (the client reads `[2].[254]` again when it resumes after a lost connection) and `[23].[1].[1]`, nothing else.
+
+Network access rules (address lists, file-list filter, maximum clients, idle disconnect) are in [../admin/security.md](../admin/security.md).
 
 After a successful login the client downloads the account catalogue entry, verifier included, like any other part of the file's structure. (confirmed)
 

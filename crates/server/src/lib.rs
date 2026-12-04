@@ -1,6 +1,7 @@
 //! basecraft-server: hosts FileMaker files for FileMaker Pro clients over GIOP
 //! on port 5003 (NET-01, NET-02, docs/protocol).
 
+pub mod access;
 pub mod auth;
 pub mod backup;
 pub mod calc;
@@ -63,6 +64,12 @@ pub struct Config {
     pub max_body: u64,
     /// FileMaker Data API sessions (API-01).
     pub data_api: dataapi::State,
+    /// Which client addresses may connect (SEC-01).
+    pub access: access::Access,
+    /// FileMaker Pro session timeout (SEC-01): a client whose privilege set
+    /// has "Disconnect user from server when idle" is disconnected after
+    /// this long without a command. `None`: never.
+    pub client_idle: Option<Duration>,
 }
 
 impl Config {
@@ -80,6 +87,8 @@ impl Config {
             https_port: 443,
             max_body: DEFAULT_MAX_BODY,
             data_api: dataapi::State::default(),
+            access: access::Access::default(),
+            client_idle: None,
         }
     }
 }
@@ -116,11 +125,16 @@ pub fn serve(listener: TcpListener, config: Arc<Config>) -> io::Result<()> {
                 continue;
             }
         };
+        let peer = stream
+            .peer_addr()
+            .unwrap_or(SocketAddr::from(([0, 0, 0, 0], 0)));
+        if !config.access.admits(peer.ip()) {
+            // Closed before any octet is read or sent (docs/admin/security.md).
+            eprintln!("{peer} refused: address not allowed");
+            continue;
+        }
         let config = config.clone();
         std::thread::spawn(move || {
-            let peer = stream
-                .peer_addr()
-                .unwrap_or(SocketAddr::from(([0, 0, 0, 0], 0)));
             let link = stream
                 .set_read_timeout(Some(config.idle_timeout))
                 .and_then(|()| Link::accept(stream, config.tls.as_ref()));
@@ -410,6 +424,9 @@ impl Connection {
                     self.peer,
                     self.connected_at.elapsed().as_secs()
                 );
+                if self.idle_out(c.conn_id) {
+                    return Ok(exception("BAD_PARAM", 0));
+                }
                 ok(fm::tickle_reply())
             }
             "Perform" => {
@@ -452,6 +469,28 @@ impl Connection {
             }
             _ => Ok(exception("BAD_OPERATION", 0)),
         }
+    }
+
+    /// SEC-01 session timeout, checked at each `Tickle` (about once a
+    /// minute): an idle session that may be disconnected is closed.
+    // ponytail: checked only when the client tickles; a timer per session
+    // if a finer grain matters.
+    fn idle_out(&mut self, id: u32) -> bool {
+        let Some(limit) = self.config.client_idle else {
+            return false;
+        };
+        let out = {
+            let s = lock(&self.session);
+            s.last.elapsed() >= limit && s.idle_disconnect()
+        };
+        if out && self.active == Some(id) {
+            eprintln!("{} idle for {limit:?}: disconnected", self.peer);
+            let _ = self.write(&giop::encode_close_connection(2));
+            self.unlist(id);
+            self.active = None;
+            lock(&self.session).close(&self.config.host);
+        }
+        out
     }
 
     /// The session a request quoting connection id `id` acts on. A parked

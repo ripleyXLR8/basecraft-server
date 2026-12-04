@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 use fmp12::security::LoginError;
 use fmp12::write::{Entry, Item};
@@ -24,6 +25,8 @@ pub mod err {
     pub const LOCK_CONFLICT: u16 = 8003;
     pub const FILE_LOCKED: u16 = 300;
     pub const NO_FILE: u16 = 802;
+    /// "Exceeded host's capacity": `--max-clients` reached (SEC-01).
+    pub const HOST_FULL: u16 = 812;
 }
 
 /// What one TCP connection holds.
@@ -42,6 +45,8 @@ pub struct Session {
     /// The connection id given at `Connect`: its HTTPS uploads are
     /// `UploadTemp_FMS/<id << 32 | n>/` (containers.md §6).
     pub conn: Option<u32>,
+    /// The last command the user caused (SEC-01 session timeout).
+    pub last: Instant,
     open: BTreeMap<u32, Open>,
 }
 
@@ -80,6 +85,7 @@ impl Session {
             back: Vec::new(),
             cap: 0x10_0000,
             conn: None,
+            last: Instant::now(),
             open: BTreeMap::new(),
         }
     }
@@ -115,6 +121,18 @@ impl Session {
         self.open.clear();
     }
 
+    /// A file is open with an account whose privilege set has "Disconnect
+    /// user from server when idle" ([Full Access] never has it).
+    pub fn idle_disconnect(&self) -> bool {
+        self.open
+            .values()
+            .filter_map(|o| o.login.as_ref())
+            .any(|l| {
+                !l.privileges()
+                    .allows(fmp12::security::flag::NO_IDLE_DISCONNECT)
+            })
+    }
+
     fn logged_in(&self, file: u32) -> bool {
         self.open.get(&file).is_some_and(|o| o.login.is_some())
     }
@@ -145,6 +163,23 @@ fn has_fmapp(st: &store::Store, s: &fmp12::security::Session) -> bool {
             })
 }
 
+/// The account name FileMaker Pro sends for "Sign in as Guest": the
+/// guest account's stored name (live session on basecraft-server).
+const GUEST: &str = "[\u{e002}]";
+
+/// A login by name and password, or as [Guest] (its own active flag).
+fn sign_in(
+    sec: &fmp12::security::Security,
+    account: &str,
+    password: &str,
+) -> Result<fmp12::security::Session, LoginError> {
+    if account == GUEST {
+        sec.login_guest()
+    } else {
+        sec.login(account, password)
+    }
+}
+
 fn code(e: u16) -> Vec<u8> {
     e.to_be_bytes().to_vec()
 }
@@ -155,6 +190,7 @@ pub fn perform(host: &Arc<Host>, s: &mut Session, server: &str, peer: &str, cmd:
         return code(err::UNAVAILABLE);
     };
     let mut p = Pop::new(&cmd[stack::HEADER_LEN..]);
+    s.last = Instant::now();
     let file = host.by_id(h.file);
     let out = match (h.opcode, file) {
         (0x4D, _) => Some(file_list(host, s, server, &mut p)),
@@ -237,14 +273,22 @@ fn file_list(host: &Host, s: &Session, server: &str, p: &mut Pop) -> Vec<u8> {
         let r = |b| auth::recover(b, &auth::HOST_KEY, &s.salt);
         Some((r(account), r(password)))
     })();
+    let mut listed = Vec::new();
+    // "Filter databases" off: every file, credentials or not.
+    if host.list_all_files {
+        for f in host.files.iter().filter(|f| f.state() != FileState::Closed) {
+            let Ok(st) = f.store.lock() else { continue };
+            listed.push((f, st.value(&[vec![2]], 24)));
+        }
+        return file_list_reply(server, &listed);
+    }
     let Some((account, password)) = creds else {
         return refuse(err::NEEDS_CREDENTIALS);
     };
-    let mut listed = Vec::new();
     let mut bad_password = false;
     for f in host.files.iter().filter(|f| f.state() != FileState::Closed) {
         let Ok(st) = f.store.lock() else { continue };
-        match st.security.login(&account, &password) {
+        match sign_in(&st.security, &account, &password) {
             Ok(sess) if has_fmapp(&st, &sess) => listed.push((f, st.value(&[vec![2]], 24))),
             Err(LoginError::Invalid) if st.security.account_named(&account).is_some() => {
                 bad_password = true
@@ -260,6 +304,11 @@ fn file_list(host: &Host, s: &Session, server: &str, p: &mut Pop) -> Vec<u8> {
             err::NO_PRIVILEGE
         });
     }
+    file_list_reply(server, &listed)
+}
+
+/// The `0x4D` reply listing `listed` (file, `[2]` key 24).
+fn file_list_reply(server: &str, listed: &[(&Hosted, Option<Vec<u8>>)]) -> Vec<u8> {
     let kv = |key, data: &[u8]| {
         fmp12::write::encode(&Item::Kv {
             key,
@@ -336,6 +385,18 @@ fn login(host: &Host, f: &Hosted, s: &mut Session, p: &mut Pop) -> Option<Vec<u8
     if !s.open.contains_key(&f.id) {
         return refuse(err::INVALID_LOGIN);
     }
+    if host.max_clients > 0
+        && let Ok(u) = host.users.lock()
+        && !u.contains_key(&s.owner)
+        && u.len() >= host.max_clients
+    {
+        eprintln!(
+            "  login to {:?} refused: {} clients connected",
+            f.name,
+            u.len()
+        );
+        return refuse(err::HOST_FULL);
+    }
     let st = f.store.lock().ok()?;
     let key = auth::login_key(f.open_value, st.file_value, &s.salt);
     let creds = (|| {
@@ -356,10 +417,8 @@ fn login(host: &Host, f: &Hosted, s: &mut Session, p: &mut Pop) -> Option<Vec<u8
         return refuse(err::INVALID_LOGIN);
     };
     // ponytail: no lock-out after repeated failures (authentication.md §4.3 step 5).
-    let result = st
-        .security
-        .login(&account, &password)
-        .map(|sess| (has_fmapp(&st, &sess), sess));
+    let result =
+        sign_in(&st.security, &account, &password).map(|sess| (has_fmapp(&st, &sess), sess));
     drop(st);
     let open = s.open.entry(f.id).or_default();
     match result {
@@ -400,7 +459,9 @@ fn download(f: &Hosted, s: &Session, h: &Header, p: &mut Pop) -> Option<Vec<u8>>
     let key = p.key()?;
     p.u8();
     let from = p.raw(22).map_or(0, resume_at);
-    let public = key == [vec![2]] || key == [vec![23], vec![1], vec![1]];
+    // `[2]` and its values (`[2].[254]`, read again when a client resumes
+    // after a lost connection), `[23].[1].[1]`.
+    let public = key.first() == Some(&vec![2]) || key == [vec![23], vec![1], vec![1]];
     let found = if s.logged_in(h.file) || public {
         f.store.lock().ok()?.download(&key)
     } else {
@@ -1223,6 +1284,110 @@ mod tests {
         assert!(!has_fmapp(&st, &sess));
     }
 
+    /// SEC-01: refusals of LOGIN `0x50`, and [Guest].
+    #[test]
+    fn login_refusals_and_guest() {
+        let t = setup("sec01-login");
+        let try_login = |account: &str, pw: &str| {
+            let mut s = Session::new(SALT);
+            t.open(&mut s);
+            t.login(&mut s, account, pw)
+        };
+        // Inactive account: 210; must change its password: 211.
+        assert_eq!(try_login("off", "test123"), hex("0009 00 00d2"));
+        assert_eq!(try_login("off", "wrong1"), hex("0009 00 00d2"));
+        assert_eq!(try_login("chg", "test123"), hex("0009 01 00 02 00d3"));
+        assert_eq!(try_login("chg", "wrong1"), hex("0009 00 00d4"));
+        // [Guest] by its name (what "Sign in as Guest" sends): off by default.
+        assert_eq!(try_login(GUEST, ""), hex("0009 00 00d2"));
+        // The name "[Guest]" is no account name.
+        assert_eq!(try_login("[Guest]", ""), hex("0009 00 00d4"));
+        let guest_set = {
+            let Ok(mut st) = t.host.files[0].store.lock() else {
+                panic!("lock")
+            };
+            let g = st.security.accounts.iter_mut().find(|a| a.is_guest());
+            let Some(g) = g else { panic!("no guest") };
+            g.active = true;
+            g.privilege_set
+        };
+        // On, without `fmapp`: 9.
+        assert_eq!(try_login(GUEST, ""), hex("0009 00 0009"));
+        if let Ok(mut st) = t.host.files[0].store.lock() {
+            for x in st.security.extended.iter_mut() {
+                if x.keyword == "fmapp" {
+                    x.sets.insert(guest_set);
+                }
+            }
+        }
+        assert_eq!(try_login(GUEST, "")[..3], [0, 9, 1]);
+        // The file list takes [Guest] too.
+        let mut st = Push::default();
+        st.raw(&DONE[..22]).raw(&[0; 3]);
+        st.raw(&protect("fmapp", &auth::HOST_KEY))
+            .raw(&protect("", &auth::HOST_KEY))
+            .raw(&protect(GUEST, &auth::HOST_KEY))
+            .text("fmapp")
+            .u16(0)
+            .u16(8);
+        let r = t.run(&mut Session::new(SALT), 0x4D, &st.done());
+        assert_eq!(r[r.len() - 2..], [0, 0]);
+    }
+
+    /// SEC-01: "Filter databases" off lists every file without credentials.
+    #[test]
+    fn list_all_files() {
+        let mut t = setup("sec01-list");
+        let none = hex(
+            "00000000000000000000000000000000 0000 0000 ffff 0000000000 3c373b2a2a 00000005 0000 0008",
+        );
+        let r = t.run(&mut Session::new(SALT), 0x4D, &none);
+        assert_eq!(r[r.len() - 2..], [0, 18]);
+        let Some(h) = Arc::get_mut(&mut t.host) else {
+            panic!("shared host")
+        };
+        h.list_all_files = true;
+        let r = t.run(&mut Session::new(SALT), 0x4D, &none);
+        assert_eq!(r[r.len() - 2..], [0, 0]);
+        let name = fmp12::save::encode_text("Test.fmp12");
+        assert!(r.windows(name.len()).any(|w| w == name));
+    }
+
+    /// SEC-01: `--max-clients` counts logged-in sessions; LOGIN gets 812
+    /// beyond (FileMaker Pro 26: "the host's capacity has been exceeded").
+    #[test]
+    fn max_clients() {
+        let mut t = setup("sec01-max");
+        let Some(h) = Arc::get_mut(&mut t.host) else {
+            panic!("shared host")
+        };
+        h.max_clients = 1;
+        let mut a = Session::new(SALT);
+        t.open(&mut a);
+        assert_eq!(t.login(&mut a, "Admin", "test123")[..3], [0, 9, 1]);
+        let mut b = Session::new(SALT);
+        t.open(&mut b);
+        assert_eq!(t.login(&mut b, "user", "test123"), hex("0009 00 032c"));
+        // The client already in logs in again; once it leaves, b gets in.
+        t.open(&mut a);
+        assert_eq!(t.login(&mut a, "user", "test123")[..3], [0, 9, 1]);
+        a.close(&t.host);
+        assert_eq!(t.login(&mut b, "user", "test123")[..3], [0, 9, 1]);
+    }
+
+    /// SEC-01: which sessions the session timeout applies to.
+    #[test]
+    fn idle_disconnect_by_privilege_set() {
+        let t = setup("sec01-idle");
+        for (account, out) in [("Admin", false), ("idle", true)] {
+            let mut s = Session::new(SALT);
+            assert!(!s.idle_disconnect());
+            t.open(&mut s);
+            assert_eq!(t.login(&mut s, account, "test123")[..3], [0, 9, 1]);
+            assert_eq!(s.idle_disconnect(), out, "{account}");
+        }
+    }
+
     #[test]
     fn open_login_download() {
         let t = setup("login");
@@ -1231,6 +1396,11 @@ mod tests {
         // Before a login, only the file information is served.
         let r = t.download(&mut s, &[vec![2]]);
         assert_eq!((r[0], &r[r.len() - 3..]), (0x80, &[2, 0, 0][..]));
+        // And its values: `[2].[254]` (the LOGIN value), read again when
+        // a client resumes after a lost connection.
+        let r = t.download(&mut s, &[vec![2], vec![254]]);
+        assert_eq!(r[r.len() - 3..], [1, 0, 0]);
+        assert_eq!(r[r.len() - 5..r.len() - 3], [0, 4]);
         let rec = vec![t.table(), vec![5], vec![1]];
         assert_eq!(t.download(&mut s, &rec), [&DONE[..22], &[0; 6]].concat());
         assert_eq!(t.run(&mut s, 0x5C, &[0]), code(err::NO_PRIVILEGE));

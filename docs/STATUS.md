@@ -6,14 +6,14 @@ Last updated: 2026-12-04.
 
 | Measure | Count |
 |---|---|
-| Documented | 23 of 35 milestones |
-| Implemented | 18 of 35 |
-| Verified with FileMaker Pro 26 | 18 of 35 |
+| Documented | 24 of 35 milestones |
+| Implemented | 19 of 35 |
+| Verified with FileMaker Pro 26 | 19 of 35 |
 
 ```
-Documented   ▓▓▓▓▓▓▓▓▓▓▓▓▓░░░░░░░  23/35
-Implemented  ▓▓▓▓▓▓▓▓▓▓░░░░░░░░░░  18/35
-Verified     ▓▓▓▓▓▓▓▓▓▓░░░░░░░░░░  18/35
+Documented   ▓▓▓▓▓▓▓▓▓▓▓▓▓▓░░░░░░  24/35
+Implemented  ▓▓▓▓▓▓▓▓▓▓▓░░░░░░░░░  19/35
+Verified     ▓▓▓▓▓▓▓▓▓▓▓░░░░░░░░░  19/35
 ```
 
 ## What each column means
@@ -81,7 +81,7 @@ Protocol documentation, in our own words: [docs/protocol/](protocol/).
 
 | Milestone | Prio | Documented | Code | Tests | FileMaker Pro |
 |---|---|---|---|---|---|
-| SEC-01 Network access privileges, IP filtering | 2 | ⬜ | ⬜ | — | ⬜ |
+| SEC-01 Network access privileges, IP filtering | 2 | ✅ public doc + FileMaker Pro 26 sessions ([security.md](admin/security.md)); FileMaker Server's message to a client disconnected for idleness not captured | ✅ `fmapp` on port 5003 and `fmrest` on the Data API; inactive account (210), password to change (211), [Guest] ("Sign in as Guest"); IP allow and deny lists (IPv4 and IPv6 ranges) at accept on port 5003 and the HTTPS port; file list filtered by privileges, `--list-all-files` (Data API database names too); `--max-clients` (812 at LOGIN); `--idle-minutes` for sets with "Disconnect user from server when idle". Not yet: lock-out, `DenyGuestAndAutoLogin` | 9 | ✅ refused address: "could not be opened (Not found)"; Hosts dialog lists only the account's files, all of them with `--list-all-files`; "the host's capacity has been exceeded"; guest sign-in; inactive and must-change accounts; idle session closed, then FileMaker Pro reconnects by itself |
 | SEC-02 Server certificates and TLS | 2 | 🟡 public doc + capture ([tls.md](protocol/tls.md) §3) | 🚧 `--tls-cert`/`--tls-key` (PEM), `--tls-self-signed`; certificate requests, import and renewal to do | 1 | ✅ PEM certificate trusted by Windows |
 | SEC-03 External accounts (LDAP/AD, OAuth) | 4 | ⬜ | ⬜ | — | ⬜ |
 | SEC-04 Hosting encrypted files | 4 | ⬜ | ⬜ | — | ⬜ |
@@ -118,3 +118,4 @@ Protocol documentation, in our own words: [docs/protocol/](protocol/).
 | 2026-12-04 | Perform Script on Server (HOST-04, [scripts.md](protocol/scripts.md)): captured with and without "Wait for completion", with a parameter, an `Exit Script` result, a failing find, steps FileMaker Server does not run, record changes and a four-second script. The host runs the script in a session of its own with BaseCraft's script engine (pinned to its current main), saves the records it changed and announces them; the caller gets the result and the server error in the reply, the changes and an end-of-script message `0x2000` in the back channel, or as a `Notify` when it does not wait. Checked with FileMaker Pro 26: the same `Get ( ScriptResult )`, `Get ( LastError )`, records and timings as on FileMaker Server. |
 | 2026-12-04 | Containers, leftovers (NET-12, [containers.md](protocol/containers.md) §2, §5, §6): captured clearing a container field (Set Field with `""`, the Delete key), replacing and deleting records on open, secure and embedded storage, and FileMaker Server's container folder between the steps. The client keeps the use counts (a replace sends +1 then −1, and one more −1 at the commit; a record delete one −1 per value); at 0 FileMaker Server deletes the item and its external file. basecraft-server now does the same, names a second file of the same name `<name>_1`, keeps HTTPS uploads under the `X-FMS-Rename` name, and removes uploads a session never named when it ends and at start (FileMaker Server: at start). Checked with FileMaker Pro 26 on basecraft-server: Set Field and Delete key clears, replace and record delete removed the open and secure files; a 5.9 MB and a 3.2 MB insert went through the HTTPS port. |
 | 2026-12-04 | Backups and schedules (HOST-02, HOST-03, [admin/backups.md](admin/backups.md)), from the public Claris documentation and a running FileMaker Server's event log: a backup copies each hosted file while holding its store lock, so files stay open and no commit is half in the copy, into `<schedule>_<YYYY-MM-DD>_<HHMM>` folders of the backup folder (`_InProgress` while running), with the container folders, hard links for unchanged files, keep N, verify (reopened and checked with BaseCraft's consistency check) and clone. `basecraft-server backup` backs up a folder offline; `--backups` and the console's `backup` make an on-demand one. A JSON schedule file runs backups and scripts daily, weekly or every N minutes; a script schedule runs as an account with the server's script engine and announces its changes to the clients. Writes and deletes stay inside the backup folder. Progressive backups documented, not implemented. |
+| 2026-12-04 | Network access (SEC-01, [admin/security.md](admin/security.md)), from the public Claris documentation and FileMaker Pro 26 sessions: IP allow and deny lists (`--allow-ip`, `--deny-ip`, IPv4 and IPv6 ranges) close refused connections at once on port 5003 and the HTTPS port, and FileMaker Pro 26 reports the file as not found; the Hosts dialog lists only the files the account can open, or all of them with `--list-all-files` (the Data API's database names follow); `--max-clients` refuses further logins with 812 ("the host's capacity has been exceeded"); `--idle-minutes` closes idle sessions of privilege sets with "Disconnect user from server when idle". [Guest] sign-in works over the network (the client sends the guest's stored name); inactive accounts get 210 and must-change ones 211. Fixed: the values of `[2]` are served before a login, so FileMaker Pro resumes a session after a lost connection instead of quitting. |

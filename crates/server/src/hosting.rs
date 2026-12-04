@@ -87,6 +87,11 @@ pub struct Host {
     /// Per lock owner, the name other users see in "record in use":
     /// the client's user name and the account (commands.md `0x3C`).
     pub users: Mutex<std::collections::HashMap<u64, String>>,
+    /// "Filter databases" off (SEC-01): the file list shows every hosted
+    /// file, with or without credentials.
+    pub list_all_files: bool,
+    /// Most FileMaker Pro clients logged in at once (0: no limit, SEC-01).
+    pub max_clients: usize,
 }
 
 impl Host {

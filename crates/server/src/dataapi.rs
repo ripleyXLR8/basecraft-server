@@ -413,9 +413,11 @@ fn databases(cfg: &Config, req: &Req) -> Reply {
         .iter()
         .filter(|f| f.state() == FileState::Open)
         .filter(|f| {
-            creds
-                .as_ref()
-                .is_none_or(|(a, p)| check_login(cfg, &f.name, a, p).is_ok())
+            // "Filter databases" off (SEC-01): every file.
+            cfg.host.list_all_files
+                || creds
+                    .as_ref()
+                    .is_none_or(|(a, p)| check_login(cfg, &f.name, a, p).is_ok())
         })
         .map(|f| json!({"name": stem(&f.name)}))
         .collect();
