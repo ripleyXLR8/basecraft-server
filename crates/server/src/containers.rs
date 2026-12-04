@@ -170,24 +170,22 @@ impl Store {
         let t = fmp12::path_int(table).ok_or("bad table key")?;
         let (mut streams, http) = streams(item);
         if let Some(up) = http {
-            // The uploaded file, named as the container (`FNAM`), in the
-            // folder the client uploaded to (http.rs).
-            let name = name_of(&Stored {
-                streams: streams.clone(),
-                ..Stored::default()
-            });
+            // Each uploaded stream is the file named by its tag (`FILE`,
+            // as `X-FMS-Rename` asked) in the folder the client uploaded
+            // to (http.rs, containers.md §6).
             let rel = up
                 .folder
                 .strip_prefix("MainDB/")
                 .filter(|r| r.starts_with(crate::http::UPLOAD_DIR))
                 .ok_or("upload outside the upload folder")?;
             let dir = self.path.parent().unwrap_or(Path::new("."));
-            let path = safe_join(dir, &format!("{rel}{name}")).ok_or("bad upload path")?;
-            let data = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
             for tag in up.tags {
-                streams.insert(tag, data.clone());
+                let name = String::from_utf8_lossy(&tag).into_owned();
+                let path = safe_join(dir, &format!("{rel}{name}")).ok_or("bad upload path")?;
+                let data = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                streams.insert(tag, data);
+                let _ = std::fs::remove_file(&path);
             }
-            let _ = std::fs::remove_file(&path);
         }
         let data_tag = streams
             .keys()
@@ -210,7 +208,13 @@ impl Store {
                 Storage::Open => folder.to_string(),
                 Storage::Secure { .. } => String::new(),
             };
-            let open = Stored::new_open(&name, &name, &dir, data);
+            // A different file of the same name in the folder: FileMaker
+            // Server stores it as `<name>_1.<ext>` (containers.md §2).
+            let file_name = match storage {
+                Storage::Open => free_name(&self.base_dir(), &dir, &name),
+                Storage::Secure { .. } => name.clone(),
+            };
+            let open = Stored::new_open(&name, &file_name, &dir, data);
             let reference = open
                 .tag()
                 .and_then(|k| open.streams.get(&k))
@@ -227,7 +231,7 @@ impl Store {
                 let path = s.secure_path().ok_or("no secure path")?;
                 file = Some((path, s.encrypt_secure().ok_or("encryption failed")?));
             } else {
-                let rel = format!("{dir}{name}");
+                let rel = format!("{dir}{file_name}");
                 file = Some((rel, s.external_data.clone().unwrap_or_default()));
             }
         }
@@ -258,8 +262,6 @@ impl Store {
             if let Some(d) = path.parent() {
                 std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
             }
-            // ponytail: a file of the same name is replaced; FileMaker
-            // Server's naming of a second, different file is to verify.
             std::fs::write(&path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
         }
         let header = at(&[vec![1]]);
@@ -321,8 +323,9 @@ impl Store {
         if n > 0 {
             set_kv(&mut entries, item, 18, n.to_be_bytes().to_vec());
         } else {
-            // ponytail: the external file stays on disk; FileMaker
-            // Server's clean-up of unused files is to verify.
+            // Unused: its file outside the database goes too, as on
+            // FileMaker Server (containers.md §5).
+            self.remove_external(item);
             let hash = stored_hash(&entries, item);
             entries.retain(|e| !e.path.starts_with(item));
             let at = |rest: &[u8]| vec![table.clone(), vec![31], vec![1], vec![rest[0]]];
@@ -339,6 +342,50 @@ impl Store {
         }
         self.rewrite(entries, &[])?;
         Ok(n)
+    }
+
+    /// Deletes the file kept outside the database for the stored
+    /// container `item`, if any, and the secure-storage folders it leaves
+    /// empty. Paths stay under the base directory (`safe_join`).
+    fn remove_external(&self, item: &Key) {
+        let es: Vec<Entry> = self
+            .entries
+            .iter()
+            .filter(|e| e.path.starts_with(item))
+            .map(|e| Entry {
+                path: e.path[item.len()..].to_vec(),
+                item: e.item.clone(),
+            })
+            .collect();
+        let s = Stored {
+            streams: streams(&es).0,
+            ..Stored::default()
+        };
+        let Some(x) = s.external() else { return };
+        let base = self.base_dir();
+        let secure = x.storage != Storage::Open;
+        let path = if secure {
+            // Found by the MD5 of the encrypted file the item records.
+            // ponytail: scans `Secure/`; index it if stores grow large.
+            let files = fmp12::containers::secure_files(&base.join("Secure"));
+            files.get(&x.md5).filter(|p| p.starts_with(&base)).cloned()
+        } else {
+            x.path().and_then(|r| safe_join(&base, &r))
+        };
+        let Some(path) = path else { return };
+        match std::fs::remove_file(&path) {
+            Ok(()) => eprintln!("  unused external file {} removed", path.display()),
+            Err(e) => eprintln!("  unused external file {}: {e}", path.display()),
+        }
+        if secure {
+            let mut d = path.parent();
+            while let Some(p) = d.filter(|p| p.starts_with(&base) && *p != base.as_path()) {
+                if std::fs::remove_dir(p).is_err() {
+                    break;
+                }
+                d = p.parent();
+            }
+        }
     }
 
     /// `VERIFY_CONTAINER`: 0 for a container kept outside the file, 5 for
@@ -385,6 +432,23 @@ fn name_of(s: &Stored) -> String {
         .map_or(0, |x| usize::from(u16::from_be_bytes([x[0], x[1]])));
     b.get(at + 2..at + 2 + n)
         .map(fmp12::text)
+        .unwrap_or_default()
+}
+
+/// `name`, or `<stem>_1.<ext>`, `_2`… when the folder `dir` of `base`
+/// already holds a file of that name.
+fn free_name(base: &Path, dir: &str, name: &str) -> String {
+    let taken = |n: &str| safe_join(base, &format!("{dir}{n}")).is_some_and(|p| p.exists());
+    if !taken(name) {
+        return name.to_string();
+    }
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if i > 0 => (&name[..i], &name[i..]),
+        _ => (name, ""),
+    };
+    (1..)
+        .map(|i| format!("{stem}_{i}{ext}"))
+        .find(|n| !taken(n))
         .unwrap_or_default()
 }
 

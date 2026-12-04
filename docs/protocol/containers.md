@@ -65,7 +65,7 @@ Databases/RC_Data_FMS/BCSchema/            hosting folder of BCSchema.fmp12
 
 **The same content again.** Inserting a file whose item MD5 is already in the index: the reply names the existing id with error **4102**, and the host adds 1 to its use count. No new item. (confirmed)
 
-**Which file name for a second, different file with the same name in an open-storage folder:** not seen. (to verify)
+**A second, different file with the same name in an open-storage folder** is stored as `<name>_1.<extension>` (`a12.txt` → `a12_1.txt`): `FNAM` keeps the name as inserted, the swapped data stream (`file`) holds the name on disk. (confirmed; `_2` for a third one is to verify)
 
 Then the client fetches the item it just stored, without the data, with `DOWNLOAD_LIST` kind 1 (§3), uploads the record whose field now holds the reference (`UPLOAD_LIST_TO_TEMP`, `COMMIT_RECORDS`, commands.md §2). Nothing else changes in the commit. (confirmed)
 
@@ -107,19 +107,25 @@ Reply: the file's octets as stored (encrypted for secure storage: the client dec
 
 **Thumbnails and streaming.** In these sessions FileMaker Pro never sent `DOWNLOAD_THUMBNAIL` `0x60`, `GET_CONTAINER_URL` `0x62` nor `TRANSFER_CONTAINER` `0x63`, and nothing went to the `/Streaming` paths of the HTTP port: it drew pictures and file icons from the data it read. When the host uses them (interactive containers, audio and video, large pictures shown small) is (to verify).
 
-## 5. Replace and delete: use counts
+## 5. Replace, clear and delete: use counts
 
 `ADJUST_REFCOUNT` `0x57`, request from the top: i32 change (`00 00 00 01`, `ff ff ff ff`), the item key `[129].[31].[5].[id]`. Reply: the new use count, u32. (confirmed)
 
-Replacing a picture in record 1 (confirmed): `0x61` on the old item, `0x57` +1 on it (→ 2), `0x58` of the new content (→ new id), `0x5C` kind 1, then `0x57` −1 twice on the old item (→ 1, → 0), and the record commit. At 0 the item had left the store in the file copied afterwards: its node, its id in `[1].[7]` and its index node in `[1].[8]`. The header's last id (key 0) stayed. (confirmed)
+The client keeps the use counts; the host applies the changes it is sent and, when a count reaches 0, removes the item (its node, its id in `[1].[7]`, its index node in `[1].[8]`; the header's last id, key 0, stays). (confirmed on the file copied afterwards)
 
-Replacing a picture in a second session on another file (confirmed): `0x61`, `0x57` +1 on the old item (→ 2), `0x58` (new id), `0x5C` kind 1, **one** `0x57` −1 on the old item (→ 1), then `0x0E` and `0x46`. FileMaker Server left the old item in the store with a use count of 1 although no record used it any more, in the file copied afterwards. (confirmed)
+**Replace** (Insert File over a value, in the same session as the first insert or in a later one; inside the file, open and secure storage alike; confirmed): `0x61` on the old item, `0x57` +1 on it (→ 2), `0x58` of the new content, `0x5C` kind 1, `0x57` −1 on the old item (→ 1); then at the record commit one more `0x57` −1 on each replaced item (→ 0), `0x0E` and `0x46`. When several fields are replaced before one commit, each gets its +1/−1 pair as it is replaced and the second −1s all come just before `0x0E`.
+
+**Clear** (confirmed for Set Field with `""`, and for the Delete key on a selected container field, the shortcut of Edit › Clear; the menu item itself was not captured separately):
+- Set Field: nothing until the commit, then `0x57` −1 on the old item (→ 0), `0x0E` with the record without the field's sub-node `[T].[5].[R].[F]`, and `0x46`.
+- Delete key: selecting the field sends `0x61` and `0x57` +1 (→ 2), and `0x61` again; the commit sends `0x57` −1 twice (→ 1, → 0), then `0x0E` and `0x46` as above.
+
+**Delete a record** (confirmed): `0x3C` on the record, one `0x57` −1 per container value of the record (→ 0), then `0x46` (key R = 3). A record without containers: only `0x3C` and `0x46`.
+
+**One or two −1 on replace.** In one capture on another file (a replace in a later session, inside the file) the client sent only the first −1: FileMaker Server then left the item in the store with a use count of 1 and no record using it. The later captures (three storage kinds, same and later session) all had both. The host does not need to know which: it applies what it is sent. (confirmed)
+
+**Files outside the database.** When the use count of an item in open or secure storage reaches 0, FileMaker Server deletes its file at once (replace, clear and record delete alike), and for secure storage the folders left empty (`Secure/F/E1C0…/`). (confirmed in the host's `RC_Data_FMS` folder between the steps)
 
 The record commit lists a changed container field under its own sub-node `[T].[5].[R].[F]` (the new reference at key 1), not as a field id in `[T].[5].[R]` as for other fields. (confirmed)
-
-Deleting a record that holds a container: only `0x3C` and `0x46` (key R = 3), no `0x57`; FileMaker Server kept the item's use count. (confirmed) Clearing a container field with Set Field and an empty text sent nothing: the field was not changed. (confirmed; clearing it with the Delete key is to capture)
-
-Whether FileMaker Server removes an external file whose item went to 0: (to verify).
 
 ## 6. Large data over HTTPS
 
@@ -138,9 +144,11 @@ The port comes from the server identification block of `Connect` (`port=443;ssl=
              "rc-upload-uri": "MainDB/UploadTemp_FMS/<session key>/RC_Data_FMS/<file name without extension>/"},
     "result": 0}
    ```
-3. `PUT /fmws/<rc-upload-uri><name of the inserted file>` with `X-FMS-Command: upload`, `X-FMS-Rename: FILE`, `X-FMS-Append-Checksum: false`, `Content-Type: application/octet-stream`, `Content-Length` and `Expect: 100-continue`. The host answers `100 Continue`, reads the body, then `200` with `X-FMS-Result: 0` and an empty body.
+3. `PUT /fmws/<rc-upload-uri><name of the inserted file>` with `X-FMS-Command: upload`, `X-FMS-Rename: FILE` (the tag of the stream the file is), `X-FMS-Append-Checksum: false`, `Content-Type: application/octet-stream`, `Content-Length` and `Expect: 100-continue`. The host answers `100 Continue`, reads the body, then `200` with `X-FMS-Result: 0` and an empty body.
 
-On FileMaker Server the files land in `Databases/UploadTemp_FMS/<session key>/RC_Data_FMS/<file>/` and are moved away by the `0x58` that names them (the empty folders stay). (confirmed)
+On FileMaker Server the file lands in `Databases/UploadTemp_FMS/<session key>/RC_Data_FMS/<file>/` under the name `X-FMS-Rename` gives (`FILE`), not the name in the URI, and is moved away by the `0x58` that names it (the empty folders stay). (confirmed)
+
+**Uploads never named.** A file uploaded by a session that ends before its `0x58` stays in `UploadTemp_FMS/<session key>/` after the session and the file are closed; FileMaker Server removes the whole `UploadTemp_FMS` folder when it starts. (confirmed)
 
 **The `0x58` that follows** has the stack of §2. Its stream (confirmed):
 
@@ -157,15 +165,17 @@ On FileMaker Server the files land in `Databases/UploadTemp_FMS/<session key>/RC
 40
 ```
 
-The host takes the uploaded file `<folder><FNAM name>` as the `FILE` stream, stores the item as in §2 (sliced, inside the file here) and **recomputes key 4** over the real data: the item in the file afterwards has the MD5 of `FILE` + data + `FNAM`, not the one the client sent. The reply is the usual one (new id, error 0). (confirmed on the hosted file copied afterwards)
+The host takes the uploaded file `<folder>FILE` (the tag listed in `[32]`) as the `FILE` stream, stores the item as in §2 (sliced, inside the file here) and **recomputes key 4** over the real data: the item in the file afterwards has the MD5 of `FILE` + data + `FNAM`, not the one the client sent. The reply is the usual one (new id, error 0). (confirmed on the hosted file copied afterwards)
 
-**Thumbnails and streaming.** Neither these sessions nor the earlier ones sent `DOWNLOAD_THUMBNAIL` `0x60`, `GET_CONTAINER_URL` `0x62` or `TRANSFER_CONTAINER` `0x63`, even for a 1400 × 1400 picture of 5.9 MB shown in a 260 × 200 field: the client reads the whole picture and scales it itself. (confirmed) When a host uses them (interactive containers, audio and video, web clients) is (to verify).
+**Thumbnails and streaming.** Neither these sessions nor the earlier ones sent `DOWNLOAD_THUMBNAIL` `0x60`, `GET_CONTAINER_URL` `0x62` or `TRANSFER_CONTAINER` `0x63`, even for a 1400 × 1400 picture of 5.9 MB shown in a 260 × 200 field: the client reads the whole picture and scales it itself. Nor in list and table view, after closing and reopening the file, with two 5.9 MB pictures in a 260 × 200 field. (confirmed) When a host uses them (interactive containers, audio and video, web clients) is (to verify).
 
 ## 7. basecraft-server
 
 `crates/server/src/containers.rs` (`Store::upload_binary`, `adjust_refcount`, `container_kind`, `read_external`, `select`), `perform.rs` (`0x58`, `0x57`, `0x61`, `0x5F`, `0x5C` kind 1, pieces of `0x5A`) and `http.rs` (the HTTPS port of §6).
 
 - Items are written as in §1, with BaseCraft's `fmp12::containers` for the secure-storage key, encryption and folder, and for the MD5.
-- External data goes to `RC_Data_FMS/<file name>/<base directory>/` next to the hosted file, as on FileMaker Server; the first base directory of the file serves every field.
-- The HTTPS port (443 by default, `--https-port`, announced in `Connect`) serves the three requests of §6 for live sessions only (session key checked against the live connection ids, uploads only into the session's own folder) and stores uploads in `UploadTemp_FMS/` of the database folder, with the 5003 certificate or a self-signed one. `0x58` reads the named upload, stores it and deletes it.
-- Not done: thumbnails, streaming URLs, interactive containers, the removal of an external file no longer used, base directories other than the first, uploads left behind by a session that ends before its `0x58`.
+- External data goes to `RC_Data_FMS/<file name>/<base directory>/` next to the hosted file, as on FileMaker Server; the first base directory of the file serves every field. A different file with a name already used in an open-storage folder gets `_1`, `_2`… before its extension.
+- `ADJUST_REFCOUNT` at 0 removes the item and its file outside the database, and the secure-storage folders left empty (§5). Clearing, replacing and deleting records need nothing else: the commit replaces the record as uploaded.
+- The HTTPS port (443 by default, `--https-port`, announced in `Connect`) serves the three requests of §6 for live sessions only (session key checked against the live connection ids, uploads only into the session's own folder) and stores uploads in `UploadTemp_FMS/` of the database folder, under the `X-FMS-Rename` name, with the 5003 certificate or a self-signed one. `0x58` reads the named upload, stores it and deletes it.
+- Uploads never named are removed when their session ends (a session whose connection was lost ends when it can no longer resume), and the whole `UploadTemp_FMS` folder when the server starts. FileMaker Server only does the latter; removing them earlier frees the space sooner and no later request can use them.
+- Not done: thumbnails, streaming URLs, interactive containers, base directories other than the first.
