@@ -98,7 +98,11 @@ impl Schedule {
             && self.days & (1 << t.weekday) != 0
             && match self.every {
                 0 => t.minute == self.at,
-                n => t.minute >= self.at && t.minute <= self.until && (t.minute - self.at).is_multiple_of(n),
+                n => {
+                    t.minute >= self.at
+                        && t.minute <= self.until
+                        && (t.minute - self.at).is_multiple_of(n)
+                }
             }
     }
 }
