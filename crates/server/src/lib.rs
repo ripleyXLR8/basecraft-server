@@ -10,6 +10,7 @@ pub mod hosting;
 pub mod http;
 pub mod notify;
 pub mod perform;
+pub mod scripts;
 pub mod stack;
 pub mod store;
 pub mod tls;
@@ -261,7 +262,13 @@ impl Connection {
                 MsgType::CloseConnection => return Ok("CloseConnection"),
                 MsgType::MessageError => return Ok("MessageError"),
                 // Answers to our `Notify` calls (notifications.md §2): nothing to do.
-                MsgType::Reply | MsgType::LocateReply => {}
+                MsgType::Reply | MsgType::LocateReply => {
+                    eprintln!(
+                        "{} answer to a Notify: {} octets",
+                        self.peer,
+                        msg.data.len()
+                    )
+                }
                 // Not tested on FileMaker Server (B-8 🔸); a client has no reason to
                 // send them, and a cancel can be ignored since replies are immediate.
                 t => eprintln!("{} ignored {t:?}", self.peer),

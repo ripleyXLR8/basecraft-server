@@ -45,6 +45,11 @@ pub struct Session {
 #[derive(Default)]
 struct Open {
     login: Option<fmp12::security::Session>,
+    /// Account and password of the login: a server script logs in with
+    /// them in its own session (scripts.md §2).
+    // ponytail: kept in memory for the session's life, as the host needs
+    // them for each Perform Script on Server.
+    creds: Option<(String, String)>,
     /// `UPLOAD_LIST_TO_TEMP` entries (absolute paths) until the commit.
     uploads: Vec<Entry>,
     /// Keys replaced by `UPLOAD_TO_HOST` since their lock: notified at UNLOCK.
@@ -132,7 +137,7 @@ fn code(e: u16) -> Vec<u8> {
 }
 
 /// Runs one command frame; returns the reply octets.
-pub fn perform(host: &Host, s: &mut Session, server: &str, peer: &str, cmd: &[u8]) -> Vec<u8> {
+pub fn perform(host: &Arc<Host>, s: &mut Session, server: &str, peer: &str, cmd: &[u8]) -> Vec<u8> {
     let Some(h) = stack::header(cmd) else {
         return code(err::UNAVAILABLE);
     };
@@ -177,12 +182,7 @@ pub fn perform(host: &Host, s: &mut Session, server: &str, peer: &str, cmd: &[u8
             0x67 => Some(Push::default().u32(0x15).done()),
             0x47 => create_record(f, &mut p),
             0x48 => next_serial(f, &mut p),
-            // Perform Script on Server (commands.md §3): no script engine
-            // yet (HOST-04). FileMaker Pro reports error 3 to the script.
-            0x1E => {
-                eprintln!("{peer} Perform Script on Server refused: no script engine");
-                Some(code(err::UNAVAILABLE))
-            }
+            0x1E => perform_script(host, f, s, &h, &mut p),
             _ => None,
         },
         (_, Some(_)) => {
@@ -354,6 +354,7 @@ fn login(host: &Host, f: &Hosted, s: &mut Session, p: &mut Pop) -> Option<Vec<u8
             let set = sess.privileges().id;
             eprintln!("  login to {:?} ok, privilege set {set}", f.name);
             open.login = Some(sess);
+            open.creds = Some((account.clone(), password.clone()));
             if let Ok(mut u) = host.users.lock() {
                 u.insert(s.owner, format!("{user} ({account})"));
             }
@@ -917,6 +918,95 @@ fn notify_unlock(host: &Host, f: &Hosted, s: &mut Session, k: &Key) {
     });
 }
 
+/// `0x1E` PERFORM_SCRIPT_ON_SERVER (scripts.md): the script runs in a
+/// session of its own. With "wait for completion" the reply carries its
+/// result and last error, and the back channel the changes it made and
+/// the end-of-script message; without it the reply is empty and they come
+/// as a `Notify` once the script ends.
+fn perform_script(
+    host: &Arc<Host>,
+    f: &Hosted,
+    s: &mut Session,
+    h: &Header,
+    p: &mut Pop,
+) -> Option<Vec<u8>> {
+    let req = crate::scripts::request(p)?;
+    let wait = req.wait;
+    let (account, password) = s.open.get(&h.file)?.creds.clone()?;
+    eprintln!(
+        "  perform script {} on server, parameter {:?}, wait {}",
+        req.script, req.parameter, req.wait
+    );
+    if f.state() == FileState::Paused {
+        return Some(code(err::FILE_LOCKED));
+    }
+    let owner = s.owner;
+    let run = move |host: &Host, f: &Hosted| {
+        let mut st = f.store.lock().ok()?;
+        let ran = crate::scripts::run(&mut st, owner, &account, &password, &req);
+        drop(st);
+        eprintln!(
+            "  server script {} ended: error {}, result {:?}, {} record(s) changed",
+            req.script,
+            ran.error,
+            ran.result,
+            ran.changes.len()
+        );
+        for (c, k) in &ran.changes {
+            host.notify(f.id, owner, |sub| {
+                notify::message(*c, sub.session, sub.id, k)
+            });
+        }
+        Some(ran)
+    };
+    // The caller's own messages: the changes, then the end of the script.
+    let mine =
+        move |host: &Host, ran: &crate::scripts::Ran, file: u32| -> Vec<(Arc<Outbox>, Vec<u8>)> {
+            let Ok(subs) = host.subs.lock() else {
+                return Vec::new();
+            };
+            subs.iter()
+                .filter(|x| x.file == file && x.owner == owner)
+                .map(|sub| {
+                    let mut b = Vec::new();
+                    for (c, k) in &ran.changes {
+                        b.extend(notify::message(*c, sub.session, sub.id, k));
+                    }
+                    b.extend(notify::message(
+                        crate::scripts::SCRIPT_DONE,
+                        sub.session,
+                        sub.id,
+                        &[],
+                    ));
+                    (sub.outbox.clone(), b)
+                })
+                .collect()
+        };
+    if wait {
+        let ran = run(host, f)?;
+        for (_, b) in mine(host, &ran, f.id) {
+            s.back.extend(b);
+        }
+        return Some(
+            Push::default()
+                .u32(0)
+                .text(&ran.result)
+                .u16(ran.error.min(u16::MAX as u32) as u16)
+                .done(),
+        );
+    }
+    let host = Arc::clone(host);
+    let file = f.id;
+    std::thread::spawn(move || {
+        let Some(f) = host.by_id(file) else { return };
+        let Some(ran) = run(&host, f) else { return };
+        for (outbox, b) in mine(&host, &ran, file) {
+            outbox.post(&b);
+        }
+    });
+    Some(Push::default().u32(0).text("").u16(0).done())
+}
+
 /// `0x47`: a new record id for a table.
 fn create_record(f: &Hosted, p: &mut Pop) -> Option<Vec<u8>> {
     p.u32()?;
@@ -977,7 +1067,7 @@ mod tests {
     }
 
     struct T {
-        host: Host,
+        host: Arc<Host>,
         fx: common::Fixture,
         dir: std::path::PathBuf,
     }
@@ -985,6 +1075,7 @@ mod tests {
     fn setup(tag: &str) -> T {
         let (dir, fx) = common::build(tag);
         let host = Host::open_dir(&dir, || 0x8786_5d2f).unwrap_or_else(|e| panic!("{e}"));
+        let host = Arc::new(host);
         T { host, fx, dir }
     }
 
@@ -1472,7 +1563,11 @@ mod tests {
             name: 0,
             city: 0,
         };
-        let t = T { host, fx, dir };
+        let t = T {
+            host: Arc::new(host),
+            fx,
+            dir,
+        };
         let mut s = Session::new(SALT);
         t.open(&mut s);
         assert_eq!(t.login(&mut s, "Admin", "test123")[2], 1);
@@ -1849,15 +1944,15 @@ mod tests {
             t.run(&mut s, 0x67, &hex("00000006 00000001 00000003")),
             [0, 0, 0, 0x15]
         );
-        // Perform Script on Server (script 1, parameter "x", wait): refused
-        // with error 3, which the client's script gets as Get ( LastError ).
+        // Perform Script on Server of a script the file does not have:
+        // empty result, error 104 on top.
         assert_eq!(
             t.run(
                 &mut s,
                 0x1E,
                 &hex("0000000000000000 22 00000001 010102 0000")
             ),
-            [0, 3]
+            hex("00000000 00000000 0068")
         );
         // Unknown opcode: error 3, nothing else.
         assert_eq!(t.run(&mut s, 0x7E, &[1, 2, 3]), [0, 3]);
@@ -1866,5 +1961,162 @@ mod tests {
         st.raw(&[0; 12]).text("Nope.fmp12").text("host").u16(8);
         let r = perform(&t.host, &mut s, "h", "t", &frame(0x4E, 0, &st.done()));
         assert_eq!(r[r.len() - 2..], err::NO_FILE.to_be_bytes());
+    }
+
+    /// Scripts 1 Echo, 2 Records, 3 UI written into the test file.
+    fn with_scripts(tag: &str) -> T {
+        use fmp12::scripts::{Calc, FieldRef, Script, Step, StepParams, id};
+        let (dir, fx) = common::build(tag);
+        let path = dir.join("Test.fmp12");
+        let file = fmp12::File::open(&path).unwrap_or_else(|e| panic!("{e}"));
+        let names = fmp12::calc::FileNames::load(&file).unwrap_or_else(|e| panic!("{e}"));
+        let calc = |s: &str| {
+            Some(Calc(
+                fmp12::calc::compile(s, 0, &names)
+                    .unwrap_or_else(|e| panic!("{e}"))
+                    .tokens,
+            ))
+        };
+        let to = fmp12::graph::table_occurrences(&file)
+            .unwrap_or_else(|e| panic!("{e}"))
+            .iter()
+            .find(|o| o.base_table == fx.table)
+            .map_or(0, |o| o.id);
+        let step = |id: u16, params: StepParams| {
+            let mut s = Step::new(id);
+            if params != StepParams::None {
+                s.params = params;
+            }
+            s
+        };
+        let exit = |c: &str| step(id::EXIT_SCRIPT, StepParams::ExitScript(calc(c)));
+        let script = |id: u32, name: &str, steps: Vec<Step>| Script {
+            id,
+            name: name.into(),
+            options: 8,
+            steps,
+        };
+        let set_name = StepParams::SetField {
+            field: Some(FieldRef {
+                to,
+                field: fx.name,
+                repetition: 1,
+            }),
+            value: calc("\"Srv\" & Get ( ScriptParameter )"),
+            repetition: None,
+        };
+        let list = vec![
+            script(
+                1,
+                "Echo",
+                vec![exit(
+                    "\"p=\" & Get ( ScriptParameter ) & \" \" & Get ( AccountName )",
+                )],
+            ),
+            script(
+                2,
+                "Records",
+                vec![
+                    step(id::NEW_RECORD, StepParams::None),
+                    step(id::SET_FIELD, set_name),
+                    step(id::COMMIT, StepParams::None),
+                    exit("Get ( TotalRecordCount )"),
+                ],
+            ),
+            script(
+                3,
+                "UI",
+                vec![
+                    step(id::SHOW_CUSTOM_DIALOG, StepParams::None),
+                    step(
+                        id::SET_VARIABLE,
+                        StepParams::SetVariable {
+                            name: "$a".into(),
+                            value: calc("Get ( LastError )"),
+                            repetition: None,
+                        },
+                    ),
+                    exit("$a"),
+                ],
+            ),
+        ];
+        let bytes =
+            fmp12::scripts_save::save_scripts(&file, &list).unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(&path, bytes).unwrap_or_else(|e| panic!("{e}"));
+        let host = Host::open_dir(&dir, || 0x8786_5d2f).unwrap_or_else(|e| panic!("{e}"));
+        T {
+            host: Arc::new(host),
+            fx,
+            dir,
+        }
+    }
+
+    /// `0x1E` request: 8 zero octets, the parameter, the script key, the
+    /// wait flag on top (scripts.md §1).
+    fn psos(script: u32, parameter: &str, wait: bool) -> Vec<u8> {
+        Push::default()
+            .raw(&[0; 8])
+            .text(parameter)
+            .key(&[fmp12::save::path_elem(script)])
+            .u16(u16::from(!wait))
+            .done()
+    }
+
+    #[test]
+    fn perform_script_on_server() {
+        let t = with_scripts("psos");
+        let mut s = Session::new(SALT);
+        t.open(&mut s);
+        t.run(&mut s, 0x3F, &hex("ffffffff 00000001 00000000 06 fffffffb"));
+        t.login(&mut s, "Admin", "test123");
+        let reply = |r: &[u8]| {
+            let mut p = Pop::new(r);
+            let e = p.u16().unwrap_or(9999);
+            (p.text().unwrap_or_default(), e, p.u32())
+        };
+        // Wait: the result and the last error come back; the back channel
+        // ends with the end-of-script message.
+        let r = t.run(&mut s, 0x1E, &psos(1, "abc", true));
+        assert_eq!(reply(&r), ("p=abc Admin".into(), 0, Some(0)));
+        let done = notify::message(crate::scripts::SCRIPT_DONE, 1, -5, &[]);
+        assert_eq!(std::mem::take(&mut s.back), done);
+        // A step FileMaker Server does not run: error 3, the script goes on.
+        let r = t.run(&mut s, 0x1E, &psos(3, "", true));
+        assert_eq!(reply(&r).0, "3");
+        s.back.clear();
+        // Records: saved to disk, announced to the caller.
+        let r = t.run(&mut s, 0x1E, &psos(2, "1", true));
+        assert_eq!(reply(&r), ("4".into(), 0, Some(0)));
+        let key = vec![t.table(), vec![5], fmp12::save::path_elem(4)];
+        let new = notify::message(notify::RECORD_NEW, 1, -5, &key);
+        assert_eq!(s.back, [new, done.clone()].concat());
+        s.back.clear();
+        let db = engine::Database::load_as(
+            &fmp12::File::open(t.dir.join("Test.fmp12")).unwrap_or_else(|e| panic!("{e}")),
+            "Admin",
+            "test123",
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        let tb = db.table(t.fx.table).unwrap_or_else(|| panic!("no table"));
+        assert_eq!(tb.records.len(), 4);
+        assert_eq!(
+            tb.records[3].values.get(&t.fx.name).map(String::as_str),
+            Some("Srv1")
+        );
+        // No wait: an empty reply at once; the script runs on its own.
+        let r = t.run(&mut s, 0x1E, &psos(2, "2", false));
+        assert_eq!(r, [0; 10]);
+        assert!(s.back.is_empty());
+        for _ in 0..200 {
+            let n = t.host.files[0]
+                .store
+                .lock()
+                .map_or(0, |st| st.all_records(&t.table()).len());
+            if n == 5 {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        panic!("the no-wait script did not save its record");
     }
 }

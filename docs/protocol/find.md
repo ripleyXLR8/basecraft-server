@@ -218,7 +218,7 @@ Not captured: weighted averages, sub-totaled fractions, restarted running totals
 - Once the client has the records, it computes summaries, running totals, sub-summaries and `GetSummary` itself: after a sort no `0f` step is sent, and its values differ from the host's only in the decimal separator, which the client localises. (confirmed)
 - A find makes the found set unsorted again: the next summaries come from the host. (confirmed)
 - An unstored calculation that reads a summary field (`cTot = Total`) is computed by the client from the summary value. (confirmed)
-- **Perform Script on Server** is not a query program but its own opcode, `0x1E` ([commands.md](commands.md) §3).
+- **Perform Script on Server** is not a query program but its own opcode, `0x1E` ([scripts.md](scripts.md)).
 
 ## 8. Value-list step
 

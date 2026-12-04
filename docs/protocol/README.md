@@ -7,6 +7,7 @@ These pages describe the protocol that FileMaker Pro 26 uses to work with a file
 | [interfaces.md](interfaces.md) | the remote interface, the marshalling of each operation, the command frame inside `Perform`, the opcode table |
 | [architecture.md](architecture.md) | server processes and ports, what data travels, sessions, locking, notifications |
 | [commands.md](commands.md) | per-opcode argument stacks and replies seen in a live session, and the order of commands for open → edit → commit |
+| [scripts.md](scripts.md) | Perform Script on Server: request, reply, back-channel messages, what the client gets |
 | [notifications.md](notifications.md) | two clients: record in use, change notifications, resumption after a lost connection |
 | [schema.md](schema.md) | schema edits: uploads, `UPDATE_TABLE`, structure steps of `QUERY`, cache checks, what the host changes itself |
 | [tls.md](tls.md) | TLS on port 5003: when it starts, what the client offers, certificates, fallback to clear |
@@ -181,7 +182,7 @@ To let FileMaker Pro open a hosted file and edit one record:
 - change notifications (`Notify` on the client's connection, [notifications.md](notifications.md));
 - finds on the host (`0x56`);
 - containers (`0x58`, `0x60`–`0x63`);
-- scripts on the server;
+- scripts on the server (`0x1E`, [scripts.md](scripts.md));
 - TLS ([tls.md](tls.md)).
 
 ## 4. Open questions
@@ -194,7 +195,7 @@ Answered by the live session of December 2026 (details in commands.md and authen
 5. **Unfragmented large replies.** Still open: no reply exceeded 4 667 octets.
 6. **Back-channel message codes.** Answered for notifications: codes `0x101`, `0x201`, `0x401`, `2`, `3` inside `Notify` ([notifications.md](notifications.md) §3). `Perform` and `Tickle` replies never carried messages; their codes (alerts, file closing) are still open.
 7. **`Notify` and `Reconnect`.** `Notify` answered: the host calls it on the client's own connection (notifications.md §2.2). `Reconnect` still open: after a lost TCP connection the client resumed by quoting its connection id on a new connection, without `Reconnect` (§5).
-8. **Opcodes of PERFORM_SCRIPT_ON_HOST and SEND_PASSCODE_EMAIL.** Still open.
+8. **Opcodes of PERFORM_SCRIPT_ON_HOST and SEND_PASSCODE_EMAIL.** Perform Script on Server answered: `0x1E` ([scripts.md](scripts.md)). SEND_PASSCODE_EMAIL still open.
 9. **Lock refusal ("record in use").** Answered: error 8003 with the holder's `user (account)` (notifications.md §1).
 
 New open questions:
