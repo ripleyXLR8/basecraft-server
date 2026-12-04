@@ -74,6 +74,9 @@ pub struct Hosted {
     pub state: Mutex<FileState>,
     /// One writer per file: every read and write goes through this lock.
     pub store: Mutex<Store>,
+    /// The file loaded for server scripts and the Data API, kept in step
+    /// with the store (`scripts::transact`); `None` until first used.
+    pub db: Mutex<Option<engine::Database>>,
 }
 
 /// The hosted files.
@@ -113,6 +116,7 @@ impl Host {
                         ident: seed(),
                         state: Mutex::new(state),
                         store: Mutex::new(store),
+                        db: Mutex::new(None),
                     })
                 }
                 Err(e) => eprintln!("database {name:?}: not hosted: {e}"),
