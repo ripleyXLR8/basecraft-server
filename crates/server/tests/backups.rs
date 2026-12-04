@@ -1,0 +1,248 @@
+//! Backups and schedules (HOST-02, HOST-03, docs/admin/backups.md).
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use basecraft_server::backup::{self, Options};
+use basecraft_server::hosting::Host;
+use basecraft_server::schedule::{self, Scheduler};
+use fmp12::scripts::{Calc, FieldRef, Script, Step, StepParams, id};
+
+fn ok<T, E: std::fmt::Debug>(r: Result<T, E>) -> T {
+    r.unwrap_or_else(|e| panic!("{e:?}"))
+}
+
+/// The common test file with script "Add" (New Record, Set Field Name to
+/// "Sched" & parameter, Commit), hosted; returns the folder, the host and
+/// the table key.
+fn fixture(tag: &str) -> (PathBuf, Arc<Host>, Vec<u8>) {
+    let (dir, fx) = common::build(tag);
+    let path = dir.join("Test.fmp12");
+    let file = ok(fmp12::File::open(&path));
+    let names = ok(fmp12::calc::FileNames::load(&file));
+    let to = ok(fmp12::graph::table_occurrences(&file))
+        .iter()
+        .find(|o| o.base_table == fx.table)
+        .map_or(0, |o| o.id);
+    let mut set = Step::new(id::SET_FIELD);
+    set.params = StepParams::SetField {
+        field: Some(FieldRef {
+            to,
+            field: fx.name,
+            repetition: 1,
+        }),
+        value: Some(Calc(
+            ok(fmp12::calc::compile(
+                "\"Sched\" & Get ( ScriptParameter )",
+                0,
+                &names,
+            ))
+            .tokens,
+        )),
+        repetition: None,
+    };
+    let mut list = ok(fmp12::scripts::scripts(&file));
+    list.push(Script {
+        id: list.iter().map(|s| s.id).max().unwrap_or(0) + 1,
+        name: "Add".into(),
+        options: 8,
+        steps: vec![Step::new(id::NEW_RECORD), set, Step::new(id::COMMIT)],
+    });
+    ok(std::fs::write(
+        &path,
+        ok(fmp12::scripts_save::save_scripts(&file, &list)),
+    ));
+    let host = ok(Host::open_dir(&dir, || 0x1234_5678));
+    (dir, Arc::new(host), fmp12::save::path_elem(fx.table))
+}
+
+fn records(path: &Path) -> usize {
+    let file = ok(fmp12::File::open(path));
+    let db = ok(engine::Database::load_as(&file, "Admin", "test123"));
+    db.tables.iter().map(|t| t.records.len()).sum()
+}
+
+fn add_task(param: &str) -> schedule::Task {
+    schedule::Task::Script {
+        database: "Test".into(),
+        script: "Add".into(),
+        parameter: param.into(),
+        account: "Admin".into(),
+        password: "test123".into(),
+        time_limit: 0,
+        abort: false,
+    }
+}
+
+#[test]
+fn backup_while_records_are_added() {
+    let (dir, host, table) = fixture("bk-live");
+    let root = dir.with_extension("backups");
+    let _ = std::fs::remove_dir_all(&root);
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer = {
+        let (host, stop) = (host.clone(), stop.clone());
+        std::thread::spawn(move || {
+            let mut n = 0;
+            while !stop.load(Ordering::Relaxed) && n < 40 {
+                ok(schedule::run_script(&host, &add_task(&n.to_string())));
+                n += 1;
+            }
+            n
+        })
+    };
+    let opts = Options {
+        keep: 0,
+        verify: true,
+        clone: false,
+    };
+    let mut counts = Vec::new();
+    for _ in 0..4 {
+        let r = ok(backup::hosted(&host, &root, "Live", &[], opts));
+        assert_eq!(r.files, ["Test.fmp12"]);
+        assert!(r.failed.is_empty(), "consistency check failed");
+        assert!(!r.dir.to_string_lossy().ends_with("_InProgress"));
+        // The copy opens and holds a whole number of committed records.
+        let n = records(&r.dir.join("Test.fmp12"));
+        assert!(n >= 3, "{n}");
+        counts.push(n);
+    }
+    stop.store(true, Ordering::Relaxed);
+    let added = ok(writer.join());
+    assert!(counts.windows(2).all(|w| w[0] <= w[1]), "{counts:?}");
+    assert!(*counts.last().unwrap_or(&0) <= 3 + added);
+    // The hosted file goes on: every record added is there.
+    let n = host.files[0]
+        .store
+        .lock()
+        .map_or(0, |st| st.all_records(&table).len());
+    assert_eq!(n, 3 + added);
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rotation_stays_in_the_backup_folder() {
+    let (dir, host, _) = fixture("bk-rot");
+    let base = dir.with_extension("rot");
+    let _ = std::fs::remove_dir_all(&base);
+    let root = base.join("Backups");
+    // A folder named like a run, outside the backup folder, and folders
+    // inside it that are not runs of this schedule.
+    let outside = base.join("Daily_2000-01-01_0000");
+    let other = root.join("Weekly_2000-01-01_0000");
+    let notes = root.join("Daily_notes");
+    for d in [&outside, &other, &notes] {
+        ok(std::fs::create_dir_all(d));
+    }
+    let old = root.join("Daily_2000-01-01_0000");
+    ok(std::fs::create_dir_all(&old));
+    ok(std::fs::write(old.join("Test.fmp12"), b"old"));
+    let opts = Options {
+        keep: 2,
+        verify: false,
+        clone: true,
+    };
+    let mut dirs = Vec::new();
+    for _ in 0..3 {
+        let r = ok(backup::hosted(&host, &root, "Daily", &[], opts));
+        dirs.push(r.dir);
+    }
+    // The two last runs stay; the old one and the first went.
+    assert!(!old.exists());
+    assert!(!dirs[0].exists());
+    assert!(dirs[1].exists() && dirs[2].exists());
+    for d in [&outside, &other, &notes] {
+        assert!(d.exists(), "{}", d.display());
+    }
+    // Unchanged file: the same bytes in both runs (a hard link when the
+    // file system has them).
+    assert_eq!(
+        ok(std::fs::read(dirs[1].join("Test.fmp12"))),
+        ok(std::fs::read(dirs[2].join("Test.fmp12")))
+    );
+    // The clone opens, without records.
+    assert_eq!(records(&dirs[2].join("Clones").join("Test.fmp12")), 0);
+    assert_eq!(records(&dirs[2].join("Test.fmp12")), 3);
+    // Names that leave the folder, and a folder inside the database folder.
+    for bad in ["../Daily", "..", "a/b", "a\\b"] {
+        assert!(
+            backup::hosted(&host, &root, bad, &[], opts).is_err(),
+            "{bad}"
+        );
+    }
+    assert!(backup::hosted(&host, &dir.join("Backups"), "Daily", &[], opts).is_err());
+    assert!(!dir.join("Backups").exists());
+    // Offline, the same layout from the files on disk.
+    let r = ok(backup::offline(
+        &dir,
+        &root,
+        "Offline",
+        Options {
+            verify: true,
+            ..opts
+        },
+    ));
+    assert_eq!(r.files, ["Test.fmp12"]);
+    assert!(r.failed.is_empty());
+    let _ = std::fs::remove_dir_all(&base);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn script_schedule_edits_records() {
+    let (dir, host, table) = fixture("bk-sched");
+    let file = dir.with_extension("json");
+    ok(std::fs::write(
+        &file,
+        r#"{"schedules": [
+            {"name": "Add one", "enabled": false, "at": "03:00",
+             "script": {"database": "Test.fmp12", "script": "Add", "parameter": "!",
+                        "account": "Admin", "password": "test123", "time_limit_minutes": 10}},
+            {"name": "Wrong password", "script": {"database": "Test", "script": "Add",
+                        "account": "Admin", "password": "nope"}},
+            {"name": "No such script", "script": {"database": "Test", "script": "Nope",
+                        "account": "Admin", "password": "test123"}}
+        ]}"#,
+    ));
+    let s = Scheduler::new(host.clone(), Some(file.clone()), None);
+    s.reload();
+    // Run now, though disabled (FileMaker Server's "Run Now").
+    assert!(s.run_named("Add one"));
+    assert!(!s.run_named("Missing"));
+    // What every session reads: the hosted store, and the file on disk.
+    let n = host.files[0]
+        .store
+        .lock()
+        .map_or(0, |st| st.all_records(&table).len());
+    assert_eq!(n, 4);
+    let db = ok(engine::Database::load_as(
+        &ok(fmp12::File::open(dir.join("Test.fmp12"))),
+        "Admin",
+        "test123",
+    ));
+    let names: Vec<_> = db
+        .tables
+        .iter()
+        .flat_map(|t| &t.records)
+        .flat_map(|r| r.values.values())
+        .cloned()
+        .collect();
+    assert!(names.iter().any(|v| v == "Sched!"), "{names:?}");
+    // Failures are reported, nothing saved.
+    let list = ok(s.schedules.lock().map(|l| l.clone()));
+    assert!(!s.run(&list[1]));
+    assert!(!s.run(&list[2]));
+    let n = host.files[0]
+        .store
+        .lock()
+        .map_or(0, |st| st.all_records(&table).len());
+    assert_eq!(n, 4);
+    // A backup schedule without a folder fails, an on-demand backup too.
+    assert!(s.backup_now().is_err());
+    let _ = std::fs::remove_file(&file);
+    let _ = std::fs::remove_dir_all(&dir);
+}
