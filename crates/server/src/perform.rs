@@ -111,8 +111,20 @@ const DONE: [u8; 23] = {
     b
 };
 
-fn has_fmapp(s: &fmp12::security::Session) -> bool {
+/// FileMaker network access: the account's set has `fmapp`, or the file
+/// shares `fmapp` with all users (key 02 = `01 00`; with `01 01` only the
+/// listed sets have it).
+fn has_fmapp(st: &store::Store, s: &fmp12::security::Session) -> bool {
     s.extended().iter().any(|k| k.eq_ignore_ascii_case("fmapp"))
+        || st
+            .security
+            .extended
+            .iter()
+            .filter(|e| e.keyword.eq_ignore_ascii_case("fmapp"))
+            .any(|e| {
+                let at = [vec![23], vec![3], vec![5], fmp12::save::path_elem(e.id)];
+                st.value(&at, 2).as_deref() == Some(&[1, 0][..])
+            })
 }
 
 fn code(e: u16) -> Vec<u8> {
@@ -165,6 +177,12 @@ pub fn perform(host: &Host, s: &mut Session, server: &str, peer: &str, cmd: &[u8
             0x67 => Some(Push::default().u32(0x15).done()),
             0x47 => create_record(f, &mut p),
             0x48 => next_serial(f, &mut p),
+            // Perform Script on Server (commands.md §3): no script engine
+            // yet (HOST-04). FileMaker Pro reports error 3 to the script.
+            0x1E => {
+                eprintln!("{peer} Perform Script on Server refused: no script engine");
+                Some(code(err::UNAVAILABLE))
+            }
             _ => None,
         },
         (_, Some(_)) => {
@@ -214,7 +232,7 @@ fn file_list(host: &Host, s: &Session, server: &str, p: &mut Pop) -> Vec<u8> {
     for f in host.files.iter().filter(|f| f.state() != FileState::Closed) {
         let Ok(st) = f.store.lock() else { continue };
         match st.security.login(&account, &password) {
-            Ok(sess) if has_fmapp(&sess) => listed.push((f, st.value(&[vec![2]], 24))),
+            Ok(sess) if has_fmapp(&st, &sess) => listed.push((f, st.value(&[vec![2]], 24))),
             Err(LoginError::Invalid) if st.security.account_named(&account).is_some() => {
                 bad_password = true
             }
@@ -325,11 +343,14 @@ fn login(host: &Host, f: &Hosted, s: &mut Session, p: &mut Pop) -> Option<Vec<u8
         return refuse(err::INVALID_LOGIN);
     };
     // ponytail: no lock-out after repeated failures (authentication.md §4.3 step 5).
-    let result = st.security.login(&account, &password);
+    let result = st
+        .security
+        .login(&account, &password)
+        .map(|sess| (has_fmapp(&st, &sess), sess));
     drop(st);
     let open = s.open.entry(f.id).or_default();
     match result {
-        Ok(sess) if has_fmapp(&sess) => {
+        Ok((true, sess)) => {
             let set = sess.privileges().id;
             eprintln!("  login to {:?} ok, privilege set {set}", f.name);
             open.login = Some(sess);
@@ -540,9 +561,22 @@ fn download_file(f: &Hosted, p: &mut Pop) -> Option<Vec<u8>> {
 fn query(f: &Hosted, p: &mut Pop) -> Option<Vec<u8>> {
     p.u8()?;
     let program = store::parse_stream(&[], p.block()?).ok()?;
-    let b = f.store.lock().ok()?.query(&program);
-    eprintln!("  query -> {b:02x?}");
+    if std::env::var_os("BASECRAFT_LOG_QUERIES").is_some() {
+        for e in &program {
+            eprintln!("    {} {:02x?}", show(&e.path), e.item);
+        }
+    }
+    let b = f.store.lock().ok()?.query(&program)?;
+    eprintln!("  query -> {}", brief(&b));
     Some(Push::default().data(&b).raw(&[0; 19]).done())
+}
+
+/// A reply for the log: in full when short, else its size and first octets.
+fn brief(b: &[u8]) -> String {
+    match b.len() {
+        0..=32 => format!("{b:02x?}"),
+        n => format!("{n} octets {:02x?}...", &b[..16]),
+    }
 }
 
 /// `0x52`: a length-prefixed timestamp key (UTC), its size on top.
@@ -1032,6 +1066,46 @@ mod tests {
         assert_eq!(list("Admin", "wrong1"), 212);
         assert_eq!(list("nofmapp", "test123"), 9);
         assert_eq!(list("nobody", "x"), 9);
+    }
+
+    #[test]
+    fn fmapp_for_all_users() {
+        let t = setup("fmapp-all");
+        let Ok(mut st) = t.host.files[0].store.lock() else {
+            panic!("store lock")
+        };
+        let sess = st
+            .security
+            .login("nofmapp", "test123")
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        assert!(!has_fmapp(&st, &sess));
+        let Some(id) = st
+            .security
+            .extended
+            .iter()
+            .find(|e| e.keyword == "fmapp")
+            .map(|e| e.id)
+        else {
+            panic!("no fmapp")
+        };
+        let at = |v: [u8; 2]| {
+            let k = vec![
+                vec![23],
+                vec![3],
+                vec![5],
+                fmp12::save::path_elem(id),
+                fmp12::save::path_elem(2),
+            ];
+            (k, Upload::Put(v.to_vec()))
+        };
+        // Key 02 = 01 00: every account has network access.
+        let (k, u) = at([1, 0]);
+        st.upload(&k, u).unwrap_or_else(|e| panic!("{e}"));
+        assert!(has_fmapp(&st, &sess));
+        // 01 01: only the listed sets.
+        let (k, u) = at([1, 1]);
+        st.upload(&k, u).unwrap_or_else(|e| panic!("{e}"));
+        assert!(!has_fmapp(&st, &sess));
     }
 
     #[test]
@@ -1755,6 +1829,16 @@ mod tests {
         assert_eq!(
             t.run(&mut s, 0x67, &hex("00000006 00000001 00000003")),
             [0, 0, 0, 0x15]
+        );
+        // Perform Script on Server (script 1, parameter "x", wait): refused
+        // with error 3, which the client's script gets as Get ( LastError ).
+        assert_eq!(
+            t.run(
+                &mut s,
+                0x1E,
+                &hex("0000000000000000 22 00000001 010102 0000")
+            ),
+            [0, 3]
         );
         // Unknown opcode: error 3, nothing else.
         assert_eq!(t.run(&mut s, 0x7E, &[1, 2, 3]), [0, 3]);

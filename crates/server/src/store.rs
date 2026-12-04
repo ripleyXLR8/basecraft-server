@@ -185,7 +185,7 @@ impl Store {
     }
 
     /// Runs a find program (QUERY); the reply stream (find.rs).
-    pub fn query(&mut self, program: &[Entry]) -> Vec<u8> {
+    pub fn query(&mut self, program: &[Entry]) -> Option<Vec<u8>> {
         find::run(self, program)
     }
 
@@ -244,6 +244,26 @@ impl Store {
         Some((def.data_type(), lang, out))
     }
 
+    /// The definition of `field` of base table `table`.
+    pub fn field(&self, table: u32, field: u32) -> Option<fmp12::schema::Field> {
+        fmp12::schema::tables(&self.file)
+            .ok()?
+            .into_iter()
+            .find(|t| t.id == table)?
+            .fields
+            .remove(&field)
+    }
+
+    /// The file's number and date formats, for reading stored values.
+    pub fn number_locale(&self) -> cal02::Locale {
+        let loc = fmp12::schema::locale(&self.file);
+        cal02::Locale {
+            decimal: loc.as_ref().map_or('.', |l| l.decimal),
+            // ponytail: year-first files read as day-first.
+            month_first: loc.is_ok_and(|l| l.date_order == fmp12::schema::DateOrder::Mdy),
+        }
+    }
+
     /// Each record's value of the stored calculation `field` of base table
     /// `table`; `None` for any other field.
     fn stored_calc(&self, table: u32, field: u32) -> Option<BTreeMap<u32, String>> {
@@ -259,39 +279,13 @@ impl Store {
     /// whole values for text, typed keys read in the file's formats for
     /// numbers, dates and times.
     fn computed_index(&self, table: &[u8], field: u32) -> find::Index {
-        use fmp12::schema::DataType as D;
-        use fmstore::fields::DataType as T;
-        use fmstore::index as ix;
         let mut idx = find::Index::new();
-        let (Some((ty, lang, values)), Ok(loc)) =
-            (self.values(table, field), fmp12::schema::locale(&self.file))
-        else {
+        let Some((ty, lang, values)) = self.values(table, field) else {
             return idx;
         };
-        let loc = cal02::Locale {
-            decimal: loc.decimal,
-            // ponytail: year-first files read as day-first.
-            month_first: loc.date_order == fmp12::schema::DateOrder::Mdy,
-        };
+        let loc = self.number_locale();
         for (id, text) in values {
-            let typed = |t| {
-                ix::typed_keys(&text, t, &loc)
-                    .into_iter()
-                    .map(|k| (0, k))
-                    .collect()
-            };
-            let keys: Vec<(u8, Vec<u8>)> = match ty {
-                D::Text if text.is_empty() => vec![(0, ix::EMPTY_KEY.to_vec())],
-                D::Text => ix::value_keys(&text, lang)
-                    .map(|ks| ks.into_iter().map(|(s, k)| (s.byte(), k)).collect())
-                    .unwrap_or_default(),
-                D::Number => typed(T::Number),
-                D::Date => typed(T::Date),
-                D::Time => typed(T::Time),
-                D::Timestamp => typed(T::Timestamp),
-                _ => Vec::new(),
-            };
-            for k in keys {
+            for k in index_keys(&text, ty, lang, &loc) {
                 idx.entry(k).or_default().insert(id);
             }
         }
@@ -604,8 +598,12 @@ impl Store {
         }) {
             return Err(format!("record {} was not uploaded", c.record));
         }
+        let t = std::time::Instant::now();
         match self.commit_in_place(uploads, changes) {
-            Ok(bytes) => self.save(bytes),
+            Ok(bytes) => {
+                eprintln!("  commit in place built in {:?}", t.elapsed());
+                self.save(bytes)
+            }
             Err(e) => {
                 eprintln!("  commit in place not possible ({e}): full rewrite");
                 self.commit_rewrite(uploads, changes)
@@ -778,6 +776,7 @@ impl Store {
         if !self.writable {
             return Err("file not writable: it holds leaves the index does not reach".into());
         }
+        let t = std::time::Instant::now();
         let file = fmp12::File::from_bytes(bytes).map_err(|e| e.to_string())?;
         if file.unreached_leaves() != 0 {
             return Err("rebuilt file does not reach all its leaves".into());
@@ -790,11 +789,18 @@ impl Store {
             f.sync_all()?;
             std::fs::rename(&tmp, &self.path)
         };
+        let checked = t.elapsed();
         write_all().map_err(|e| format!("{}: {e}", self.path.display()))?;
+        let written = t.elapsed();
         self.file = file;
         // ponytail: every entry is read again (about 0.1 s for 40 000
         // records in release); update the changed entries only if it shows.
-        self.reload()
+        let r = self.reload();
+        eprintln!(
+            "  save: checked {checked:?}, written {written:?}, reloaded {:?}",
+            t.elapsed()
+        );
+        r
     }
 }
 
@@ -905,6 +911,37 @@ fn entry_item(e: &Entry) -> Option<(fmstore::tree::ItemKey, Vec<u8>)> {
             _ => None,
         },
         _ => None,
+    }
+}
+
+/// The index keys of one stored value, as (sub-index, key): words and
+/// whole values for text, a typed key read in the file's formats for
+/// numbers, dates and times.
+pub fn index_keys(
+    text: &str,
+    ty: fmp12::schema::DataType,
+    lang: fmstore::index::Lang,
+    loc: &cal02::Locale,
+) -> Vec<(u8, Vec<u8>)> {
+    use fmp12::schema::DataType as D;
+    use fmstore::fields::DataType as T;
+    use fmstore::index as ix;
+    let typed = |t| {
+        ix::typed_keys(text, t, loc)
+            .into_iter()
+            .map(|k| (0, k))
+            .collect()
+    };
+    match ty {
+        D::Text if text.is_empty() => vec![(0, ix::EMPTY_KEY.to_vec())],
+        D::Text => ix::value_keys(text, lang)
+            .map(|ks| ks.into_iter().map(|(s, k)| (s.byte(), k)).collect())
+            .unwrap_or_default(),
+        D::Number => typed(T::Number),
+        D::Date => typed(T::Date),
+        D::Time => typed(T::Time),
+        D::Timestamp => typed(T::Timestamp),
+        _ => Vec::new(),
     }
 }
 

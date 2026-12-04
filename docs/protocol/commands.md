@@ -67,13 +67,16 @@ What the client sent, in order. "→ n" gives the reply size in octets.
 | Next record | per record: `0x5A` `[129].[5].[R]`, `0x56` (portal's related ids), `0x5C` (related records) |
 | Other layout | `0x5A` `[4].[5].[2]` → 2 076 (the layout), `0x5A` `[130].[13]` |
 | Find | `0x56` QUERY (the find request) → ids; `0x5A` of the found record; `0x56`, `0x5A` for its portal |
-| Sort | one `0x5A`; the sort itself happens on the client (confirmed) |
+| Sort | one `0x5A` on five records; on 3 000 records one `0x5C` DOWNLOAD_LIST of the whole found set. The sort itself happens on the client (confirmed, [find.md](find.md) §7) |
+| Summary fields | one `0x56` with a summary step per summary field, while the found set is unsorted ([find.md](find.md) §6) |
+| Value list from a field | one `0x56` with a value-list step the first time the list is needed; related values only: a join step and `0x5C` of the related records; custom values: nothing ([find.md](find.md) §8) |
 | Edit | the first keystroke sends `0x3C` LOCK on `[129].[5].[5]` |
 | Commit | `0x0E` UPLOAD_LIST_TO_TEMP (the changed fields), `0x46` COMMIT_RECORDS, `0x67` TRANSACTION_INFO. No UNLOCK: the commit releases the record lock (confirmed) |
 | New record | `0x47` CREATE_RECORD → record id; `0x48` NEXT_SERIAL; `0x56`; on commit `0x0E`, `0x46` |
 | Delete | `0x3C` LOCK on the record, then `0x46` COMMIT_RECORDS; `0x56` refreshes the found set |
 | Script workspace | `0x5A` `[23].[4]`, then `[17].[5].[1]` (the script) when it is run |
 | Run a script | no command beyond the downloads its steps need. Client-side steps run on the client (confirmed for Go to Layout, Show All Records, Go to Record) |
+| Perform Script on Server | `0x1E` (below) |
 | Schema change | `0x3C` on `[8]` and the items, `0x0F`, `0x56` structure steps, `0x52` HOST_TIMESTAMP; on OK per item `0x3D` LOCK_UPGRADE, `0x0D` UPLOAD_TO_HOST, `0x3E` UNLOCK; `0x49` UPDATE_TABLE; `0x3E` on `[8]`. Details per edit in [schema.md](schema.md) |
 | Reopen with a cached structure | `0x4E`, `0x3F`, `0x5A [23].[1].[1]`, `0x50`, then `0x59` COMPARE_MOD_COUNTS instead of the structure downloads ([schema.md](schema.md) §3) |
 | Idle | `Tickle` after about 60 s |
@@ -137,6 +140,8 @@ Below the u32 and u8 at the top come five texts: the client's user name (shown t
 - Request, from the top: u8 `00`, `ff ff`, 16 zero octets, u32 length, a query program: steps under `[1]`, the client's inputs under `[2]`. A find is compiled by the client into index keys, key ranges and text patterns. (confirmed)
 - Reply: the program's node `[3]` (the steps' record-id sets), u32 length, 19 zero octets; u16 error 0, also when nothing matches. (confirmed)
 - Full layout, finder encoding and how the client combines requests, omit, constrain and extend: [find.md](find.md).
+- Summary fields: a summary step, opcode `0f` ([find.md](find.md) §6). (confirmed)
+- Value lists fed by a field: a value-list step, opcode `13` ([find.md](find.md) §8). (confirmed)
 - Sort, Show All and Show Omitted send no QUERY. (confirmed)
 
 ### `0x3C` LOCK
@@ -170,6 +175,11 @@ Same shape as LOCK, with lock type `00 09` and a u16 `00 0a` below it. Reply `00
 ### `0x46` COMMIT_RECORDS
 - Request, from the top: u32 commit sequence (1, 3, 4, 5 …), u16 `00 01`, the error-information block, u32 length, then a short list of the affected record ids. (to verify: the list encoding)
 - Reply: the error-information block + `00`. (confirmed)
+
+### `0x1E` PERFORM_SCRIPT_ON_SERVER
+- Request, from the top (confirmed for one call: script 1, parameter `x`, wait for completion): u16 `00 00`; `key` of the script (`01 01` `02` = script 1); `text` the parameter; 8 zero octets. (to verify: where the "wait" option and the script's file sit)
+- Reply from FileMaker Server: 10 zero octets; its back channel carried one message (code `0x2000`, 25 octets, holding the notification id `ff ff ff fd` of `0x3F`). FileMaker Server ran the script in its own session ("<script> - <account> (FileMaker Script)" in its access log) and the client's script went on with error 0. (confirmed)
+- Reply `00 03` (u16 error 3, what basecraft-server sends: it has no script engine yet): the client's script goes on, `Get ( LastError )` = 3, `Get ( ScriptResult )` empty; no hang. (confirmed with FileMaker Pro 26)
 
 ### `0x67` TRANSACTION_INFO
 - Request: three u32: commit sequence, `1`, file id. (to verify: order)
@@ -215,7 +225,9 @@ FileMaker Pro 26.0.1 listed, opened, browsed, edited, extended and pruned a file
 | `0x0F` | as `0x5A` | as `0x5A` without the final u16 error |
 | `0x5A` missing | | 20 zero octets, `ff ff`, 6 zero octets |
 | `0x5C` | the id list is a stream of record-id set items | `80`, per record a push of its id and its entries, then a pop; one more pop; u32 length, 21 zero octets |
-| `0x56` | find, projection and join steps (find.md §2) | node `[3]` as a stream: `80`, per result `20 xx 80` + record-id set item + `40`, then `40`; u32 length, 19 zero octets. Byte-identical to FileMaker Server on 80 of 87 captured programs (find.md §7) |
+| `0x56` | find, projection, join, summary and value-list steps (find.md §2) | node `[3]` as a stream: `80`, per result `20 xx 80` + record-id set item + `40`, then `40`; u32 length, 19 zero octets. Byte-identical to FileMaker Server on all 144 captured programs (find.md §10) |
+| `0x56` summary | summary step (find.md §6) | node `[3].[1]`: key 0 = u32 length + number text, key 0x12 = u32 21 |
+| `0x1E` | | u16 error 3 |
 | `0x3C` | | an item lock that exists: the item's modification count (key 252) as a length-prefixed integer, u8 2, u16 0; missing item: `00 00 00`; other locks: `00 00` |
 | `0x0E`, `0x0D`, `0x5B` | above `ff ff`: an empty second key, a u16-length value and u8 kind (`0x82`, `0x02`: replace a sub-tree), then the key ([schema.md](schema.md) §2) | `0x5B`: the `0x0D` reply and `00 00` |
 | `0x49` | the table key | empty |

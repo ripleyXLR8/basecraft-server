@@ -70,6 +70,7 @@ All alignment is relative to the start of the GIOP message (GIOP 1.2: the reques
 - The `identity` octet sequence carries the client identification block on input and the server identification block on output. Both use the layout already captured in NET-02, with strings XOR-ed with `0x5A`. (confirmed)
 - The result is a server-chosen 32-bit connection id. Every later call quotes it. (confirmed)
 - The client may call `Connect` twice in one session (NET-02 B-1). (confirmed)
+- A `Tickle` or `Perform` quoting a connection id the server did not issue (for example after a server restart) gets the system exception `BAD_PARAM`, minor 0, completed NO, even on a fresh TCP connection. FileMaker Pro then makes a new `Connect`. (confirmed against FileMaker Server 26)
 
 **`Disconnect`** drops the connection id. The TCP connection stays open and can carry a new `Connect`. (confirmed)
 
