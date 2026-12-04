@@ -134,10 +134,11 @@ impl Outbox {
         }
         out.extend(notify_request(s.next_id, s.conn, &data));
         s.next_id += 2;
-        if let Some(mut w) = s.stream.as_ref()
-            && let Err(e) = w.write_all(&out)
-        {
-            eprintln!("notify: {e}");
+        if let Some(mut w) = s.stream.as_ref() {
+            match w.write_all(&out) {
+                Ok(()) => eprintln!("notify: {} octets to connection {:#x}", data.len(), s.conn),
+                Err(e) => eprintln!("notify: {e}"),
+            }
         }
     }
 }

@@ -770,6 +770,11 @@ impl Store {
         self.save(bytes)
     }
 
+    /// The whole file becomes `bytes` (a server script's save).
+    pub fn replace(&mut self, bytes: Vec<u8>) -> Result<()> {
+        self.save(bytes)
+    }
+
     /// Checks the new file, replaces the one on disk atomically (a copy
     /// written beside it, then renamed over it) and reloads.
     fn save(&mut self, bytes: Vec<u8>) -> Result<()> {

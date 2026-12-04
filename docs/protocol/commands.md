@@ -179,9 +179,8 @@ Same shape as LOCK, with lock type `00 09` and a u16 `00 0a` below it. Reply `00
 - Reply: the error-information block + `00`. (confirmed)
 
 ### `0x1E` PERFORM_SCRIPT_ON_SERVER
-- Request, from the top (confirmed for one call: script 1, parameter `x`, wait for completion): u16 `00 00`; `key` of the script (`01 01` `02` = script 1); `text` the parameter; 8 zero octets. (to verify: where the "wait" option and the script's file sit)
-- Reply from FileMaker Server: 10 zero octets; its back channel carried one message (code `0x2000`, 25 octets, holding the notification id `ff ff ff fd` of `0x3F`). FileMaker Server ran the script in its own session ("<script> - <account> (FileMaker Script)" in its access log) and the client's script went on with error 0. (confirmed)
-- Reply `00 03` (u16 error 3, what basecraft-server sends: it has no script engine yet): the client's script goes on, `Get ( LastError )` = 3, `Get ( ScriptResult )` empty; no hang. (confirmed with FileMaker Pro 26)
+- Request, from the top: u16 `0` (wait for completion) or `1` (no wait); `key` of the script (`01 02` `02` = script 2); `text` the parameter; 8 zero octets. (confirmed)
+- Reply with wait: u16 the server script's last error, `text` its `Exit Script` result, u32 0; the back channel carries the script's record changes and an end-of-script message `0x2000`. Without wait: 10 zero octets, and the same messages come later as a `Notify`. Details in [scripts.md](scripts.md). (confirmed)
 
 ### `0x67` TRANSACTION_INFO
 - Request: three u32: commit sequence, `1`, file id. (to verify: order)
@@ -229,7 +228,7 @@ FileMaker Pro 26.0.1 listed, opened, browsed, edited, extended and pruned a file
 | `0x5C` | the id list is a stream of record-id set items | `80`, per record a push of its id and its entries, then a pop; one more pop; u32 length, 21 zero octets |
 | `0x56` | find, projection, join, summary and value-list steps (find.md §2) | node `[3]` as a stream: `80`, per result `20 xx 80` + record-id set item + `40`, then `40`; u32 length, 19 zero octets. Byte-identical to FileMaker Server on all 144 captured programs (find.md §10) |
 | `0x56` summary | summary step (find.md §6) | node `[3].[1]`: key 0 = u32 length + number text, key 0x12 = u32 21 |
-| `0x1E` | | u16 error 3 |
+| `0x1E` | as FileMaker Server ([scripts.md](scripts.md)) | result, last error, record messages and `0x2000` in the back channel; 10 zero octets without wait |
 | `0x3C` | | an item lock that exists: the item's modification count (key 252) as a length-prefixed integer, u8 2, u16 0; missing item: `00 00 00`; other locks: `00 00` |
 | `0x0E`, `0x0D`, `0x5B` | above `ff ff`: an empty second key, a u16-length value and u8 kind (`0x82`, `0x02`: replace a sub-tree), then the key ([schema.md](schema.md) §2) | `0x5B`: the `0x0D` reply and `00 00` |
 | `0x49` | the table key | empty |

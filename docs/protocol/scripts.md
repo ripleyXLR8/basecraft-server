@@ -1,0 +1,72 @@
+# Perform Script on Server (HOST-04)
+
+Observed between FileMaker Pro 26.0.1 and FileMaker Server 26.0.3 on a test file (table Contacts, five records) holding five server scripts: Echo (`Exit Script` of the parameter and `Get ( AccountName )`), Records (new record, `Set Field`, commit, a find, an edit, commit, `Exit Script` of the found and total counts), Error (a find that matches nothing), UI (`Show Custom Dialog` and `Beep`, each followed by `Get ( LastError )`) and Long (a four-second loop). Client scripts called each one with and without "Wait for completion" and read `Get ( ScriptResult )` and `Get ( LastError )`. Sources: protocol captures and the public Claris documentation (each script step's "Compatibility" table).
+
+Conventions as in [commands.md](commands.md): stacks are listed from the top; `text` is SCSU, XOR-ed with `0x5A`, under a big-endian u32 octet count; `key` is a tree key.
+
+## 1. Request: `0x1E` PERFORM_SCRIPT_ON_SERVER
+
+| From the top | Content |
+|---|---|
+| u16 | `0` = wait for completion, `1` = do not wait (confirmed) |
+| `key` | the script id, e.g. `01 02` `02` = script 2 (confirmed) |
+| `text` | the script parameter, evaluated by the client; empty text when there is none (confirmed) |
+| 8 octets | zero in every call (to verify) |
+
+The command header names the file, as for the other commands. (confirmed)
+
+## 2. The script's session
+
+- The host runs the script in a session of its own on the hosted file, logged in with the caller's account: `Get ( AccountName )` in the server script gave the calling account. (confirmed)
+- FileMaker Server's access log shows the session as `<script> - <account> (FileMaker Script)`, opened and closed around the run. (confirmed)
+- Steps the public documentation marks as not supported on FileMaker Server are skipped with error 3 and the script goes on: `Show Custom Dialog` then `Get ( LastError )` gave 3, and so did `Beep`. (confirmed for these two; the others follow the documentation)
+- A script on the server runs as if error capture were on (public documentation): no dialog is shown anywhere, the steps' errors only show in `Get ( LastError )`.
+
+## 3. Reply
+
+**Wait for completion.** The reply comes when the script has ended.
+
+| From the top | Content |
+|---|---|
+| u16 | the server script's last error (`Get ( LastError )` after its last step): `0x0191` = 401 after a find with no match |
+| `text` | the `Exit Script` result, empty when there is none |
+| u32 | zero (to verify) |
+
+The back channel of the same reply (`FF 00` and messages, [notifications.md](notifications.md) §3) carries, for the caller's subscription:
+
+1. one message per record the script committed: `0x101` new, `0x201` modified (also when the values did not change), `0x401` deleted, on `[T].[5].[R]`;
+2. `0x205` on the definition of a field (`[T].[3].[5].[F]`) when the script's find made FileMaker Server build that field's index (seen once, on the first find);
+3. the end-of-script message: code `0x2000`, an empty key (`00`, then `00 01`), 25 octets.
+
+Captured examples (after `FF 00`):
+
+```
+00000101 0020 00000001 00000000 00000101 0002 001e fffffffb 0004 07 028001 0105 0106 0008   new record [129].[5].[6]
+00000201 0020 00000001 00000000 00000201 0002 001e fffffffb 0004 07 028001 0105 0101 0008   record [129].[5].[1] modified
+00002000 0019 00000001 00000000 00002000 0002 0017 fffffffb 0004 00 0001                      end of the script
+```
+
+**No wait.** The reply is 10 zero octets at once (an empty result, error 0, u32 0); the back channel has nothing for the script. When the script ends, the host calls `Notify` on the caller's connection with the same messages (the changes, then `0x2000`); here 1 s after the call for a short script and 4 s after for the four-second one. (confirmed)
+
+## 4. What the client does
+
+| Case | `Get ( ScriptResult )` | `Get ( LastError )` |
+|---|---|---|
+| wait, script with `Exit Script ["p=abc acct=Admin"]` | `p=abc acct=Admin` | 0 |
+| no wait | empty | 0 |
+| wait, the script's last step failed (401) | empty | **0**: the client does not take the server error |
+| wait, unsupported steps (their errors 3 returned by `Exit Script`) | `3,3` | 0 |
+| wait, four-second script | its result, after 4.1 s | 0 |
+| no wait, same script | empty, after 2 ms | 0 |
+
+The client applies the record messages as for another user's commit ([notifications.md](notifications.md) §3): after the Records script, `Show All Records` in the client listed the new record and the edited value with no further step.
+
+Seen only with basecraft-server: a script id the file does not have gives an empty result and error 104 on top; FileMaker Server's answer to that was not captured.
+
+## 5. basecraft-server
+
+- It runs the script with BaseCraft's script engine over the hosted file, loaded as a database and logged in as the caller (the account and password of the session's login).
+- Steps marked "No" for FileMaker Server in the Claris compatibility tables return error 3 without running.
+- When the script has ended, the records it changed are compared with the file and saved; their messages go to the caller as above and to the other sessions as `Notify` (as for a commit). If another session holds the lock of a record the script changed, nothing is saved and the error is 301.
+- Not yet: the session starts on the first layout of a table rather than the file's "Switch to layout" option; the `0x205` index message is not sent; an edit that leaves a record's values unchanged is not announced; a nested Perform Script on Server returns 3.
+- Testing note: FileMaker Pro listens on port 5003 itself. With basecraft-server bound to `127.0.0.1:5003` on the same computer, FileMaker Pro did not answer the host's `LocateRequest` and `Notify` and later dropped the connection; on another loopback address (`127.0.0.4`) and through a relay it answered them. (confirmed)
