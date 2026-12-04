@@ -4,6 +4,7 @@
 pub mod auth;
 pub mod calc;
 pub mod containers;
+pub mod dataapi;
 pub mod find;
 pub mod fm;
 pub mod hosting;
@@ -32,6 +33,9 @@ use tls::Link;
 /// unknown; this one only stops a peer from making us buffer without bound.
 pub const MAX_MESSAGE: usize = 64 << 20;
 
+/// Default of `--max-body-mb`: 256 MB.
+pub const DEFAULT_MAX_BODY: u64 = 256 << 20;
+
 pub struct Config {
     /// Close a connection idle this long (NET-01 B-17: at least 140 s).
     pub idle_timeout: Duration,
@@ -52,6 +56,11 @@ pub struct Config {
     pub tls: Option<Arc<rustls::ServerConfig>>,
     /// The HTTPS port announced in `Connect` (http.rs).
     pub https_port: u16,
+    /// Largest request body the HTTPS port accepts (container uploads
+    /// included), in octets.
+    pub max_body: u64,
+    /// FileMaker Data API sessions (API-01).
+    pub data_api: dataapi::State,
 }
 
 impl Config {
@@ -67,6 +76,8 @@ impl Config {
             live: Mutex::default(),
             tls: None,
             https_port: 443,
+            max_body: DEFAULT_MAX_BODY,
+            data_api: dataapi::State::default(),
         }
     }
 }
