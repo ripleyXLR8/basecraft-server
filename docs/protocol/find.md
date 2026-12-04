@@ -1,8 +1,8 @@
 # Finds on the host: the `QUERY` program
 
-FileMaker Pro does not send a find request as the user typed it. It compiles every request into a small **query program**: index keys, key ranges and text patterns, and sends it with `0x56` QUERY. The host runs the program over the file's indexes and answers with record-id sets. The client then does the rest (union of requests, omit, extend, sort, the 401 "no records" message). The same command asks the host for the value of a summary field over a found set (§6).
+FileMaker Pro does not send a find request as the user typed it. It compiles every request into a small **query program**: index keys, key ranges and text patterns, and sends it with `0x56` QUERY. The host runs the program over the file's indexes and answers with record-id sets. The client then does the rest (union of requests, omit, extend, sort, the 401 "no records" message). The same command asks the host for the value of a summary field over a found set (§6) and for the values of a value list fed by a field (§8).
 
-Observed between FileMaker Pro 26.0.1 and FileMaker Server 26.0.3 on a test file (tables Contacts and Orders, five records each), with finds typed in Find mode, run by `Perform Find`, `Constrain Found Set` and `Extend Found Set` script steps, and by "Find Matching Records". Summaries, sorts and Perform Script on Server were observed in a second session on a table of 3 000 records with summary fields of every kind (§6, §7). basecraft-server answers all the captured programs octet for octet like FileMaker Server (§9).
+Observed between FileMaker Pro 26.0.1 and FileMaker Server 26.0.3 on a test file (tables Contacts and Orders, five records each), with finds typed in Find mode, run by `Perform Find`, `Constrain Found Set` and `Extend Found Set` script steps, and by "Find Matching Records". Summaries, sorts and Perform Script on Server were observed in a second session on a table of 3 000 records with summary fields of every kind (§6, §7). basecraft-server answers all the captured programs octet for octet like FileMaker Server (§10). Value lists were observed in a third session, on lists fed by fields shown as pop-up menus, drop-down lists, checkboxes and radio buttons and read by `ValueListItems` (§8).
 
 Tags: **(confirmed)** seen in the captures and consistent across them; **(to verify)** fits the bytes, needs a targeted capture.
 
@@ -53,7 +53,7 @@ Opcodes:
 | `0c` | **join**: the records of the table whose target field matches the source's keys | portals, related finds (confirmed) |
 | `0f` | **summary**: the value of a summary field over a found set (§6) | a layout or a calculation showing a summary field while the found set is not sorted (confirmed) |
 | `2b` | allocation of new catalogue ids, not a find | when a script is created (confirmed; [schema.md](schema.md) §5) |
-| `13` | a value list built from a field's values: no source key; keys 9 to 12 name the field and table | a layout showing a pop-up menu or a list fed by a field (confirmed). Reply not captured yet: a reply without the expected result makes FileMaker Pro 26 loop at full CPU, so basecraft-server refuses the whole program with error 3, and the client shows the field without its value list |
+| `13` | **value list**: the values of a field, one per index key, for a value list fed by that field (§8) | a layout showing a field with a value list, a drop-down list or pop-up menu opened, `ValueListItems` (confirmed) |
 | others | combine and invert record sets, sort, lookups | not seen: a sort sends no program (§7) |
 
 ### 2.1 Find step
@@ -220,7 +220,54 @@ Not captured: weighted averages, sub-totaled fractions, restarted running totals
 - An unstored calculation that reads a summary field (`cTot = Total`) is computed by the client from the summary value. (confirmed)
 - **Perform Script on Server** is not a query program but its own opcode, `0x1E` ([commands.md](commands.md) §3).
 
-## 8. basecraft-server
+## 8. Value-list step
+
+A value list "from field" makes the client send one program with one step, opcode `13`, the first time it needs the list (a layout showing a pop-up menu, checkboxes or radio buttons, a drop-down list or pop-up menu opened, `ValueListItems`). The client keeps the reply: showing or reading the list again sends nothing, until the table changes. (confirmed)
+
+| Key | Meaning |
+|---|---|
+| 2 | destination, `[3].[1]` (confirmed) |
+| 4, 7 | file id, program identifier, as in find steps (confirmed) |
+| 5 | the table, one length-prefixed component (`03 d0 00 03` = table 131) (confirmed) |
+| 9 | the field, one length-prefixed component (`01 02` = field 2) (confirmed) |
+| 10 | u8 1 in every capture (to verify) |
+| 11, 12 | the second field's table and field, written like keys 5 and 9; absent without a second field (confirmed) |
+
+The step has no source and no input node. The display style does not change the program: a pop-up menu, a drop-down list and a checkbox set fed by the same list send the same step. (confirmed)
+
+What the client does on its own (confirmed):
+
+- **Second field.** "Show values only from second field" sends the same step as showing both fields; the client drops the first text.
+- **Sort by second field.** The client swaps the fields: key 9 is the second field, keys 11 and 12 the first.
+- **Related values only.** No `13` step: the client runs a join step (§5) from the current record, downloads the related records and builds the list itself. A record without related records gets an empty list.
+- **Custom values.** Nothing is sent: the values are in the file's schema, which the client already has.
+
+Reply (confirmed): node `[3].[1]` holding key 0, the rows, and key 255 (`ff`), the row count as a u64; then u32 length and 19 zero octets as for finds.
+
+```
+80 20 01 80 06 00 d0 <rows> 05 ff 00 00 00 00 00 00 00 08 40 40
+```
+
+Each row:
+
+```
+key   the record id: u8 octet count, then one component (`02 01 02` = record 2)
+key   the first field's index key, written the same way (`0c 0b 01 12 0f …` = text "apple")
+u32   length, then the first field's text in UTF-8
+[u32  length, then the second field's text in UTF-8: only with a second field]
+```
+
+- One row per key of the field's value index (§3, sub-index `[0]`), in key order, so the list is sorted as the index sorts: `apple` and `Apple` give one row, `Éclair` sorts with E, numbers in numeric order, values that do not convert (`fe ff`) last. Empty values give no row. (confirmed)
+- The row's record is the lowest record id under the key; its texts are that record's. With two fields, the rows are still one per key of the first field: `Fruit` gives one row with the name of the first fruit record. (confirmed)
+- A text field gives one row per line: the value `Multi¶Line` gives the rows `Line` and `Multi`, each with the line as text; the second field's text is the whole value, returns included. (confirmed)
+- Numbers come as stored (`12,000`, `1e3`, `0,5`), dates in the file's date format (the stored `5/11/1930` comes as `05/11/1930`); a date that does not convert comes as stored. (confirmed for one-field lists; times, timestamps and dates as second field to verify)
+- Rows of more than 1000 octets go to a node `[3].[1].[0]`: key 0 their length as a u32, keys 1, 2, … 1000-octet parts, the last one shorter; key 255 stays in `[3].[1]` (a list of 4 000 values: 115 873 octets in 116 parts). (confirmed)
+
+Not captured: lists from a field of another file, from a repeating field, or from an unstored calculation, and what key 10 changes.
+
+Live, FileMaker Pro 26 once opened a second connection to send one of two value-list programs it needed at the same moment; FileMaker Server answered it there, basecraft-server refuses programs from a connection that is not the session's, and the client then sent the program again on its first connection. (confirmed once)
+
+## 9. basecraft-server
 
 `crates/server/src/find.rs` runs find, projection and join steps over the file's indexes. A sub-index the file lacks is computed from the records with BaseCraft's index keys and kept until the file changes; FileMaker Server writes such indexes into the file, basecraft-server keeps them in memory.
 
@@ -230,9 +277,11 @@ Summary steps read the field's definition in the file and its values over the fo
 
 Joins with `≠`, `<`, `≤`, `>` and `≥` compare index keys (which sort as the values do) and scan the target index; `×` matches every record. Pairs on the same target field must hold for one key of that field, so `≥` and `≤` pairs make a range: FileMaker Pro 26 shows the same type-ahead portal rows on a local file.
 
+Value-list steps read the field's values (the stored ones, or an unstored calculation's results), compute their index keys with BaseCraft's index code, keep the lowest record per key and write the rows as in §8.
+
 Not done: unstored calculations that read related fields, globals or summaries (they read as empty), kind 9 on timestamp fields, time and timestamp fields without an index, weighted averages, sub-totaled fractions and restarted running totals (computed as plain ones), and opcodes not seen.
 
-## 9. Replay against FileMaker Server's replies
+## 10. Replay against FileMaker Server's replies
 
 The captured programs were replayed against basecraft-server on a copy of the hosted file taken before the session, with the session's other commands (uploads, `UPDATE_TABLE`, locks) run in order between them, so that each program meets the file in the state FileMaker Server had:
 
@@ -240,6 +289,7 @@ The captured programs were replayed against basecraft-server on a copy of the ho
 |---|---|---|
 | 87 (finds, portals, related finds, constrain, omit, Find Matching, finds on stored and unstored calculations, date patterns, `2a`/`2b` structure steps) | 87 | 0 |
 | 35 (second session: summaries of every kind over all records and over found sets, finds, `2b` structure steps) | 35 | 0 |
+| 22 (third session: value lists from one field, two fields, sorted by the second, numbers, dates, multi-line text, 4 000 values; joins for related values; `2b` steps) | 22 | 0 |
 
 Earlier replays on the copy taken after the session differed on the `2a` and `2b` steps: they read counters that later uploads had moved on, not a fault of the steps.
 

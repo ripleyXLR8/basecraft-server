@@ -23,6 +23,7 @@ const FIND: u8 = 0x0A;
 const PROJECT: u8 = 0x0B;
 const JOIN: u8 = 0x0C;
 const SUM: u8 = 0x0F;
+const VALUE_LIST: u8 = 0x13;
 /// Structure steps (schema.md §5).
 const INSERT: u8 = 0x28;
 const EXISTS: u8 = 0x29;
@@ -65,6 +66,14 @@ pub fn run(st: &mut Store, program: &[Entry]) -> Option<Vec<u8>> {
                     item: fmp12::write::encode(&fmp12::write::Item::Kv { key, data }),
                 });
             }
+            continue;
+        }
+        if step.get(&0).and_then(|v| v.first()) == Some(&VALUE_LIST) {
+            let (Some(dest), Some(list)) = (path(2), value_list(st, &step)) else {
+                eprintln!("  query step {n}: value list not built");
+                return None;
+            };
+            vals.extend(list_entries(&dest, &list));
             continue;
         }
         let table = step
@@ -304,6 +313,117 @@ fn summary(
         month_first: false,
     };
     Some(value.map(|v| v.to_text(&dot)).unwrap_or_default())
+}
+
+/// One row of a value list: the record it was read from, the first
+/// field's index key, the texts of the first and second fields.
+struct Row {
+    record: u32,
+    key: Vec<u8>,
+    texts: Vec<String>,
+}
+
+/// `0x13`: a value list fed by a field (find.md §8). Key 5 is the table,
+/// key 9 the field, keys 11 and 12 the optional second field. One row per
+/// key of the field's value index, empty values left out, in key order;
+/// each row comes from the lowest record id under its key: for a text
+/// field the line that gave the key, then that record's second field.
+/// Dates are written in the file's date format, other values as stored.
+fn value_list(st: &Store, step: &BTreeMap<u32, Vec<u8>>) -> Option<Vec<Row>> {
+    let int = |k: u32| {
+        let c = store::components(step.get(&k)?);
+        fmp12::path_int(c.first()?)
+    };
+    let (table, field) = (int(5)?, int(9)?);
+    let tkey = fmp12::save::path_elem(table);
+    let (ty, lang, values) = st.values(&tkey, field)?;
+    let second = match (int(11), int(12)) {
+        (Some(t), Some(f)) => Some(st.values(&fmp12::save::path_elem(t), f)?),
+        _ => None,
+    };
+    let loc = st.number_locale();
+    let mut rows: BTreeMap<Vec<u8>, Row> = BTreeMap::new();
+    for (&record, text) in &values {
+        let lines: Vec<&str> = if ty == fmp12::schema::DataType::Text {
+            text.split('\r').collect()
+        } else {
+            vec![text.as_str()]
+        };
+        for line in lines {
+            for (_, key) in store::index_keys(line, ty, lang, &loc)
+                .into_iter()
+                .filter(|(sub, k)| *sub == 0 && *k != EMPTY)
+            {
+                rows.entry(key.clone()).or_insert_with(|| {
+                    let mut texts = vec![shown(st, line, ty)];
+                    if let Some((ty2, _, v2)) = &second {
+                        let t = v2.get(&record).map_or("", String::as_str);
+                        texts.push(shown(st, t, *ty2));
+                    }
+                    Row { record, key, texts }
+                });
+            }
+        }
+    }
+    Some(rows.into_values().collect())
+}
+
+/// A value as a value list carries it: a date in the file's format
+/// (`5/11/1930` → `05/11/1930`), anything else as stored.
+// ponytail: times and timestamps as stored; not captured yet.
+fn shown(st: &Store, text: &str, ty: fmp12::schema::DataType) -> String {
+    let ctx = cal15::Ctx {
+        locale: st.locale(),
+        current_year: crate::calc::current_year(),
+    };
+    match ty {
+        fmp12::schema::DataType::Date => cal15::text::parse_date(text, &ctx)
+            .map(|(serial, _)| cal15::text::format_date(serial, None, st.locale())),
+        _ => None,
+    }
+    .unwrap_or_else(|| text.to_string())
+}
+
+/// The reply node of a value list at `dest`: key 0 the rows (record id
+/// and index key as one-component keys, then each text as u32 length and
+/// UTF-8), key 255 the row count as u64. Rows over 1000 octets go to the
+/// node `[dest].[0]`: key 0 their length (u32), keys 1… 1000-octet parts.
+fn list_entries(dest: &Key, rows: &[Row]) -> Vec<Entry> {
+    use fmp12::write::{Item, encode};
+    let key = |c: &[u8], out: &mut Vec<u8>| {
+        out.extend_from_slice(&[c.len() as u8 + 1, c.len() as u8]);
+        out.extend_from_slice(c);
+    };
+    let mut blob = Vec::new();
+    for r in rows {
+        key(&fmp12::save::path_elem(r.record), &mut blob);
+        key(&r.key, &mut blob);
+        for t in &r.texts {
+            blob.extend_from_slice(&(t.len() as u32).to_be_bytes());
+            blob.extend_from_slice(t.as_bytes());
+        }
+    }
+    let kv = |path: &Key, key: u32, data: Vec<u8>| Entry {
+        path: path.clone(),
+        item: encode(&Item::Kv { key, data }),
+    };
+    let mark = |path: &Key| Entry {
+        path: path.clone(),
+        item: vec![0x80],
+    };
+    let mut es = vec![mark(dest)];
+    if blob.len() <= 1000 {
+        es.push(kv(dest, 0, blob));
+    } else {
+        let long = [&dest[..], &[vec![0]]].concat();
+        es.push(mark(&long));
+        es.push(kv(&long, 0, (blob.len() as u32).to_be_bytes().to_vec()));
+        for (i, part) in blob.chunks(1000).enumerate() {
+            es.push(kv(&long, i as u32 + 1, part.to_vec()));
+        }
+    }
+    es.push(kv(dest, 0xFF, (rows.len() as u64).to_be_bytes().to_vec()));
+    es
 }
 
 /// One key of a step value: u8 octet count, components; the last
@@ -992,8 +1112,8 @@ mod tests {
             path: vec![vec![1], vec![1]],
             item: hex(item),
         };
-        // Opcode 0x13 with a destination and no source.
-        let program = [step("01 00 13"), step("03 02 01 03 01 01")];
+        // Opcode 0x0D (sort, never sent) with a destination and no source.
+        let program = [step("01 00 0d"), step("03 02 01 03 01 01")];
         assert_eq!(st.query(&program), None);
         // An empty program still answers an empty node [3].
         assert!(st.query(&[]).is_some());
@@ -1135,5 +1255,141 @@ mod tests {
                 source: 1
             }]
         );
+    }
+
+    #[test]
+    fn value_lists_from_fields() {
+        use fmp12::schema::DataType;
+        use fmp12::schema_edit::{Editor, FieldSpec};
+        let new = fmp12::schema_edit::new_file("Items").unwrap_or_else(|e| panic!("{e:?}"));
+        let file = fmp12::File::from_bytes(new).unwrap_or_else(|e| panic!("{e}"));
+        let mut ed = Editor::open(&file).unwrap_or_else(|e| panic!("{e}"));
+        let t = ed.table_id("Items").unwrap_or_else(|| panic!());
+        let add = |ed: &mut Editor, name, ty| {
+            ed.add_field(t, &FieldSpec::new(name, ty))
+                .unwrap_or_else(|e| panic!("{e}"))
+        };
+        let code = add(&mut ed, "Code", DataType::Number);
+        let name = add(&mut ed, "Name", DataType::Text);
+        let file = ed
+            .finish()
+            .and_then(fmp12::File::from_bytes)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let rows = [
+            ("3", "Pear"),
+            ("1", "apple"),
+            ("2", "Apple"),
+            ("4", ""),
+            ("5", "Multi\rLine"),
+        ];
+        let records = rows
+            .iter()
+            .enumerate()
+            .map(|(i, (c, n))| {
+                let r = BTreeMap::from([(code, c.to_string()), (name, n.to_string())]);
+                (i as u32 + 1, r)
+            })
+            .collect();
+        let dir = std::env::temp_dir().join(format!("bcsrv-vl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
+        let path = dir.join("Vl.fmp12");
+        let bytes = fmp12::save::save_records(&file, &BTreeMap::from([(t, records)]));
+        std::fs::write(&path, bytes.unwrap_or_else(|e| panic!("{e}")))
+            .unwrap_or_else(|e| panic!("{e}"));
+        let mut st = Store::open(&path).unwrap_or_else(|e| panic!("{e}"));
+
+        // As FileMaker Pro sends it (find.md §8): table, field, optional
+        // second field, destination [3].[1].
+        let tk = [0xd0, ((t - 0x80) >> 8) as u8, (t - 0x80) as u8];
+        let one = |c: &[u8]| [&[c.len() as u8][..], c].concat();
+        let step = |key: u32, data: Vec<u8>| Entry {
+            path: vec![vec![1], vec![1]],
+            item: fmp12::write::encode(&fmp12::write::Item::Kv { key, data }),
+        };
+        let program = |first: u32, second: Option<u32>| {
+            let mut p = vec![
+                step(0, vec![VALUE_LIST]),
+                step(2, hex("01 03 01 01")),
+                step(5, one(&tk)),
+                step(9, one(&fmp12::save::path_elem(first))),
+                step(10, vec![1]),
+            ];
+            if let Some(f) = second {
+                p.push(step(11, one(&tk)));
+                p.push(step(12, one(&fmp12::save::path_elem(f))));
+            }
+            p
+        };
+        let rows_of = |out: &[u8], texts_per_row: usize| {
+            let es = store::parse_stream(&[vec![3]], out).unwrap_or_else(|e| panic!("{e}"));
+            let v = kv(&es, &[vec![3], vec![1]]);
+            let mut b = v[&0].as_slice();
+            let mut got = Vec::new();
+            while let Some((&n, rest)) = b.split_first() {
+                let rec = fmp12::path_int(&rest[1..usize::from(n)]).unwrap_or(0);
+                b = &rest[usize::from(n)..];
+                let n = usize::from(b[0]);
+                b = &b[1 + n..];
+                let mut texts = Vec::new();
+                for _ in 0..texts_per_row {
+                    let l = u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize;
+                    texts.push(String::from_utf8_lossy(&b[4..4 + l]).into_owned());
+                    b = &b[4 + l..];
+                }
+                got.push((rec, texts));
+            }
+            assert_eq!(v[&0xFF], (got.len() as u64).to_be_bytes());
+            got
+        };
+        // Names: one row per index key (apple = Apple, from record 2),
+        // a line per row, the empty value left out.
+        let out = st.query(&program(name, None)).unwrap_or_else(|| panic!());
+        let s = |r: u32, t: &[&str]| (r, t.iter().map(|x| x.to_string()).collect::<Vec<_>>());
+        assert_eq!(
+            rows_of(&out, 1),
+            [
+                s(2, &["apple"]),
+                s(5, &["Line"]),
+                s(5, &["Multi"]),
+                s(1, &["Pear"])
+            ]
+        );
+        // Codes with names, in number order.
+        let out = st
+            .query(&program(code, Some(name)))
+            .unwrap_or_else(|| panic!());
+        assert_eq!(
+            rows_of(&out, 2),
+            [
+                s(2, &["1", "apple"]),
+                s(3, &["2", "Apple"]),
+                s(1, &["3", "Pear"]),
+                s(4, &["4", ""]),
+                s(5, &["5", "Multi\rLine"]),
+            ]
+        );
+    }
+
+    #[test]
+    fn long_value_lists_are_split() {
+        let rows: Vec<Row> = (1..=100)
+            .map(|r| Row {
+                record: r,
+                key: vec![1, 0x13, r as u8],
+                texts: vec![format!("value {r:03}")],
+            })
+            .collect();
+        let dest: Key = vec![vec![3], vec![1]];
+        let es = list_entries(&dest, &rows);
+        let long: Key = vec![vec![3], vec![1], vec![0]];
+        let parts = kv(&es, &long);
+        let total = u32::from_be_bytes(parts[&0].as_slice().try_into().unwrap_or([0; 4]));
+        let joined: Vec<u8> = (1..parts.len() as u32)
+            .flat_map(|k| parts[&k].clone())
+            .collect();
+        assert_eq!(total as usize, joined.len());
+        assert!(joined.len() > 1000 && parts[&1].len() == 1000);
+        assert_eq!(kv(&es, &dest)[&0xFF], 100u64.to_be_bytes());
     }
 }
