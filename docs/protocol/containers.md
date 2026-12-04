@@ -167,7 +167,7 @@ On FileMaker Server the file lands in `Databases/UploadTemp_FMS/<session key>/RC
 
 The host takes the uploaded file `<folder>FILE` (the tag listed in `[32]`) as the `FILE` stream, stores the item as in §2 (sliced, inside the file here) and **recomputes key 4** over the real data: the item in the file afterwards has the MD5 of `FILE` + data + `FNAM`, not the one the client sent. The reply is the usual one (new id, error 0). (confirmed on the hosted file copied afterwards)
 
-**Thumbnails and streaming.** Neither these sessions nor the earlier ones sent `DOWNLOAD_THUMBNAIL` `0x60`, `GET_CONTAINER_URL` `0x62` or `TRANSFER_CONTAINER` `0x63`, even for a 1400 × 1400 picture of 5.9 MB shown in a 260 × 200 field: the client reads the whole picture and scales it itself. (confirmed) When a host uses them (interactive containers, audio and video, web clients) is (to verify).
+**Thumbnails and streaming.** Neither these sessions nor the earlier ones sent `DOWNLOAD_THUMBNAIL` `0x60`, `GET_CONTAINER_URL` `0x62` or `TRANSFER_CONTAINER` `0x63`, even for a 1400 × 1400 picture of 5.9 MB shown in a 260 × 200 field: the client reads the whole picture and scales it itself. Nor in list and table view, after closing and reopening the file, with two 5.9 MB pictures in a 260 × 200 field. (confirmed) When a host uses them (interactive containers, audio and video, web clients) is (to verify).
 
 ## 7. basecraft-server
 
