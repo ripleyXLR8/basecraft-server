@@ -610,13 +610,18 @@ fn main() -> ExitCode {
     config.client_idle =
         (idle_minutes > 0).then(|| std::time::Duration::from_secs(idle_minutes * 60));
     config.admin_api.set_data_api(st.flag("dataAPI", "enabled"));
-    let stats = (st.flag("logging", "stats") && st.text("server", "logs").is_some())
+    let (stats, top, clients) = (
+        st.flag("logging", "stats"),
+        st.flag("logging", "topCallStats"),
+        st.flag("logging", "clientStats"),
+    );
+    let sample = ((stats || top || clients) && st.text("server", "logs").is_some())
         .then(|| std::time::Duration::from_secs(st.int("logging", "statsSeconds")));
     config.settings = std::sync::Mutex::new(st);
     config.settings_file = config_file;
     let config = Arc::new(config);
-    if let Some(every) = stats {
-        log::spawn_stats(config.clone(), every);
+    if let Some(every) = sample {
+        log::spawn_stats(config.clone(), every, stats, top, clients);
     }
     log::event(log::INFO, 486, "Database Server started.");
     basecraft_server::console::spawn(config.clone());
@@ -708,6 +713,31 @@ fn startup_events(st: &Settings, name: &str) {
         (
             178,
             format!("Maximum log file size: {} MB", st.int("logging", "sizeMB")),
+        ),
+        (
+            492,
+            format!(
+                "Statistics sampled every {} seconds.",
+                st.int("logging", "statsSeconds")
+            ),
+        ),
+        (
+            597,
+            format!("Statistics logging: {}", on(st.flag("logging", "stats"))),
+        ),
+        (
+            1003,
+            format!(
+                "Client statistics logging: {}",
+                on(st.flag("logging", "clientStats"))
+            ),
+        ),
+        (
+            1004,
+            format!(
+                "Top call statistics logging: {}",
+                on(st.flag("logging", "topCallStats"))
+            ),
         ),
     ] {
         log::event(log::INFO, id, &msg);

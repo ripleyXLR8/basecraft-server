@@ -9,10 +9,12 @@
 //! Every line also goes to standard error. Without a logs folder
 //! (`server.logs` in the settings, `--logs`) only standard error is used.
 
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::schedule::LocalTime;
 
@@ -148,21 +150,247 @@ pub fn client(user: &str, machine: &str, peer: &str) -> String {
 /// The 18 columns of `Stats.log`, in the public documentation's order.
 pub const STATS_HEADER: &str = "Timestamp\tNetwork KB/sec In\tNetwork KB/sec Out\tDisk KB/sec Read\tDisk KB/sec Written\tCache Hit %\tCache Unsaved %\tPro Clients\tOpen Databases\tODBC/JDBC Clients\tFileMaker WebDirect Clients\tCustom Web Publishing Clients\tRemote Calls/sec\tRemote Calls In Progress\tElapsed Time/call\tWait Time/call\tI/O Time/call\tGo Clients";
 
-/// One `Stats.log` sample: what basecraft-server counts (FileMaker Pro
-/// clients and open databases); the other columns are 0.
-pub fn stats_line(t: SystemTime, offset: i64, pro_clients: usize, open_dbs: usize) -> String {
+/// The 12 columns of `TopCallStats.log` (public Claris documentation).
+pub const TOP_CALLS_HEADER: &str = "Timestamp\tStart Time\tEnd Time\tTotal Elapsed\tOperation\tTarget\tNetwork Bytes In\tNetwork Bytes Out\tElapsed Time\tWait Time\tI/O Time\tClient name";
+
+/// The 9 columns of `ClientStats.log` (public Claris documentation).
+pub const CLIENT_STATS_HEADER: &str = "Timestamp\tNetwork Bytes In\tNetwork Bytes Out\tRemote Calls\tRemote Calls In Progress\tElapsed Time\tWait Time\tI/O Time\tClient name";
+
+/// Calls kept per interval in `TopCallStats.log`.
+pub const TOP_CALLS: usize = 25;
+
+/// One finished remote call of a FileMaker Pro client.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Call {
+    /// Since the server started.
+    pub start: Duration,
+    pub elapsed: Duration,
+    /// The GIOP operation (`Perform`, `Connect`…).
+    pub operation: String,
+    /// The files the session has open.
+    pub target: String,
+    pub bytes_in: u64,
+    pub bytes_out: u64,
+    /// `user (computer) [address]`.
+    pub client: String,
+}
+
+/// A client's counts over an interval.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ClientCounts {
+    pub bytes_in: u64,
+    pub bytes_out: u64,
+    pub calls: u64,
+    pub in_progress: u64,
+    pub elapsed_us: u64,
+}
+
+/// What one interval measured; [`Meter::take`] starts the next.
+#[derive(Debug, Default)]
+pub struct Sample {
+    pub bytes_in: u64,
+    pub bytes_out: u64,
+    pub calls: u64,
+    pub in_progress: u64,
+    pub elapsed_us: u64,
+    /// The longest calls, longest first.
+    pub top: Vec<Call>,
+    pub clients: BTreeMap<String, ClientCounts>,
+}
+
+/// Counters of FileMaker Pro's remote calls on port 5003, for
+/// `Stats.log`, `TopCallStats.log` and `ClientStats.log`. Wait time and
+/// I/O time are not measured (0): the store does not time its locks and
+/// reads.
+pub struct Meter {
+    pub started: Instant,
+    bytes_in: AtomicU64,
+    bytes_out: AtomicU64,
+    calls: AtomicU64,
+    in_progress: AtomicU64,
+    elapsed_us: AtomicU64,
+    top: Mutex<Vec<Call>>,
+    clients: Mutex<BTreeMap<String, ClientCounts>>,
+}
+
+impl Default for Meter {
+    fn default() -> Self {
+        Meter {
+            started: Instant::now(),
+            bytes_in: AtomicU64::new(0),
+            bytes_out: AtomicU64::new(0),
+            calls: AtomicU64::new(0),
+            in_progress: AtomicU64::new(0),
+            elapsed_us: AtomicU64::new(0),
+            top: Mutex::default(),
+            clients: Mutex::default(),
+        }
+    }
+}
+
+impl Meter {
+    /// A call of `client` starts.
+    pub fn begin(&self, client: &str) {
+        self.in_progress.fetch_add(1, Relaxed);
+        if let Ok(mut c) = self.clients.lock() {
+            c.entry(client.to_string()).or_default().in_progress += 1;
+        }
+    }
+
+    /// A call ends; `begun_as` is the client name given to [`Meter::begin`]
+    /// (a login may have named the user since).
+    pub fn end(&self, begun_as: &str, call: Call) {
+        let us = call.elapsed.as_micros() as u64;
+        self.in_progress.fetch_sub(1, Relaxed);
+        self.bytes_in.fetch_add(call.bytes_in, Relaxed);
+        self.bytes_out.fetch_add(call.bytes_out, Relaxed);
+        self.calls.fetch_add(1, Relaxed);
+        self.elapsed_us.fetch_add(us, Relaxed);
+        if let Ok(mut c) = self.clients.lock() {
+            if let Some(b) = c.get_mut(begun_as) {
+                b.in_progress = b.in_progress.saturating_sub(1);
+            }
+            let e = c.entry(call.client.clone()).or_default();
+            e.bytes_in += call.bytes_in;
+            e.bytes_out += call.bytes_out;
+            e.calls += 1;
+            e.elapsed_us += us;
+        }
+        if let Ok(mut t) = self.top.lock() {
+            if t.len() < TOP_CALLS {
+                t.push(call);
+            } else if let Some(min) = t
+                .iter_mut()
+                .min_by_key(|c| c.elapsed)
+                .filter(|m| m.elapsed < call.elapsed)
+            {
+                *min = call;
+            }
+        }
+    }
+
+    /// The interval's counts; they start again from 0 (calls in
+    /// progress stay counted).
+    pub fn take(&self) -> Sample {
+        let mut top = self.top.lock().map(|mut t| std::mem::take(&mut *t)).unwrap_or_default();
+        top.sort_by(|a, b| b.elapsed.cmp(&a.elapsed));
+        let clients = self
+            .clients
+            .lock()
+            .map(|mut c| {
+                let out = c.clone();
+                // Clients with a call in progress stay, at 0.
+                c.retain(|_, v| v.in_progress > 0);
+                for v in c.values_mut() {
+                    *v = ClientCounts {
+                        in_progress: v.in_progress,
+                        ..ClientCounts::default()
+                    };
+                }
+                out
+            })
+            .unwrap_or_default();
+        Sample {
+            bytes_in: self.bytes_in.swap(0, Relaxed),
+            bytes_out: self.bytes_out.swap(0, Relaxed),
+            calls: self.calls.swap(0, Relaxed),
+            in_progress: self.in_progress.load(Relaxed),
+            elapsed_us: self.elapsed_us.swap(0, Relaxed),
+            top,
+            clients,
+        }
+    }
+}
+
+/// One `Stats.log` sample over `secs` seconds: network KB/s, FileMaker
+/// Pro clients, open databases, remote calls per second and in
+/// progress, elapsed time per call (µs). Disk, cache, wait and I/O
+/// columns are not measured: disk and wait 0, cache hit 100 (the hosted
+/// files are held in memory whole).
+pub fn stats_line(
+    t: SystemTime,
+    offset: i64,
+    secs: f64,
+    pro_clients: usize,
+    open_dbs: usize,
+    m: &Sample,
+) -> String {
+    let secs = secs.max(1.0);
+    let per_call = |us: u64| us.checked_div(m.calls).unwrap_or(0);
     let mut cols = vec!["0".to_string(); 18];
     cols[0] = stamp(t, offset);
+    cols[1] = format!("{}", (m.bytes_in as f64 / 1024.0 / secs).round() as u64);
+    cols[2] = format!("{}", (m.bytes_out as f64 / 1024.0 / secs).round() as u64);
     cols[5] = "100".into();
     cols[7] = pro_clients.to_string();
     cols[8] = open_dbs.to_string();
+    cols[12] = format!("{}", (m.calls as f64 / secs).round() as u64);
+    cols[13] = m.in_progress.to_string();
+    cols[14] = per_call(m.elapsed_us).to_string();
     cols.join("\t")
 }
 
-/// Writes a `Stats.log` sample every `every` while the server runs.
-// ponytail: only clients and open databases are measured; network, disk
-// and call times need counters in the session loop.
-pub fn spawn_stats(cfg: std::sync::Arc<crate::Config>, every: Duration) {
+/// `TopCallStats.log` lines of a sample.
+pub fn top_call_lines(t: SystemTime, offset: i64, m: &Sample) -> Vec<String> {
+    let ts = stamp(t, offset);
+    let secs = |d: Duration| format!("{}.{:06}", d.as_secs(), d.subsec_micros());
+    m.top
+        .iter()
+        .map(|c| {
+            let us = c.elapsed.as_micros().to_string();
+            [
+                ts.clone(),
+                secs(c.start),
+                secs(c.start + c.elapsed),
+                us.clone(),
+                c.operation.clone(),
+                c.target.clone(),
+                c.bytes_in.to_string(),
+                c.bytes_out.to_string(),
+                us,
+                "0".into(),
+                "0".into(),
+                c.client.clone(),
+            ]
+            .map(|f| f.replace(['\t', '\r', '\n'], " "))
+            .join("\t")
+        })
+        .collect()
+}
+
+/// `ClientStats.log` lines of a sample: one per client with a call.
+pub fn client_lines(t: SystemTime, offset: i64, m: &Sample) -> Vec<String> {
+    let ts = stamp(t, offset);
+    m.clients
+        .iter()
+        .filter(|(_, c)| c.calls > 0 || c.in_progress > 0)
+        .map(|(name, c)| {
+            [
+                ts.clone(),
+                c.bytes_in.to_string(),
+                c.bytes_out.to_string(),
+                c.calls.to_string(),
+                c.in_progress.to_string(),
+                c.elapsed_us.to_string(),
+                "0".into(),
+                "0".into(),
+                name.replace(['\t', '\r', '\n'], " "),
+            ]
+            .join("\t")
+        })
+        .collect()
+}
+
+/// Writes a sample every `every` while the server runs: `Stats.log`
+/// when `stats`, `TopCallStats.log` when `top`, `ClientStats.log` when
+/// `clients`.
+pub fn spawn_stats(
+    cfg: std::sync::Arc<crate::Config>,
+    every: Duration,
+    stats: bool,
+    top: bool,
+    clients: bool,
+) {
     std::thread::spawn(move || {
         loop {
             std::thread::sleep(every);
@@ -174,13 +402,22 @@ pub fn spawn_stats(cfg: std::sync::Arc<crate::Config>, every: Duration) {
                 .filter(|f| f.state() != crate::hosting::FileState::Closed)
                 .count();
             let pro = cfg.live.lock().map_or(0, |l| l.len());
-            let l = stats_line(
-                SystemTime::now(),
-                ::calc::functions::utc_offset_secs(),
-                pro,
-                open,
-            );
-            logs.append("Stats.log", Some(STATS_HEADER), &l);
+            let m = cfg.meter.take();
+            let (now, offset) = (SystemTime::now(), ::calc::functions::utc_offset_secs());
+            if stats {
+                let l = stats_line(now, offset, every.as_secs_f64(), pro, open, &m);
+                logs.append("Stats.log", Some(STATS_HEADER), &l);
+            }
+            if top {
+                for l in top_call_lines(now, offset, &m) {
+                    logs.append("TopCallStats.log", Some(TOP_CALLS_HEADER), &l);
+                }
+            }
+            if clients {
+                for l in client_lines(now, offset, &m) {
+                    logs.append("ClientStats.log", Some(CLIENT_STATS_HEADER), &l);
+                }
+            }
         }
     });
 }
@@ -213,10 +450,49 @@ mod tests {
     #[test]
     fn stats_columns() {
         assert_eq!(STATS_HEADER.split('\t').count(), 18);
-        let l = stats_line(at(0, 0), 0, 3, 2);
+        assert_eq!(TOP_CALLS_HEADER.split('\t').count(), 12);
+        assert_eq!(CLIENT_STATS_HEADER.split('\t').count(), 9);
+        let meter = Meter::default();
+        let call = |ms: u64, who: &str| Call {
+            start: Duration::from_millis(1500),
+            elapsed: Duration::from_millis(ms),
+            operation: "Perform".into(),
+            target: "Test.fmp12".into(),
+            bytes_in: 2048,
+            bytes_out: 10240,
+            client: who.into(),
+        };
+        // 30 calls: the 25 longest are kept, longest first.
+        for ms in 1..=30 {
+            meter.begin("ann");
+            meter.end("ann", call(ms, "ann (PC1) [10.0.0.5]"));
+        }
+        meter.begin("bob");
+        let m = meter.take();
+        assert_eq!((m.calls, m.in_progress), (30, 1));
+        assert_eq!(m.top.len(), TOP_CALLS);
+        assert_eq!(m.top[0].elapsed, Duration::from_millis(30));
+        assert_eq!(m.top[24].elapsed, Duration::from_millis(6));
+        let l = stats_line(at(0, 0), 0, 10.0, 3, 2, &m);
         let c: Vec<&str> = l.split('\t').collect();
         assert_eq!(c.len(), 18);
-        assert_eq!((c[7], c[8]), ("3", "2"));
+        // 30 × 2 KB in, 30 × 10 KB out over 10 s; 3 calls/s; 15.5 ms each.
+        assert_eq!((c[1], c[2], c[7], c[8]), ("6", "30", "3", "2"));
+        assert_eq!((c[12], c[13], c[14]), ("3", "1", "15500"));
+        let top = top_call_lines(at(0, 0), 0, &m);
+        let f: Vec<&str> = top[0].split('\t').collect();
+        assert_eq!(f.len(), 12);
+        assert_eq!(&f[1..9], ["1.500000", "1.530000", "30000", "Perform", "Test.fmp12", "2048", "10240", "30000"]);
+        assert_eq!(f[11], "ann (PC1) [10.0.0.5]");
+        let cl = client_lines(at(0, 0), 0, &m);
+        assert_eq!(cl.len(), 2, "{cl:?}");
+        let ann: Vec<&str> = cl[0].split('\t').collect();
+        assert_eq!(ann.len(), 9);
+        assert_eq!(&ann[1..6], ["61440", "307200", "30", "0", "465000"]);
+        assert!(cl[1].ends_with("\t1\t0\t0\t0\tbob"), "{}", cl[1]);
+        // The next interval starts from 0; bob's call is still running.
+        let m = meter.take();
+        assert_eq!((m.calls, m.in_progress, m.top.len()), (0, 1, 0));
     }
 
     #[test]

@@ -8,7 +8,7 @@ use crate::hosting::{Action, FileState, Hosted};
 use crate::schedule::event;
 
 const HELP: &str = "commands: list | open|close|pause|resume FILE|all | rescan \
-                    | backup | cancel | run SCHEDULE | reload";
+                    | backup | cancel | run SCHEDULE | reload | quit";
 
 /// Runs one console line; the text to show.
 pub fn command(cfg: &Arc<Config>, line: &str) -> String {
@@ -92,6 +92,11 @@ pub fn command(cfg: &Arc<Config>, line: &str) -> String {
             Some(s) if s.run_named(name) => String::new(),
             _ => format!("no schedule {name:?}"),
         },
+        // The process ends after the stop events (spawn's loop).
+        ("quit", "") => {
+            crate::admin::stop_server(cfg);
+            QUIT.into()
+        }
         ("reload", "") => {
             if let Some(s) = sched {
                 s.reload();
@@ -114,7 +119,10 @@ fn state(s: FileState) -> &'static str {
     }
 }
 
-/// Reads console lines until standard input ends.
+const QUIT: &str = "server stopped";
+
+/// Reads console lines until standard input ends; `quit` ends the
+/// process once the files are closed.
 pub fn spawn(cfg: Arc<Config>) {
     std::thread::spawn(move || {
         for line in std::io::stdin().lines() {
@@ -122,6 +130,9 @@ pub fn spawn(cfg: Arc<Config>) {
             let out = command(&cfg, &line);
             if !out.is_empty() {
                 eprintln!("{out}");
+            }
+            if out == QUIT {
+                std::process::exit(0);
             }
         }
     });

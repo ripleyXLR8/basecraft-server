@@ -61,6 +61,8 @@ const SPEC: &[(&str, &str, Kind)] = &[
     ("logging", "sizeMB", Kind::Int(1, 1000)),
     ("logging", "statsSeconds", Kind::Int(1, 3600)),
     ("logging", "stats", Kind::Bool),
+    ("logging", "topCallStats", Kind::Bool),
+    ("logging", "clientStats", Kind::Bool),
 ];
 
 fn defaults() -> Json {
@@ -85,7 +87,8 @@ fn defaults() -> Json {
             "listAllFiles": false, "lockout": 5, "lockoutMinutes": 15,
         },
         "dataAPI": {"enabled": true},
-        "logging": {"sizeMB": 40, "statsSeconds": 30, "stats": true},
+        "logging": {"sizeMB": 40, "statsSeconds": 30, "stats": true,
+                    "topCallStats": false, "clientStats": false},
     })
 }
 

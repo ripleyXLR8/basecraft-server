@@ -314,3 +314,25 @@ fn long_replies_go_out_in_fragments() {
     let m = c.is_a();
     assert_eq!(m.data.len(), 12 + 13);
 }
+
+/// ADM-03: each remote call is counted for the statistics logs.
+#[test]
+fn calls_are_metered() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap_or_else(|e| panic!("{e}"));
+    let addr = l.local_addr().unwrap_or_else(|e| panic!("{e}"));
+    let c = Arc::new(Config::new("test-host".into(), Arc::new(Host::default())));
+    let c2 = c.clone();
+    std::thread::spawn(move || serve(l, c2));
+    let mut cl = Client::connect(addr);
+    cl.is_a();
+    cl.call_ok("Connect", &v1_connect_body());
+    let m = c.meter.take();
+    assert_eq!((m.calls, m.in_progress), (2, 0));
+    assert!(m.bytes_in > 24 && m.bytes_out > 24);
+    assert!(m.top.iter().any(|x| x.operation == "Connect"), "{:?}", m.top);
+    assert!(m.top.iter().all(|x| x.client.contains("[127.0.0.1]")));
+    let lines = basecraft_server::logs::top_call_lines(std::time::SystemTime::now(), 0, &m);
+    assert_eq!(lines.len(), 2);
+    assert!(lines.iter().all(|l| l.split('\t').count() == 12));
+    assert_eq!(c.meter.take().calls, 0);
+}

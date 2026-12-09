@@ -735,14 +735,17 @@ fn set_server_status(cfg: &Config, body: &Json) -> Reply {
         Some("RUNNING") => false,
         _ => return bad("status must be RUNNING or STOPPED"),
     };
-    cfg.admin_api.stopped.store(stop, Ordering::Relaxed);
-    for f in cfg.host.files.iter().filter(|f| !removed(f)) {
-        if stop {
-            close(cfg, f);
-        } else if f.state() == FileState::Closed {
-            // Encrypted files without a saved password stay closed.
-            let _ = open(cfg, f, None, None);
+    if stop {
+        stop_server(cfg);
+    } else {
+        cfg.admin_api.stopped.store(false, Ordering::Relaxed);
+        for f in cfg.host.files.iter().filter(|f| !removed(f)) {
+            if f.state() == FileState::Closed {
+                // Encrypted files without a saved password stay closed.
+                let _ = open(cfg, f, None, None);
+            }
         }
+        crate::logs::event(crate::logs::INFO, 486, "Database Server started.");
     }
     eprintln!("admin api: server {}", server_status(cfg));
     ok(json!({"status": server_status(cfg)}))
@@ -750,6 +753,22 @@ fn set_server_status(cfg: &Config, body: &Json) -> Reply {
 
 fn removed(f: &Hosted) -> bool {
     f.removed.load(Ordering::Relaxed)
+}
+
+/// Stops the database server (ADM-03 stop events): 488, every file
+/// closed (140, then its close events) and its clients disconnected,
+/// 490. The process goes on (the Admin API and the console stay).
+pub fn stop_server(cfg: &Config) {
+    use crate::logs::{INFO, event};
+    cfg.admin_api.stopped.store(true, Ordering::Relaxed);
+    event(INFO, 488, "Stopping Database Server...");
+    for f in cfg.host.files.iter().filter(|f| !removed(f)) {
+        if f.state() != FileState::Closed {
+            event(INFO, 140, &format!("Closing database \"{}\"...", f.name));
+            close(cfg, f);
+        }
+    }
+    event(INFO, 490, "Database Server stopped.");
 }
 
 fn file<'a>(cfg: &'a Config, role: Option<&Role>, id: &str) -> Option<&'a Hosted> {

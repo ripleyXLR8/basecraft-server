@@ -40,7 +40,8 @@ One JSON file, named with `--config FILE`, read at start. Every key is optional;
     "lockout": 5, "lockoutMinutes": 15
   },
   "dataAPI": { "enabled": true },
-  "logging": { "sizeMB": 40, "statsSeconds": 30, "stats": true }
+  "logging": { "sizeMB": 40, "statsSeconds": 30, "stats": true,
+               "topCallStats": false, "clientStats": false }
 }
 ```
 
@@ -58,6 +59,6 @@ One JSON file, named with `--config FILE`, read at start. Every key is optional;
 | `security.lockout`, `lockoutMinutes` | `--lockout`, `--lockout-minutes` | [security.md](security.md) §2.7 |
 | `security.requireSecureDB` | — | kept and shown; no effect |
 | `dataAPI.enabled` | — | the Data API switch of `PATCH /fmdapi/config`; a change applies at once |
-| `logging.*` | — | log size limit, `Stats.log` interval and switch ([logs.md](logs.md)) |
+| `logging.*` | — | log size limit, statistics interval, `Stats.log`, `TopCallStats.log` and `ClientStats.log` switches ([logs.md](logs.md)) |
 
 Default values are ours where the public documentation gives none (`maxFiles` 125, `cacheSize` 512, `maxPSOS` 100, log size 40 MB, statistics every 30 s).

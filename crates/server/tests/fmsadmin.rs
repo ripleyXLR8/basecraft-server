@@ -150,7 +150,7 @@ fn fmsadmin_commands_settings_and_logs() {
 
     // ADM-03: the file events are in Event.log, five fields each.
     let ev = ok(std::fs::read_to_string(logs_dir.join("Event.log")));
-    for id in ["739", "422", "740", "426", "738", "168", "737", "184"] {
+    for id in ["739", "422", "740", "426", "738", "168", "737", "184", "488", "140", "490", "486"] {
         assert!(ev.contains(&format!("\t{id}\t")), "{id} missing:\n{ev}");
     }
     assert!(ev.lines().all(|l| l.split('\t').count() == 5));
