@@ -780,5 +780,34 @@ fn portal_writes_related_fields_dateformats() {
     assert_eq!(j["response"]["dataInfo"]["foundCount"], 1, "{j}");
     let (s, j) = h.json("GET", &format!("{path}/{id}?dateformats=7"), &auth, None);
     assert_eq!((s, code(&j)), (400, "960"));
+
+    // The match key comes from fieldData: related records follow it.
+    let (_, j) = h.json(
+        "POST",
+        &path,
+        &auth,
+        Some(json!({"fieldData": {"Id": "77", "Orders::Item": "Slate"},
+                    "portalData": {"OrderRows": [{"Item": "Sponge"}]}})),
+    );
+    assert_eq!(code(&j), "0", "{j}");
+    let id = j["response"]["recordId"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let (_, j) = h.json("GET", &format!("{path}/{id}"), &auth, None);
+    let mut got = items(&j);
+    got.sort();
+    assert_eq!(got, ["Slate", "Sponge"], "{j}");
+    // A new key and a related field together: the record related
+    // through the new key is the one made.
+    let (_, j) = h.json(
+        "PATCH",
+        &format!("{path}/{id}"),
+        &auth,
+        Some(json!({"fieldData": {"Id": "78", "Orders::Item": "Board"}})),
+    );
+    assert_eq!(code(&j), "0", "{j}");
+    let (_, j) = h.json("GET", &format!("{path}/{id}"), &auth, None);
+    assert_eq!(items(&j), ["Board"], "{j}");
     let _ = std::fs::remove_dir_all(dir);
 }

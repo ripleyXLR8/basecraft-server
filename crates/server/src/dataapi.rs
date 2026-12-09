@@ -1265,6 +1265,7 @@ fn write_record(db: &mut Database, sh: &Shape, r: usize, p: &Json, dates: u8) ->
     };
     let mut edits: Vec<Edit> = vec![(sh.table, r, true, Vec::new())];
     let mut delete: Vec<String> = Vec::new();
+    let mut refs = Vec::new();
     for (k, v) in &fields {
         if k == "deleteRelated" {
             match v {
@@ -1285,9 +1286,21 @@ fn write_record(db: &mut Database, sh: &Shape, r: usize, p: &Json, dates: u8) ->
                 (to, f, rep, Some(id))
             }
         };
-        let (t, x, new) = if to == sh.home && id.is_none() {
-            (sh.table, r, true)
-        } else if let Some(id) = id {
+        if to == sh.home && id.is_none() {
+            let s = stored(db, sh.table, f, v, dates);
+            edits[0].3.push((engine::rep_key(f, rep), s));
+        } else {
+            refs.push((to, f, rep, id, v));
+        }
+    }
+    // The record's own fields first: related records are found, or made,
+    // through its keys as this request sets them.
+    if !edits[0].3.is_empty() {
+        db.set_values(sh.table, r, &std::mem::take(&mut edits[0].3));
+        denied(db)?;
+    }
+    for (to, f, rep, id, v) in refs {
+        let (t, x, new) = if let Some(id) = id {
             let (t, x) = related_record(db, sh.home, r, to, id)?;
             (t, x, false)
         } else {
@@ -1470,23 +1483,29 @@ fn layouts_list(db: &Database) -> Json {
 
 fn scripts_list(file: &fmp12::File) -> R<Json> {
     let list = fmp12::scripts::scripts(file).map_err(|_| UNSUPPORTED)?;
-    // ponytail: a folder's end is taken to be an entry with option bit 2
-    // that is not a `-` separator; to verify on a file with script folders.
+    Ok(scripts_json(&list))
+}
+
+/// The script list nested by folders: a folder's end is an entry with
+/// option bit 2 that is neither a folder nor a `-` separator.
+fn scripts_json(list: &[fmp12::scripts::Script]) -> Json {
     let entries = list
         .iter()
         .filter_map(|s| {
             if s.is_folder() {
                 Some(Entry::Folder(s.name.clone()))
-            } else if s.options & 2 != 0 && s.name != "-" && !s.is_separator() {
+            } else if s.name == "-" {
+                None
+            } else if s.options & 2 != 0 {
                 Some(Entry::End)
-            } else if s.is_separator() || s.name.is_empty() {
+            } else if s.name.is_empty() {
                 None
             } else {
                 Some(Entry::Item(json!({"name": s.name, "isFolder": false})))
             }
         })
         .collect();
-    Ok(json!({ "scripts": nest(entries, "folderScriptNames") }))
+    json!({ "scripts": nest(entries, "folderScriptNames") })
 }
 
 fn field_meta(db: &Database, n: &Named) -> Json {
@@ -2031,6 +2050,32 @@ mod tests {
         assert_eq!(q["offset"], "2");
         assert_eq!(q["script.param"], "a b");
         assert!(json_param(&q, "sort").is_ok_and(|s| s.is_some()));
+    }
+
+    #[test]
+    fn script_folders() {
+        let s = |name: &str, options: u64| fmp12::scripts::Script {
+            id: 0,
+            name: name.into(),
+            options,
+            steps: Vec::new(),
+        };
+        // A folder, its end (option 2, any name), a separator, scripts.
+        let list = [
+            s("F", 9),
+            s("a", 8),
+            s("-", 2),
+            s("", 2),
+            s("b", 8),
+            s("-", 2),
+            s("c", 8),
+        ];
+        let item = |n: &str| json!({"name": n, "isFolder": false});
+        assert_eq!(
+            scripts_json(&list)["scripts"],
+            json!([{"name": "F", "isFolder": true, "folderScriptNames": [item("a")]},
+                   item("b"), item("c")])
+        );
     }
 
     #[test]
