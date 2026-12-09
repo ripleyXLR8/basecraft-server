@@ -10,6 +10,7 @@ use std::time::Instant;
 use calc::Value;
 use engine::Database;
 use fmp12::schema::DataType;
+use fmp12::scripts::StepParams;
 use fmp12::write::Entry;
 use script::{Host, Window};
 
@@ -22,9 +23,19 @@ use crate::store::{Change, Store};
 /// with an empty key.
 pub const SCRIPT_DONE: u32 = 0x2000;
 
+/// Message on a field definition `[T].[3].[5].[F]` after a server script's
+/// find on a field that had no index: FileMaker Server builds the index
+/// then (scripts.md §3).
+pub const INDEXED: u32 = 0x205;
+
+/// Perform Script on Server, as a step of a server script.
+const PERFORM_SCRIPT_ON_SERVER: u16 = 164;
+
 /// "Command is unavailable": what a step FileMaker Server does not run
 /// returns.
 const UNAVAILABLE: u32 = 3;
+/// The lock type of a record being edited (commands.md `0x3C`).
+const WRITE_LOCK: u16 = 9;
 /// "Record is in use by another user".
 const RECORD_IN_USE: u32 = 301;
 
@@ -69,13 +80,16 @@ pub struct Ran {
     pub result: String,
     /// `Get ( LastError )` after the last step.
     pub error: u32,
-    /// Notifications of the records saved: code and `[T].[5].[R]`.
+    /// Notifications of the records saved (code and `[T].[5].[R]`), then
+    /// [`INDEXED`] on the fields whose index a find asked for.
     pub changes: Vec<(u32, Key)>,
 }
 
 struct ServerHost<'a> {
     db: &'a mut Database,
     window: Window,
+    /// (table, field) of every field a Perform Find searched.
+    found_on: BTreeSet<(u32, u32)>,
 }
 
 impl Host for ServerHost<'_> {
@@ -89,6 +103,15 @@ impl Host for ServerHost<'_> {
     // unknown steps: both are unavailable on the host.
     fn other(&mut self, _step: &fmp12::scripts::Step) -> u32 {
         UNAVAILABLE
+    }
+    fn find_performed(&mut self, to: u32, requests: &[engine::Request], _found: usize) {
+        let Some(table) = self.db.table_of(to).map(|t| t.id) else {
+            return;
+        };
+        // Criteria on related fields carry the occurrence in the high bits.
+        let fields = requests.iter().flat_map(|r| &r.criteria).map(|(f, _)| *f);
+        self.found_on
+            .extend(fields.filter(|f| *f < 1 << 16).map(|f| (table, f)));
     }
 }
 
@@ -380,9 +403,8 @@ fn conflict(st: &Store, owner: u64, changed: &[(u32, (u32, u32))]) -> Option<&'s
     }
     for &(code, (t, r)) in changed {
         if st
-            .locks
-            .get(&record_key(t, r))
-            .is_some_and(|(o, _)| *o != owner)
+            .lock_holder(&record_key(t, r), WRITE_LOCK, owner)
+            .is_some()
         {
             return Some("a changed record is in use");
         }
@@ -562,22 +584,42 @@ pub fn engine(file: &fmp12::File) -> Result<script::Engine, u32> {
         UNAVAILABLE
     })?;
     for s in eng.scripts.iter_mut().flat_map(|s| s.steps.iter_mut()) {
-        if NOT_ON_SERVER.contains(&s.id) {
+        if s.id == PERFORM_SCRIPT_ON_SERVER {
+            // ponytail: a nested Perform Script on Server runs as Perform
+            // Script in the caller's session (its window, found set and
+            // globals; its changes saved with the caller's), always waiting;
+            // give it a session of its own if scripts depend on that.
+            let (script, parameter) = match &s.params {
+                StepParams::PerformScript { script, parameter } => (*script, parameter.clone()),
+                _ => (s.inline_id(), s.raw_params.calc(0)),
+            };
+            s.id = fmp12::scripts::id::PERFORM_SCRIPT;
+            s.params = StepParams::PerformScript { script, parameter };
+        } else if NOT_ON_SERVER.contains(&s.id) {
             // The engine matches some steps by their parameters alone.
             s.id = SKIPPED;
-            s.params = fmp12::scripts::StepParams::Other;
+            s.params = StepParams::Other;
         }
     }
     Ok(eng)
 }
 
-/// The first layout of a table, where a server session starts.
-// ponytail: not the file's "Switch to layout" open option.
-pub fn first_layout(db: &Database) -> u32 {
-    db.layouts
-        .iter()
-        .find(|l| l.table_occurrence != 0)
-        .map_or(0, |l| l.id)
+/// Where a server session starts: the layout of File Options › Open ›
+/// "Switch to layout" when it is ticked and the layout exists, else the
+/// first layout of a table (public Claris documentation).
+pub fn start_layout(db: &Database, file: &fmp12::File) -> u32 {
+    fmp12::triggers::file_options(file.bytes())
+        .ok()
+        .flatten()
+        .filter(|o| o.flags.switch_layout)
+        .and_then(|o| o.open_layout)
+        .filter(|id| db.layouts.iter().any(|l| l.id == *id))
+        .unwrap_or_else(|| {
+            db.layouts
+                .iter()
+                .find(|l| l.table_occurrence != 0)
+                .map_or(0, |l| l.id)
+        })
 }
 
 /// Runs script `id` in `window`; the outcome and the window at its end.
@@ -588,9 +630,58 @@ pub fn perform(
     id: u32,
     parameter: &str,
 ) -> (script::Outcome, Window) {
-    let mut host = ServerHost { db, window };
+    let (out, window, _) = perform_finds(db, eng, window, id, parameter);
+    (out, window)
+}
+
+/// [`perform`], with the (table, field) pairs its finds searched.
+fn perform_finds(
+    db: &mut Database,
+    eng: &mut script::Engine,
+    window: Window,
+    id: u32,
+    parameter: &str,
+) -> (script::Outcome, Window, BTreeSet<(u32, u32)>) {
+    let mut host = ServerHost {
+        db,
+        window,
+        found_on: BTreeSet::new(),
+    };
     let out = eng.perform(&mut host, id, Some(Value::text(parameter)));
-    (out, host.window)
+    (out, host.window, host.found_on)
+}
+
+/// The `[T].[3].[5].[F]` keys of the fields in `found_on` that have no
+/// index and would get one built by a find ("Automatically create indexes
+/// as needed"), each announced once per hosted file.
+// ponytail: the index is not written into the file; the host computes it
+// for each find as before (Store::index).
+fn indexed(hosted: &Hosted, found_on: &BTreeSet<(u32, u32)>) -> Vec<Key> {
+    use fmp12::save::path_elem;
+    let Ok(mut st) = hosted.store.lock() else {
+        return Vec::new();
+    };
+    let Ok(tables) = fmp12::schema::tables(&st.file) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for &(t, f) in found_on {
+        let Some(def) = tables
+            .iter()
+            .find(|x| x.id == t)
+            .and_then(|x| x.fields.get(&f))
+        else {
+            continue;
+        };
+        let builds = def.indexing() == fmp12::schema::Indexing::None
+            && def.auto_index()
+            && def.stored()
+            && !def.global();
+        if builds && st.indexed.insert((t, f)) {
+            out.push(vec![path_elem(t), vec![3], vec![5], path_elem(f)]);
+        }
+    }
+    out
 }
 
 /// Runs `req` against the hosted file as `account`, then saves the records
@@ -599,18 +690,23 @@ pub fn perform(
 pub fn run(hosted: &Hosted, owner: u64, account: &str, password: &str, req: &Request) -> Ran {
     let r = transact(hosted, owner, account, password, |db, file| {
         let mut eng = engine(file)?;
-        let window = Window::new(db, first_layout(db));
-        Ok(perform(db, &mut eng, window, req.script, &req.parameter).0)
+        let window = Window::new(db, start_layout(db, file));
+        let (out, _, found_on) = perform_finds(db, &mut eng, window, req.script, &req.parameter);
+        Ok((out, found_on))
     });
     match r {
-        Ok((out, saved)) => Ran {
+        Ok(((out, found_on), mut saved)) => Ran {
             result: out.result.to_text(),
             error: if saved.error != 0 {
                 saved.error
             } else {
                 out.last_error
             },
-            changes: saved.changes,
+            changes: {
+                let idx = indexed(hosted, &found_on);
+                saved.changes.extend(idx.into_iter().map(|k| (INDEXED, k)));
+                saved.changes
+            },
         },
         Err(error) => Ran {
             error,

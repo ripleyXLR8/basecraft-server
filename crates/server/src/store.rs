@@ -71,6 +71,9 @@ pub struct Store {
     allocated: BTreeMap<Key, u32>,
     /// Locks held, by key: owner (a connection) and lock type.
     pub locks: BTreeMap<Key, (u64, u16)>,
+    /// (table, field) whose index a server script's find announced
+    /// (`scripts::INDEXED`).
+    pub(crate) indexed: BTreeSet<(u32, u32)>,
     /// Field indexes read or computed for finds, by (table, field); cleared
     /// when the file changes.
     indexes: BTreeMap<(Vec<u8>, u32), find::Index>,
@@ -100,7 +103,84 @@ pub type Values = (
 /// A parse error, a refused write, or an I/O error, as text for the log.
 pub type Result<T> = std::result::Result<T, String>;
 
+/// The lock classes of the multi-granularity model (architecture.md §5),
+/// strongest last.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Class {
+    /// No lock, notify and intent-notify: no access right.
+    None,
+    IntentRead,
+    IntentWrite,
+    Read,
+    ReadIntentWrite,
+    Write,
+}
+
+/// A lock type as sent in `LOCK` (commands.md `0x3C`): 9 write and 10
+/// exclusive are captured; the others follow the order of the modes in
+/// architecture.md §5 (0 none, 1–4 intent notify/read/write/exclusive,
+/// 5 notify, 6 read, 7–8 read with intent write/exclusive, 11–12 the
+/// reject variants).
+fn class(ty: u16) -> Class {
+    match ty {
+        2 => Class::IntentRead,
+        3 | 4 => Class::IntentWrite,
+        6 => Class::Read,
+        7 | 8 => Class::ReadIntentWrite,
+        9..=12 => Class::Write,
+        _ => Class::None,
+    }
+}
+
+/// What a lock implies on the ancestors of its key.
+fn intent(c: Class) -> Class {
+    match c {
+        Class::None => Class::None,
+        Class::IntentRead | Class::Read => Class::IntentRead,
+        _ => Class::IntentWrite,
+    }
+}
+
+/// The textbook compatibility matrix (IS, IX, S, SIX, X).
+fn compatible(a: Class, b: Class) -> bool {
+    use Class::*;
+    let (a, b) = (a.min(b), a.max(b));
+    match (a, b) {
+        (None, _) => true,
+        (IntentRead, x) => x != Write,
+        (IntentWrite, x) => x == IntentWrite,
+        (Read, x) => x == Read,
+        _ => false,
+    }
+}
+
 impl Store {
+    /// The owner of a lock that keeps `owner` from locking `key` with
+    /// type `ty`: a lock of another owner on the key itself, on one of its
+    /// ancestors (which holds the whole sub-tree), or below it (whose
+    /// intent lock sits on the key). A lock on an ancestor only blocks
+    /// through the intent the request puts there, so record locks under
+    /// one table do not block each other.
+    pub fn lock_holder(&self, key: &[Vec<u8>], ty: u16, owner: u64) -> Option<u64> {
+        let want = class(ty);
+        self.locks
+            .iter()
+            .filter(|(_, (o, _))| *o != owner)
+            .find(|(k, (_, t))| {
+                let held = class(*t);
+                if k.as_slice() == key {
+                    !compatible(want, held)
+                } else if key.starts_with(k) {
+                    !compatible(intent(want), held)
+                } else if k.starts_with(key) {
+                    !compatible(want, intent(held))
+                } else {
+                    false
+                }
+            })
+            .map(|(_, (o, _))| *o)
+    }
+
     pub fn open(path: &Path) -> Result<Store> {
         let file = fmp12::File::open(path).map_err(|e| e.to_string())?;
         let mut s = Store {
@@ -112,6 +192,7 @@ impl Store {
             writable: false,
             allocated: BTreeMap::new(),
             locks: BTreeMap::new(),
+            indexed: BTreeSet::new(),
             indexes: BTreeMap::new(),
             behind: Behind::default(),
         };

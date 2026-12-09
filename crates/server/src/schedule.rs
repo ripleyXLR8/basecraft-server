@@ -274,7 +274,7 @@ pub fn run_script(host: &Host, task: &Task) -> Result<(String, u32), u32> {
             .map(|s| s.id)
             .ok_or(NO_SCRIPT)?;
         let mut eng = crate::scripts::engine(file)?;
-        let window = script::Window::new(db, crate::scripts::first_layout(db));
+        let window = script::Window::new(db, crate::scripts::start_layout(db, file));
         let (out, _) = crate::scripts::perform(db, &mut eng, window, id, parameter);
         match limit {
             Some(l) if *abort && start.elapsed() > l => Err(TIME_LIMIT),
