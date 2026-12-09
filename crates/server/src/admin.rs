@@ -736,8 +736,7 @@ fn allowed(cfg: &Config, r: &Role, method: &str, rest: &[&str]) -> bool {
         // Uploads land in the database folder: only a role whose home
         // folder holds it.
         ("POST", ["databases", "upload"]) => {
-            r.has(Database)
-                && (r.home.is_empty() || folder(&cfg.host.dir).starts_with(&r.home))
+            r.has(Database) && (r.home.is_empty() || folder(&cfg.host.dir).starts_with(&r.home))
         }
         // A download hands over the whole file.
         ("GET", ["databases", _]) => r.has(Database),

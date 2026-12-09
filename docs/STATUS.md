@@ -1,18 +1,18 @@
 # Progress
 
-Last updated: 2026-12-04.
+Last updated: 2026-12-09.
 
 **First goal:** a real FileMaker Pro 26 client opens a file hosted by basecraft-server, edits a record and commits it. This goal is milestone NET-17 below.
 
 | Measure | Count |
 |---|---|
-| Documented | 24 of 35 milestones |
-| Implemented | 20 of 35 |
+| Documented | 30 of 35 milestones |
+| Implemented | 31 of 35 |
 | Verified with FileMaker Pro 26 | 19 of 35 |
 
 ```
-Documented   ▓▓▓▓▓▓▓▓▓▓▓▓▓▓░░░░░░  24/35
-Implemented  ▓▓▓▓▓▓▓▓▓▓▓░░░░░░░░░  20/35
+Documented   ▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓░░░  30/35
+Implemented  ▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓░░  31/35
 Verified     ▓▓▓▓▓▓▓▓▓▓▓░░░░░░░░░  19/35
 ```
 
@@ -124,3 +124,4 @@ Protocol documentation, in our own words: [docs/protocol/](protocol/).
 | 2026-12-09 | Data API, Admin API and schedules completed (API-01, API-03, HOST-03), from the public Claris documentation: `portalData` writes (edit rows with `modId`, new related records), related fields in `fieldData`, `deleteRelated`, `dateformats` 0, 1 and 2, layout and script folders ([data-api.md](protocol/data-api.md) §4); schedules in the Admin API reference's shapes, with once-only, every N days, verify, message and system-script schedules ([admin/backups.md](admin/backups.md) §3, [admin/admin-api.md](admin/admin-api.md) §2.6); general and security settings, database download and upload, messages to clients (logged: their delivery to FileMaker Pro was not captured). Not checked with FileMaker Pro 26. |
 | 2026-12-09 | Security ([admin/security.md](admin/security.md), [admin/admin-api.md](admin/admin-api.md)), from the public Claris documentation: encrypted files (SEC-04) open with their encryption password, from a key file or the Admin API, and are written encrypted again at every save; backups stay encrypted. Accounts are locked out after repeated wrong passwords (NET-04, error 214) on port 5003 and the Data API, and administrator names on the Admin API. Administrator roles (SEC-05) with their own passwords, home folders and privileges, and a root administrator whose name and password the API changes. A certificate folder (SEC-02): signing requests, import with intermediates, renewal without restart, delete. |
 | 2026-12-09 | Protocol and hosting leftovers: GIOP fragments for long replies (`--giop-fragment`, NET-01); intent locks on ancestors (NET-08); console file actions, additional database folders, files dropped into a folder listed closed, open reading the file again (HOST-01); progressive backups and cancelling a backup (HOST-02); server scripts start on File Options' layout, `0x205` after a find builds an index, nested Perform Script on Server (HOST-04). From protocol captures and the public Claris documentation; not yet checked with FileMaker Pro 26. |
+| 2026-12-09 | Seven tracks merged: OData v4 (API-02); the settings file, `fmsadmin` and FileMaker Server's log formats (ADM-01, ADM-02, ADM-03), every command-line option now a setting; the Data API and Admin API completed, with more schedule kinds (API-01, API-03, HOST-03); encrypted files, login lock-out, administrator roles and certificates (SEC-04, NET-04, SEC-05, SEC-02); protocol and hosting leftovers (NET-01, NET-08, HOST-01, HOST-02, HOST-04); `basecraft-server tool` (ADM-04); the web admin console (ADM-05). Administrator roles also govern database download and upload; the web console reads the schedules in the reference's shapes. From protocol captures and the public Claris documentation. |

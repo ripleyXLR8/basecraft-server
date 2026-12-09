@@ -77,8 +77,8 @@ Web admin console ([docs/admin/console.md](docs/admin/console.md)): with `--admi
 
 | Measure | Count |
 |---|---|
-| Documented | 24 of 35 milestones |
-| Implemented | 20 of 35 |
+| Documented | 30 of 35 milestones |
+| Implemented | 31 of 35 |
 | Verified with FileMaker Pro 26 | 19 of 35 |
 
 The details, area by area, are in [docs/STATUS.md](docs/STATUS.md).

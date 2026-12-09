@@ -75,13 +75,15 @@ pub fn command(cfg: &Arc<Config>, line: &str) -> String {
             Some(s) => {
                 // On its own thread, so `cancel` can be typed meanwhile.
                 let s = s.clone();
-                std::thread::spawn(move || match s.backup_now(&[], crate::backup::Options::default()) {
-                    Ok(r) => event(
-                        "Information",
-                        0,
-                        &format!("Backup: {} file(s) to {}.", r.files.len(), r.dir.display()),
-                    ),
-                    Err(e) => event("Error", 0, &format!("Backup: {e}")),
+                std::thread::spawn(move || {
+                    match s.backup_now(&[], crate::backup::Options::default()) {
+                        Ok(r) => event(
+                            "Information",
+                            0,
+                            &format!("Backup: {} file(s) to {}.", r.files.len(), r.dir.display()),
+                        ),
+                        Err(e) => event("Error", 0, &format!("Backup: {e}")),
+                    }
                 });
                 "backup started".into()
             }
