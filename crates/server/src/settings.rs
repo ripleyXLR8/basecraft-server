@@ -39,6 +39,7 @@ const SPEC: &[(&str, &str, Kind)] = &[
     ("server", "tlsCert", Kind::Text),
     ("server", "tlsKey", Kind::Text),
     ("server", "tlsSelfSigned", Kind::Bool),
+    ("server", "httpsTunnel", Kind::Bool),
     ("server", "maxBodyMB", Kind::Int(1, 1 << 20)),
     ("general", "cacheSize", Kind::Int(64, 1 << 20)),
     ("general", "maxFiles", Kind::Int(1, 256)),
@@ -71,7 +72,7 @@ fn defaults() -> Json {
             "additionalDatabases": [], "progressive": null, "progressiveMinutes": 5,
             "giopFragment": 0,
             "admin": null,
-            "logs": null, "tlsCert": null, "tlsKey": null, "tlsSelfSigned": false,
+            "logs": null, "tlsCert": null, "tlsKey": null, "tlsSelfSigned": false, "httpsTunnel": false,
             "maxBodyMB": 256,
         },
         "general": {

@@ -27,6 +27,7 @@ pub mod stack;
 pub mod store;
 pub mod tls;
 pub mod tools;
+pub mod tunnel;
 pub mod web_console;
 
 use std::collections::HashMap;
@@ -69,6 +70,9 @@ pub struct Config {
     pub tls: Option<Arc<rustls::ServerConfig>>,
     /// The HTTPS port announced in `Connect` (http.rs).
     pub https_port: u16,
+    /// The HTTPS tunnel (NET-15, `--https-tunnel`): off by default, as on
+    /// FileMaker Server; while off, `GET /fms/ws` gets 502.
+    pub https_tunnel: bool,
     /// Replies on port 5003 with a body longer than this go out as GIOP
     /// fragments of this size (NET-01 B-22); 0 sends every reply whole, as
     /// FileMaker Pro 26 accepts (containers.md: 1 MB replies).
@@ -113,6 +117,7 @@ impl Config {
             live: Mutex::default(),
             tls: None,
             https_port: 443,
+            https_tunnel: false,
             giop_fragment: 0,
             max_body: DEFAULT_MAX_BODY,
             data_api: dataapi::State::default(),
@@ -296,30 +301,40 @@ pub fn serve(listener: TcpListener, config: Arc<Config>) -> io::Result<()> {
                     return;
                 }
             };
-            eprintln!(
-                "{peer} connected{}",
-                if link.is_tls() { " (TLS)" } else { "" }
-            );
-            let session = perform::Session::new([0; 16]);
-            session.outbox.attach(link.clone(), 0);
-            let mut c = Connection {
-                peer,
-                config,
-                stream: link.clone(),
-                active: None,
-                connected_at: Instant::now(),
-                session: shared(session),
-            };
-            let end = c.run(&link);
-            c.end();
-            eprintln!(
-                "{peer} closed: {}",
-                end.map_or_else(|e| e.to_string(), |r| r.into())
-            );
-            let _ = link.socket().shutdown(std::net::Shutdown::Both);
+            session(link, peer, config);
         });
     }
     Ok(())
+}
+
+/// Runs one client connection's GIOP session until it ends (port 5003,
+/// or the HTTPS tunnel).
+pub fn session(link: Link, peer: SocketAddr, config: Arc<Config>) {
+    eprintln!(
+        "{peer} connected{}",
+        match (&link, link.is_tls()) {
+            (Link::Ws(_), _) => " (HTTPS tunnel)",
+            (_, true) => " (TLS)",
+            _ => "",
+        }
+    );
+    let session = perform::Session::new([0; 16]);
+    session.outbox.attach(link.clone(), 0);
+    let mut c = Connection {
+        peer,
+        config,
+        stream: link.clone(),
+        active: None,
+        connected_at: Instant::now(),
+        session: shared(session),
+    };
+    let end = c.run(&link);
+    c.end();
+    eprintln!(
+        "{peer} closed: {}",
+        end.map_or_else(|e| e.to_string(), |r| r.into())
+    );
+    let _ = link.socket().shutdown(std::net::Shutdown::Both);
 }
 
 struct Connection {

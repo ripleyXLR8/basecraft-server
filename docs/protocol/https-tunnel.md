@@ -75,3 +75,5 @@ After the `101`, the connection carries exactly the GIOP 1.2 messages of port 50
 2. A switch for the tunnel (off by default, like FileMaker Server); with it off, answer the upgrade with an error. The client then reports *not found* (§1.4).
 3. Read the client address from the `LOGIN` user-name text (§4) for the client list and logs.
 4. The certificate is the one of the HTTPS port ([containers.md](containers.md) §6, [tls.md](tls.md) §5).
+
+basecraft-server does 1 to 4 (`--https-tunnel`, `server.httpsTunnel` in the settings file; 502 while off). It answers the upgrade only on the path, `Upgrade: websocket` and a key; it does not require the sub-protocol header. Client frames are read as one byte stream, so a GIOP message split over several frames is accepted too; a ping gets a pong, a close frame ends the session.

@@ -8,7 +8,7 @@ A server, written in Rust, that hosts FileMaker `.fmp12` files for several users
 
 ```
 basecraft-server --databases DIR [--bind IP] [--port 5003] [--name NAME]
-                 [--tls-cert PEM --tls-key PEM | --tls-self-signed] [--https-port 443]
+                 [--tls-cert PEM --tls-key PEM | --tls-self-signed] [--https-port 443] [--https-tunnel]
                  [--max-body-mb 256] [--backups DIR] [--schedules FILE] [--scripts-dir DIR]
                  [--databases DIR2 ...] [--progressive DIR [--progressive-minutes 5]]
                  [--giop-fragment OCTETS]

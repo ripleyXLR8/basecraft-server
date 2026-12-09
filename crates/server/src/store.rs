@@ -603,7 +603,8 @@ impl Store {
                 Item::Kv { key, .. } => fmp12::save::path_elem(*key),
                 _ => continue,
             };
-            let server = self.len_int(&[&e.path[..], &[elem]].concat(), 252);
+            let full = [&e.path[..], &[elem]].concat();
+            let server = self.len_int(&full, 252);
             let changed = match count {
                 Some(n) => n != server,
                 None => !item && !self.entries.iter().any(|x| x.path.starts_with(&e.path)),
@@ -617,7 +618,17 @@ impl Store {
                     out.push(m);
                 }
             }
-            let data = fmp12::save::len_int(server);
+            // A changed record of a table's record node `[T].[5]` that the
+            // host has comes back as 1, not as the host's count, as
+            // FileMaker Server answers (client-cache.md §3.2).
+            let record = e.path.len() == 2 && fmp12::path_int(&e.path[0]).is_some_and(|t| t >= 128);
+            let data = fmp12::save::len_int(
+                if record && item && self.entries.iter().any(|x| x.path.starts_with(&full)) {
+                    1
+                } else {
+                    server
+                },
+            );
             let it = match key {
                 Item::KvLong { key, .. } => Item::KvLong { key, data },
                 Item::Kv { key, .. } => Item::Kv { key, data },
@@ -1262,6 +1273,49 @@ mod tests {
     fn ids_of_components() {
         assert_eq!(components(&[2, 0x80, 2]), [vec![0x80, 2]]);
         assert_eq!(components(&[1, 6, 2, 0x80]), [vec![6]]);
+    }
+
+    /// NET-16: a record changed since the client cached it is listed in
+    /// the `0x59` reply with value 1, not the host's count; an unchanged
+    /// one is not listed (client-cache.md §3.2).
+    #[test]
+    fn compare_mod_counts_lists_changed_records_as_1() {
+        let s = crate::calc::sample::build("stale");
+        let st = Store::open(&s.path).unwrap_or_else(|e| panic!("{e}"));
+        let rec = st
+            .entries
+            .iter()
+            .map(|e| &e.path)
+            .find(|p| {
+                p.len() == 3 && p[1] == [5] && fmp12::path_int(&p[0]).is_some_and(|t| t >= 128)
+            })
+            .unwrap_or_else(|| panic!("no record"))
+            .clone();
+        let count = st.len_int(&rec, 252);
+        let r = fmp12::path_int(&rec[2]).unwrap_or_default();
+        let node = rec[..2].to_vec();
+        let cached = |n: u64| {
+            vec![Entry {
+                path: node.clone(),
+                item: write::encode(&Item::Kv {
+                    key: r,
+                    data: fmp12::save::len_int(n),
+                }),
+            }]
+        };
+        let listed = |b: Vec<u8>| -> Vec<Option<u64>> {
+            parse_stream(&[], &b)
+                .unwrap_or_default()
+                .iter()
+                .filter(|e| e.path == node)
+                .filter_map(|e| match fmp12::chunk::parse(&e.item).ok()?.first()? {
+                    Chunk::Kv { key, data } if *key == r => Some(fmp12::save::read_len_int(data)),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(listed(st.stale(&cached(count))), []);
+        assert_eq!(listed(st.stale(&cached(count + 5))), [Some(1)]);
     }
 
     #[test]

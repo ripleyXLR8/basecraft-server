@@ -9,6 +9,7 @@ use serde_json::json;
 
 const USAGE: &str = "usage: basecraft-server [--port N] [--bind IP] [--name NAME] [--databases DIR]
                        [--tls-cert PEM --tls-key PEM | --tls-self-signed] [--https-port N] [--max-body-mb N]
+                       [--https-tunnel]
                        [--giop-fragment OCTETS]
                        [--backups DIR] [--progressive DIR [--progressive-minutes N]]
                        [--schedules FILE] [--scripts-dir DIR]
@@ -224,6 +225,7 @@ fn apply_args(st: &mut Settings, mut args: impl Iterator<Item = String>) -> Resu
     while let Some(a) = args.next() {
         let flag = match a.as_str() {
             "--tls-self-signed" => Some(("server", "tlsSelfSigned")),
+            "--https-tunnel" => Some(("server", "httpsTunnel")),
             "--list-all-files" => Some(("security", "listAllFiles")),
             _ => None,
         };
@@ -591,6 +593,7 @@ fn main() -> ExitCode {
     config.admin_api.lockout = basecraft_server::lockout::Lockout::new(lockout, lockout_window);
     config.tls = tls;
     config.https_port = https_port;
+    config.https_tunnel = st.flag("server", "httpsTunnel");
     config.max_body = max_body;
     config.giop_fragment = giop_fragment;
     let show = |l: &[basecraft_server::access::Net]| {

@@ -156,6 +156,8 @@ impl Write for &Tls {
 pub enum Link {
     Plain(Arc<TcpStream>),
     Tls(Arc<Tls>),
+    /// The HTTPS tunnel (NET-15): WebSocket frames over the HTTPS port.
+    Ws(Arc<crate::tunnel::Ws>),
 }
 
 impl Link {
@@ -163,11 +165,15 @@ impl Link {
         match self {
             Link::Plain(s) => s,
             Link::Tls(t) => t.socket(),
+            Link::Ws(w) => w.inner.socket(),
         }
     }
 
     pub fn is_tls(&self) -> bool {
-        matches!(self, Link::Tls(_))
+        match self {
+            Link::Ws(w) => w.inner.is_tls(),
+            l => matches!(l, Link::Tls(_)),
+        }
     }
 
     /// Wraps an accepted socket: TLS when `tls` is set and the client's
@@ -189,6 +195,7 @@ impl Read for &Link {
         match self {
             Link::Plain(s) => (&**s).read(buf),
             Link::Tls(t) => (&**t).read(buf),
+            Link::Ws(w) => (&**w).read(buf),
         }
     }
 }
@@ -198,6 +205,7 @@ impl Write for &Link {
         match self {
             Link::Plain(s) => (&**s).write(b),
             Link::Tls(t) => (&**t).write(b),
+            Link::Ws(w) => (&**w).write(b),
         }
     }
 

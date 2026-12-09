@@ -144,7 +144,7 @@ fn send(w: &mut impl Write, r: &dataapi::Reply, close: bool) -> io::Result<()> {
     w.flush()
 }
 
-fn connection(link: &Link, config: &Config) -> io::Result<()> {
+fn connection(link: &Link, config: &Arc<Config>) -> io::Result<()> {
     let mut r = BufReader::new(link);
     let mut w = link;
     while let Some(req) = read_head(&mut r)? {
@@ -182,6 +182,9 @@ fn connection(link: &Link, config: &Config) -> io::Result<()> {
             .socket()
             .peer_addr()
             .is_ok_and(|a| a.ip().is_loopback());
+        if req.path == crate::tunnel::PATH {
+            return tunnel(link, r, &req, config);
+        }
         if crate::web_console::wants(&req.path) {
             discard(&mut r, len)?;
             eprintln!("https {} {}", req.method, dataapi::loggable(&req.path));
@@ -283,6 +286,27 @@ fn connection(link: &Link, config: &Config) -> io::Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+/// `GET /fms/ws` (NET-15): with the tunnel on, a WebSocket upgrade that
+/// hands the connection to the GIOP session code of port 5003; with it
+/// off, 502 as FileMaker Server answers (https-tunnel.md §1.4).
+fn tunnel(link: &Link, r: BufReader<&Link>, req: &Request, config: &Arc<Config>) -> io::Result<()> {
+    let upgrade = req
+        .header("Upgrade")
+        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+    let key = req.header("Sec-WebSocket-Key").filter(|_| upgrade);
+    let Some(key) = key.filter(|_| config.https_tunnel) else {
+        eprintln!("https GET {}: tunnel off or not an upgrade", req.path);
+        let mut w = link;
+        return respond(&mut w, "502 Bad Gateway", 1, "");
+    };
+    let mut w = link;
+    w.write_all(crate::tunnel::switching(key).as_bytes())?;
+    let peer = link.socket().peer_addr().map_err(io::Error::other)?;
+    let ws = crate::tunnel::Ws::new(link.clone(), r.buffer().to_vec());
+    crate::session(Link::Ws(Arc::new(ws)), peer, config.clone());
     Ok(())
 }
 

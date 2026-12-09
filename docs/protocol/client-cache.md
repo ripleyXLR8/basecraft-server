@@ -65,3 +65,5 @@ Against basecraft-server, FileMaker Pro 26 writes a cache but never uses it: eve
 1. A u64 identity per hosted file that does not change across restarts and changes when the file is replaced by another one (§4).
 2. Whatever else makes FileMaker Pro accept its cache (§5), found by trying the causes of §5 with FileMaker Pro.
 3. `0x59` answered as in §3: catalogue counts, missing nodes as 0, changed records listed (with value 1 like FileMaker Server, once §3.2 is settled).
+
+basecraft-server does 1 (the u64 is derived from the file name and `[2]` key 254, so it stays across restarts and differs for another file) and 3 (a changed record the host has comes back with value 1; one the host lacks with 0). 2 is still open.
