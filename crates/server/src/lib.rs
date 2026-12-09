@@ -81,8 +81,9 @@ pub struct Config {
     pub admin_api: admin::State,
     /// Schedules and backups (HOST-03), for the Admin API.
     pub scheduler: Option<Arc<schedule::Scheduler>>,
-    /// The settings in force (ADM-01), and the file they are saved to
-    /// when the Admin API changes one (`--config`).
+    /// The settings in force (ADM-01: the file with the command-line
+    /// options over it), and the file a change made through the Admin API
+    /// is saved to (`--config`).
     pub settings: Mutex<settings::Settings>,
     pub settings_file: Option<std::path::PathBuf>,
 }
@@ -125,8 +126,12 @@ impl Config {
         let mut s = self.settings.lock().map_err(|_| "settings lock poisoned")?;
         let mut next = s.clone();
         next.patch(section, values)?;
+        // The file gets only this change, over what it holds: the
+        // command-line options in force are for this run only.
         if let Some(f) = &self.settings_file {
-            next.save(f)?;
+            let mut saved = settings::Settings::load(f)?;
+            saved.patch(section, values)?;
+            saved.save(f)?;
         }
         *s = next;
         self.host.max_clients.store(

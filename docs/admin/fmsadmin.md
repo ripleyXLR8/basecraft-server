@@ -19,7 +19,7 @@ From the public Claris documentation of FileMaker Server's `fmsadmin` (`fmsadmin
 | `status`, `status file NAME`, `status client ID` | the server's, a file's or a client's state |
 | `help` | |
 
-Names for `get|set serverconfig`: `CacheSize`, `HostedFiles`, `ProConnections`, `ScriptSessions`, `StartupRestorationEnabled`, `OnlyOpenLastOpenedDatabases`, `UseSchedules`, or the Admin API names ([settings.md](settings.md)), in any case. Values: numbers, `true`/`false` (`on`/`off`).
+Names for `get|set serverconfig`: `CacheSize`, `HostedFiles`, `ProConnections`, `ScriptSessions`, `OnlyOpenLastOpenedDatabases`, `UseSchedules`, or the Admin API names ([settings.md](settings.md)), in any case. `StartupRestorationEnabled` (startup restoration after an unexpected shutdown) is not supported; opening the hosted files at start is `openDatabasesOnStart`, by its Admin API name only. Values: numbers, `true`/`false` (`on`/`off`).
 
 On an error the command prints `Error: <code> (<text>)` with the Admin API's code (212 wrong login, 802 no such database, 960 bad value) and exits with status 1. Command words are case-insensitive.
 

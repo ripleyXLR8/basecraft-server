@@ -200,7 +200,6 @@ pub const SERVERCONFIG: &[(&str, &str)] = &[
     ("HostedFiles", "maxFiles"),
     ("ProConnections", "maxProConnections"),
     ("ScriptSessions", "maxPSOS"),
-    ("StartupRestorationEnabled", "openDatabasesOnStart"),
     ("OnlyOpenLastOpenedDatabases", "onlyOpenLastOpenedDatabases"),
     ("UseSchedules", "useSchedules"),
 ];

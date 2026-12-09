@@ -51,7 +51,11 @@ fn fmsadmin_commands_settings_and_logs() {
     ));
     s.reload();
     c.scheduler = Some(s);
-    c.settings = std::sync::Mutex::new(ok(Settings::load(&settings_file)));
+    // Command-line overrides in force: for the run only, never saved.
+    let mut effective = ok(Settings::load(&settings_file));
+    ok(effective.set("server", "port", serde_json::json!(6000)));
+    ok(effective.set("security", "allowIP", serde_json::json!(["10.0.0.0/8"])));
+    c.settings = std::sync::Mutex::new(effective);
     c.settings_file = Some(settings_file.clone());
     let config = Arc::new(c);
     let l = ok(TcpListener::bind("127.0.0.1:0"));
@@ -118,6 +122,11 @@ fn fmsadmin_commands_settings_and_logs() {
     );
     let saved = ok(Settings::load(&settings_file));
     assert_eq!(saved.int("general", "maxFiles"), 60);
+    assert_eq!(saved.int("server", "port"), 5003);
+    assert!(saved.list("security", "allowIP").is_empty());
+    let live = ok(config.settings.lock()).clone();
+    assert_eq!(live.int("server", "port"), 6000);
+    assert_eq!(live.int("general", "maxFiles"), 60);
     assert!(run("set serverconfig hostedfiles=999").is_err_and(|e| e.starts_with("960")));
     assert!(run("set serverconfig bogus=1").is_err());
     assert_eq!(
