@@ -31,6 +31,9 @@ const RECORD_DENIED: u32 = 200;
 const BAD_LOGIN: u32 = 212;
 const NO_FILE: u32 = 802;
 const BAD_PARAMETER: u32 = 960;
+/// Deepest nesting taken in `$filter` and `$expand`: deeper is refused
+/// rather than run out of stack.
+const MAX_DEPTH: usize = 100;
 
 /// Pseudo field ids of the record id and its modification count.
 const ROWID: u32 = u32::MAX;
@@ -567,7 +570,10 @@ fn word_lit(w: &str) -> Option<Lit> {
         let mut s = w.to_string();
         // Timestamps are written in UTC with `Z`; an offset-free one is
         // taken as written.
-        if s.contains('T') && !s.ends_with('Z') && !s[11..].contains(['+', '-']) {
+        if s.contains('T')
+            && !s.ends_with('Z')
+            && !s.get(11..).is_some_and(|t| t.contains(['+', '-']))
+        {
             s.push('Z');
         }
         return Some(Lit::Str(s));
@@ -578,6 +584,7 @@ fn word_lit(w: &str) -> Option<Lit> {
 struct Parser<'a> {
     toks: Vec<Tok>,
     at: usize,
+    depth: usize,
     field: &'a dyn Fn(&str) -> R<u32>,
 }
 
@@ -613,7 +620,19 @@ impl Parser<'_> {
         Ok(e)
     }
 
+    /// Every nesting (`not`, parentheses, function arguments) passes here.
     fn not(&mut self) -> R<Expr> {
+        self.depth += 1;
+        let e = if self.depth > MAX_DEPTH {
+            Err(BAD_PARAMETER)
+        } else {
+            self.not_at()
+        };
+        self.depth -= 1;
+        e
+    }
+
+    fn not_at(&mut self) -> R<Expr> {
         if self.peek_word() == Some("not") {
             self.at += 1;
             return Ok(Expr::Not(Box::new(self.not()?)));
@@ -680,6 +699,7 @@ fn parse_filter(s: &str, field: &dyn Fn(&str) -> R<u32>) -> R<Expr> {
     let mut p = Parser {
         toks: tokens(s)?,
         at: 0,
+        depth: 0,
         field,
     };
     let e = p.or()?;
@@ -769,6 +789,13 @@ fn split_top(s: &str, sep: char) -> Vec<&str> {
 
 impl Opts {
     fn parse(pairs: impl IntoIterator<Item = (String, String)>) -> R<Opts> {
+        Opts::parse_at(pairs, 0)
+    }
+
+    fn parse_at(pairs: impl IntoIterator<Item = (String, String)>, depth: usize) -> R<Opts> {
+        if depth > MAX_DEPTH {
+            return Err(BAD_PARAMETER);
+        }
         let mut o = Opts::default();
         let num = |v: &str| v.trim().parse::<usize>().map_err(|_| BAD_PARAMETER);
         for (k, v) in pairs {
@@ -805,7 +832,8 @@ impl Opts {
                                 (k.trim().to_string(), v.to_string())
                             })
                             .collect::<Vec<_>>();
-                        o.expand.push((name.to_string(), Opts::parse(sub)?));
+                        o.expand
+                            .push((name.to_string(), Opts::parse_at(sub, depth + 1)?));
                     }
                 }
                 _ => {}
@@ -1294,10 +1322,12 @@ fn sub_request(cfg: &Config, outer: &Req, service: &str, part: &[u8]) -> (Option
         Some(i) => url[i..].to_string(),
         None => format!("{service}/{}", url.trim_start_matches('/')),
     };
-    if path
-        .split('?')
-        .next()
-        .is_some_and(|p| p.ends_with("$batch"))
+    // Judged on the decoded last segment, as `handle` routes it, so that
+    // `%24batch` or a trailing `/` cannot nest a batch.
+    let mut segs = path.split('?').next().unwrap_or_default().split('/');
+    if segs
+        .rfind(|s| !s.is_empty())
+        .is_some_and(|s| dataapi::percent_decode(s, false).is_none_or(|s| s == "$batch"))
     {
         return (id, error(BAD_PARAMETER));
     }
@@ -1424,6 +1454,16 @@ mod tests {
         assert_eq!(parse_filter("Age eq", &names), Err(BAD_PARAMETER));
         assert_eq!(parse_filter("evil(Age)", &names), Err(BAD_PARAMETER));
         assert_eq!(parse_filter("(Age eq 1", &names), Err(BAD_PARAMETER));
+        // Short literals with `T` (no panic), keys included.
+        let _ = parse_filter("Name eq 1-T", &names);
+        assert!(word_lit("1:T").is_some());
+        // Nesting past MAX_DEPTH is refused, not a stack overflow.
+        let deep = format!("{}Age eq 1{}", "(".repeat(50_000), ")".repeat(50_000));
+        assert_eq!(parse_filter(&deep, &names), Err(BAD_PARAMETER));
+        let nots = format!("{}Age eq 1", "not ".repeat(50_000));
+        assert_eq!(parse_filter(&nots, &names), Err(BAD_PARAMETER));
+        let ok = format!("{}Age eq 36{}", "(".repeat(50), ")".repeat(50));
+        assert!(check(&ok));
     }
 
     #[test]
@@ -1449,6 +1489,8 @@ mod tests {
         assert_eq!(o.expand[0].1.top, Some(1));
         assert_eq!(o.expand[0].1.filter.as_deref(), Some("Item eq 'a,b'"));
         assert!(Opts::parse([("$top".into(), "x".into())]).is_err());
+        let deep = format!("{}A{}", "A($expand=".repeat(5_000), ")".repeat(5_000));
+        assert!(Opts::parse([("$expand".into(), deep)]).is_err());
         assert_eq!(split_key("A(1)"), Ok(("A", Some("1"))));
         assert_eq!(split_key("A"), Ok(("A", None)));
         assert_eq!(

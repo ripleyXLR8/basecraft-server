@@ -415,4 +415,41 @@ fn odata() {
         h.get("/Contacts(3)/Orders")["value"][0]["Item"],
         "Turing test"
     );
+
+    // A batch inside a batch is refused however its path is spelled.
+    for url in ["$batch", "%24batch", "$batch/"] {
+        let inner = format!(
+            "--b2
+Content-Type: application/http
+
+POST {url} HTTP/1.1
+Content-Type: multipart/mixed; boundary=b2
+
+
+--b2--
+"
+        );
+        let (s, _, out) = h.raw(
+            "POST",
+            &format!("{DB}/$batch"),
+            &[
+                ("Authorization", OD),
+                ("Content-Type", "multipart/mixed; boundary=b2"),
+            ],
+            inner.as_bytes(),
+        );
+        let text = String::from_utf8_lossy(&out);
+        assert_eq!(s, 200, "{text}");
+        assert!(text.contains("HTTP/1.1 400"), "{url}: {text}");
+    }
+
+    // A short literal with `T` is an answer, not a dead file.
+    let (s, _, _) = h.raw(
+        "GET",
+        &format!("{DB}/Contacts?$filter=Name%20eq%201-T"),
+        &[("Authorization", OD)],
+        b"",
+    );
+    assert_eq!(s, 200);
+    assert_eq!(h.get("/Contacts(1)")["Name"], "Ada");
 }
