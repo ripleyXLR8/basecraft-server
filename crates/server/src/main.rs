@@ -430,6 +430,16 @@ fn main() -> ExitCode {
             }
         }
     }
+    host.set_max_psos(st.int("general", "maxPSOS") as usize);
+    host.require_password = st.flag("security", "requireSecureDB").into();
+    // `onlyOpenLastOpenedDatabases`: the files open when the server last
+    // ran are kept beside the settings file.
+    let open_list = config_file.as_ref().map(|f| f.with_extension("open.json"));
+    let last_open = open_list
+        .as_deref()
+        .filter(|_| st.flag("general", "onlyOpenLastOpenedDatabases"))
+        .and_then(hosting::read_open_list);
+    host.start_states(last_open.as_deref());
     let lockout_window = std::time::Duration::from_secs(lockout_minutes * 60);
     host.lockout = basecraft_server::lockout::Lockout::new(lockout, lockout_window);
     let host = Arc::new(host);
@@ -624,6 +634,28 @@ fn main() -> ExitCode {
         log::spawn_stats(config.clone(), every, stats, top, clients);
     }
     log::event(log::INFO, 486, "Database Server started.");
+    if let Some(path) = open_list {
+        // Written when the open files change, not while the server is
+        // stopped (stopping closes them all).
+        let c = config.clone();
+        std::thread::spawn(move || {
+            let mut written = None;
+            loop {
+                let stopped = c
+                    .admin_api
+                    .stopped
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                let now = c.host.open_names();
+                if !stopped && written.as_ref() != Some(&now) {
+                    if let Err(e) = hosting::write_open_list(&path, &now) {
+                        eprintln!("{}: {e}", path.display());
+                    }
+                    written = Some(now);
+                }
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+        });
+    }
     basecraft_server::console::spawn(config.clone());
     if let Some(cert) = https {
         let addr = SocketAddr::new(bind, https_port);

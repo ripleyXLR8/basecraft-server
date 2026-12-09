@@ -298,7 +298,7 @@ pub struct State {
     /// A token unused this long lapses (public Claris documentation).
     pub idle: Duration,
     /// `PATCH /server/status` STOPPED: every file closed.
-    stopped: AtomicBool,
+    pub stopped: AtomicBool,
     /// `PATCH /fmdapi/config`; saved in the settings (`dataAPI.enabled`).
     data_api_off: AtomicBool,
     /// One edit of the schedule file at a time.
@@ -1116,7 +1116,7 @@ fn open(
             return Err((400, "No key file: start with --ear-keys FILE"));
         }
     }
-    f.act(Action::Open).map(|_| ()).ok_or(wrong)
+    cfg.host.open_file(f).map(|_| ()).ok_or(wrong)
 }
 
 /// `PATCH /databases[/{id}]`: `status` OPENED, PAUSED, RESUMED, CLOSED or

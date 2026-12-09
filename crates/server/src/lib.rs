@@ -156,6 +156,12 @@ impl Config {
             std::sync::atomic::Ordering::Relaxed,
         );
         self.admin_api.set_data_api(s.flag("dataAPI", "enabled"));
+        self.host
+            .set_max_psos(s.int("general", "maxPSOS") as usize);
+        self.host.require_password.store(
+            s.flag("security", "requireSecureDB"),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         if let Some(sch) = &self.scheduler {
             sch.paused.store(
                 !s.flag("general", "useSchedules"),

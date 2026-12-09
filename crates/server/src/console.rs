@@ -40,6 +40,7 @@ pub fn command(cfg: &Arc<Config>, line: &str) -> String {
             .map(|f| {
                 let done = match action {
                     Action::Close => crate::admin::close(cfg, f),
+                    Action::Open => cfg.host.open_file(f).is_some(),
                     a => f.act(a).is_some(),
                 };
                 let state = state(f.state());

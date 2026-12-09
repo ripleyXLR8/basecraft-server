@@ -247,9 +247,147 @@ pub struct Host {
     pub backup_lock: Mutex<()>,
     /// Held by [`Host::rescan`]: two rescans never add the same file twice.
     rescan_lock: Mutex<()>,
+    /// `general.maxPSOS` + 1 (ADM-01); 0: not set, no limit.
+    psos_cap: std::sync::atomic::AtomicUsize,
+    /// Perform Script on Server runs going on now.
+    pub psos_running: std::sync::atomic::AtomicUsize,
+    /// `security.requireSecureDB` (ADM-01): only files whose full access
+    /// accounts all have a password are opened.
+    pub require_password: std::sync::atomic::AtomicBool,
+}
+
+/// The files open when the server last ran
+/// (`general.onlyOpenLastOpenedDatabases`, ADM-01), from `path`; `None`
+/// when it was never written or does not read.
+pub fn read_open_list(path: &Path) -> Option<Vec<String>> {
+    let j: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+    Some(
+        j["open"]
+            .as_array()?
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect(),
+    )
+}
+
+/// Writes the names of the open files to `path` (through a temporary
+/// file).
+pub fn write_open_list(path: &Path, names: &[String]) -> io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, serde_json::json!({ "open": names }).to_string() + "
+")?;
+    std::fs::rename(&tmp, path)
+}
+
+/// Every active account with full access needs a password to log in:
+/// not the guest, not a FileMaker account with an empty password
+/// (external accounts are checked by their identity provider).
+pub fn password_protected(sec: &fmp12::security::Security) -> bool {
+    sec.accounts
+        .iter()
+        .filter(|a| a.active && sec.set(a.privilege_set).is_some_and(|s| s.full_access()))
+        .all(|a| !a.is_guest() && (a.kind != 0 || !a.check_password("")))
+}
+
+/// One Perform Script on Server run, counted while it lives.
+pub struct PsosRun<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl Drop for PsosRun<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl Host {
+    /// Sets the most Perform Script on Server runs at once
+    /// (`general.maxPSOS`; 0 refuses them all).
+    pub fn set_max_psos(&self, n: usize) {
+        self.psos_cap
+            .store(n.saturating_add(1), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// At start (ADM-01): files not in `last_open` (when given), and
+    /// files [`Host::admits`] refuses, start closed.
+    pub fn start_states(&self, last_open: Option<&[String]>) {
+        for f in &self.files {
+            if f.state() == FileState::Closed {
+                continue;
+            }
+            let not_last = last_open.is_some_and(|l| !l.contains(&f.name));
+            if not_last {
+                crate::logs::event(
+                    crate::logs::INFO,
+                    0,
+                    &format!(
+                        "Database \"{}\" not opened: it was not open when the server last ran.",
+                        f.name
+                    ),
+                );
+            }
+            if (not_last || !self.admits(f))
+                && let Ok(mut s) = f.state.lock()
+            {
+                *s = FileState::Closed;
+            }
+        }
+    }
+
+    /// The names of the open and paused files.
+    pub fn open_names(&self) -> Vec<String> {
+        self.files
+            .iter()
+            .filter(|f| f.state() != FileState::Closed)
+            .map(|f| f.name.clone())
+            .collect()
+    }
+
+    /// False when `security.requireSecureDB` is on and `f` has a full
+    /// access account without a password (logged).
+    pub fn admits(&self, f: &Hosted) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !self.require_password.load(Relaxed) {
+            return true;
+        }
+        let ok = f
+            .store
+            .lock()
+            .is_ok_and(|st| password_protected(&st.security));
+        if !ok {
+            crate::logs::event(
+                crate::logs::WARNING,
+                0,
+                &format!(
+                    "Database \"{}\" not opened: a full access account has no password (password-protected databases only).",
+                    f.name
+                ),
+            );
+        }
+        ok
+    }
+
+    /// Opens `f` (an administrator's open, HOST-01); a file
+    /// [`Host::admits`] refuses is closed again.
+    pub fn open_file(&self, f: &Hosted) -> Option<FileState> {
+        let s = f.act(Action::Open)?;
+        if self.admits(f) {
+            Some(s)
+        } else {
+            f.act(Action::Close);
+            None
+        }
+    }
+
+    /// Counts a new Perform Script on Server run; `None` when the limit
+    /// is reached.
+    pub fn start_psos(&self) -> Option<PsosRun<'_>> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let cap = self.psos_cap.load(SeqCst);
+        self.psos_running
+            .try_update(SeqCst, SeqCst, |n| (cap == 0 || n + 1 < cap).then_some(n + 1))
+            .ok()?;
+        Some(PsosRun(&self.psos_running))
+    }
+
     /// Opens every `.fmp12` file of `dir` (B-9). A file that does not
     /// open is logged and skipped.
     pub fn open_dir(dir: &Path, seed: impl Fn() -> u64) -> io::Result<Host> {
