@@ -6,7 +6,7 @@ use std::sync::Arc;
 use basecraft_server::{Config, hosting, random_u64, serve, tls};
 
 const USAGE: &str = "usage: basecraft-server [--port N] [--bind IP] [--name NAME] [--databases DIR]                      [--tls-cert PEM --tls-key PEM | --tls-self-signed] [--https-port N] [--max-body-mb N]
-                       [--backups DIR] [--schedules FILE]
+                       [--backups DIR] [--schedules FILE] [--scripts-dir DIR]
                        [--allow-ip CIDR,...] [--deny-ip CIDR,...] [--max-clients N]
                        [--idle-minutes N] [--list-all-files] [--admin FILE]
        basecraft-server admin-password --user NAME --file FILE   (password read from standard input)
@@ -146,6 +146,7 @@ fn main() -> ExitCode {
 
     let mut backups: Option<PathBuf> = None;
     let mut schedules: Option<PathBuf> = None;
+    let mut scripts_dir: Option<PathBuf> = None;
     let mut access = basecraft_server::access::Access::default();
     let (mut max_clients, mut idle_minutes, mut list_all) = (0usize, 0u64, false);
 
@@ -216,6 +217,10 @@ fn main() -> ExitCode {
             },
             ("--schedules", Some(v)) => {
                 schedules = Some(v.into());
+                true
+            }
+            ("--scripts-dir", Some(v)) => {
+                scripts_dir = Some(v.into());
                 true
             }
             ("--tls-cert", Some(v)) => {
@@ -319,11 +324,9 @@ fn main() -> ExitCode {
     };
     let mut scheduler = None;
     if backups.is_some() || schedules.is_some() {
-        let s = Arc::new(basecraft_server::schedule::Scheduler::new(
-            host.clone(),
-            schedules,
-            backups,
-        ));
+        let mut s = basecraft_server::schedule::Scheduler::new(host.clone(), schedules, backups);
+        s.scripts_dir = scripts_dir;
+        let s = Arc::new(s);
         s.spawn();
         s.console();
         scheduler = Some(s);
