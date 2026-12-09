@@ -477,6 +477,8 @@ pub fn handle(cfg: &Config, req: &Req, local: bool) -> Reply {
             None => bad("enabled must be true or false"),
         },
         ("POST", ["server", "backup"]) => backup(cfg, &body),
+        ("DELETE", ["server", "backup"]) => ok(json!({"cancelled": cfg.host.cancel_backup()})),
+        ("POST", ["server", "verify"]) => verify_now(cfg, &body),
         ("GET", ["databases"]) => databases(cfg, role),
         ("PATCH", ["databases"]) => {
             let mut out = Vec::new();
@@ -575,29 +577,73 @@ fn change(cfg: &Config, section: &str, body: &Json) -> Reply {
     }
 }
 
-/// `POST /server/backup` (basecraft-server's own, for `fmsadmin backup`;
-/// not in FileMaker Server's Admin API): an on-demand backup into the
-/// default backup folder of every hosted file, or of `databases`, with
-/// `keep`, `clone` and `verify`.
-fn backup(cfg: &Config, b: &Json) -> Reply {
-    let Some(s) = &cfg.scheduler else {
-        return conflict("No backup folder: start with --backups DIR");
-    };
+/// The hosted files named in `databases` (all when none), or the
+/// 802 reply for the first one not hosted.
+fn named(cfg: &Config, b: &Json) -> Result<Vec<String>, Reply> {
     let only: Vec<String> = b["databases"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|v| v.as_str().map(str::to_string))
         .collect();
-    if let Some(n) = only.iter().find(|n| cfg.host.by_name(n).is_none()) {
-        return reply_text(404, NO_FILE, &format!("Database not found: {n}"), json!({}));
+    match only.iter().find(|n| cfg.host.by_name(n).is_none()) {
+        Some(n) => Err(reply_text(
+            404,
+            NO_FILE,
+            &format!("Database not found: {n}"),
+            json!({}),
+        )),
+        None => Ok(only),
+    }
+}
+
+/// `POST /server/verify` (basecraft-server's own, for `fmsadmin verify`):
+/// the consistency check of every open or paused file, or of
+/// `databases`, each read under its store lock while it stays open.
+fn verify_now(cfg: &Config, b: &Json) -> Reply {
+    let only = match named(cfg, b) {
+        Ok(o) => o,
+        Err(r) => return r,
+    };
+    let checked: Vec<String> = cfg
+        .host
+        .files
+        .iter()
+        .filter(|f| f.state() != FileState::Closed && !removed(f))
+        .filter(|f| {
+            only.is_empty()
+                || only
+                    .iter()
+                    .any(|o| cfg.host.by_name(o).is_some_and(|h| h.id == f.id))
+        })
+        .map(|f| f.name.clone())
+        .collect();
+    let failed = crate::schedule::verify_files(&cfg.host, &only);
+    ok(json!({"databases": checked, "failed": failed}))
+}
+
+/// `POST /server/backup` (basecraft-server's own, for `fmsadmin backup`;
+/// not in FileMaker Server's Admin API): an on-demand backup of every
+/// hosted file, or of `databases`, with `keep`, `clone` and `verify`,
+/// into the default backup folder or `folder` (an absolute path).
+fn backup(cfg: &Config, b: &Json) -> Reply {
+    let Some(s) = &cfg.scheduler else {
+        return conflict("No backup folder: start with --backups DIR");
+    };
+    let only = match named(cfg, b) {
+        Ok(o) => o,
+        Err(r) => return r,
+    };
+    let to = b["folder"].as_str().filter(|f| !f.trim().is_empty()).map(Path::new);
+    if to.is_some_and(|t| !t.is_absolute()) {
+        return bad("folder must be an absolute path");
     }
     let opts = crate::backup::Options {
         keep: b["keep"].as_u64().unwrap_or(0) as usize,
         verify: b["verify"].as_bool().unwrap_or(false),
         clone: b["clone"].as_bool().unwrap_or(false),
     };
-    match s.backup_now(&only, opts) {
+    match s.backup_now(&only, opts, to) {
         Ok(r) => ok(json!({
             "folder": r.dir.display().to_string(),
             "databases": r.files,

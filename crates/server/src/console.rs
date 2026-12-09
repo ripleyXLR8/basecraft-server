@@ -76,7 +76,7 @@ pub fn command(cfg: &Arc<Config>, line: &str) -> String {
                 // On its own thread, so `cancel` can be typed meanwhile.
                 let s = s.clone();
                 std::thread::spawn(move || {
-                    match s.backup_now(&[], crate::backup::Options::default()) {
+                    match s.backup_now(&[], crate::backup::Options::default(), None) {
                         Ok(r) => event(
                             "Information",
                             0,

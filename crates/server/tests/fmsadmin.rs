@@ -158,3 +158,134 @@ fn fmsadmin_commands_settings_and_logs() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&logs_dir);
 }
+
+/// ADM-02: send, verify, remove, backup elsewhere, cancel, schedule
+/// switches, plug-ins and certificates.
+#[test]
+fn fmsadmin_more_commands() {
+    let (dir, _) = common::build("adm02b");
+    // A second file, to remove.
+    ok(std::fs::copy(dir.join("Test.fmp12"), dir.join("Old.fmp12")));
+    let host = Arc::new(ok(Host::open_dir(&dir, basecraft_server::random_u64)));
+    let acct = dir.with_extension("admin.json");
+    // A test password made up here, never logged.
+    ok(Account::save(&acct, "admin", "adm02b test pass", 1000));
+    let sched = dir.with_extension("schedules.json");
+    ok(std::fs::write(
+        &sched,
+        r#"{"schedules": [{"name": "Hand", "at": "01:00", "backup": {"keep": 2}}]}"#,
+    ));
+    let certs = dir.with_extension("certs");
+    let mut c = Config::new("adm-host".into(), host.clone());
+    c.admin = Some(ok(Account::load(&acct)));
+    let s = Arc::new(Scheduler::new(
+        host,
+        Some(sched.clone()),
+        Some(dir.with_extension("backups")),
+    ));
+    s.reload();
+    c.scheduler = Some(s);
+    c.certs = Some(ok(basecraft_server::certs::Certs::open(
+        Some(certs.clone()),
+        vec!["localhost".into()],
+    )));
+    let config = Arc::new(c);
+    let l = ok(TcpListener::bind("127.0.0.1:0"));
+    let port = ok(l.local_addr()).port();
+    let (cert, _) = ok(tls::self_signed(vec!["localhost".into()]));
+    let c2 = config.clone();
+    std::thread::spawn(move || http::serve(l, Arc::new(cert), c2));
+    let base = Opts {
+        user: Some("admin".into()),
+        password: Some("adm02b test pass".into()),
+        port: Some(port),
+        ..Opts::default()
+    };
+    let run_with = |o: &Opts, cmd: &str| {
+        let mut out = String::new();
+        fmsadmin::run(o, &words(cmd), &mut out).map(|()| out)
+    };
+    let run = |cmd: &str| run_with(&base, cmd);
+
+    // Verify: each open file passes the consistency check.
+    let out = ok(run("verify"));
+    assert!(out.contains("Test.fmp12: consistency check passed"), "{out}");
+    assert!(out.contains("Old.fmp12: consistency check passed"), "{out}");
+    assert!(run("verify Missing").is_err_and(|e| e.starts_with("802")));
+
+    // Send: no client connected, so none is sent to; -c names one.
+    let msg = Opts {
+        message: Some("Back in five".into()),
+        ..Opts {
+            user: base.user.clone(),
+            password: base.password.clone(),
+            port: base.port,
+            ..Opts::default()
+        }
+    };
+    assert!(ok(run_with(&msg, "send")).contains("0 client(s)"));
+    assert!(run("send").is_err());
+    let one = Opts {
+        client: Some("42".into()),
+        message: msg.message.clone(),
+        user: base.user.clone(),
+        password: base.password.clone(),
+        port: base.port,
+        ..Opts::default()
+    };
+    assert!(run_with(&one, "send").is_err_and(|e| e.contains("no client 42")));
+
+    // Backup into another folder (-d), absolute paths only.
+    let elsewhere = std::path::absolute(dir.with_extension("elsewhere")).unwrap_or_default();
+    let d = Opts {
+        dest: Some(elsewhere.display().to_string()),
+        user: base.user.clone(),
+        password: base.password.clone(),
+        port: base.port,
+        ..Opts::default()
+    };
+    let out = ok(run_with(&d, "backup Test"));
+    assert!(out.contains("Backed up: Test.fmp12"), "{out}");
+    let runs: Vec<_> = ok(std::fs::read_dir(&elsewhere)).flatten().collect();
+    assert_eq!(runs.len(), 1);
+    assert!(runs[0].path().join("Test.fmp12").is_file());
+    let rel = Opts {
+        dest: Some("relative".into()),
+        ..Opts {
+            user: base.user.clone(),
+            password: base.password.clone(),
+            port: base.port,
+            ..Opts::default()
+        }
+    };
+    assert!(run_with(&rel, "backup").is_err_and(|e| e.contains("absolute")));
+    assert!(ok(run("cancel backup")).contains("No backup is running"));
+
+    // Remove: only a closed file; it moves to Removed_by_admin.
+    assert!(ok(run("remove Old")).contains("close it first"));
+    assert!(ok(run("close Old")).contains("CLOSED"));
+    assert!(ok(run("remove Old")).contains("Old.fmp12: removed"));
+    assert!(dir.join("Removed_by_admin").join("Old.fmp12").is_file());
+    assert!(!ok(run("list files")).contains("Old.fmp12"));
+
+    // Schedules: disable, enable, delete.
+    assert!(ok(run("disable schedule 1")).contains("disabled"));
+    assert!(ok(std::fs::read_to_string(&sched)).contains("\"enabled\": false"));
+    assert!(ok(run("enable schedule 1")).contains("enabled"));
+    assert!(ok(run("delete schedule 1")).contains("deleted"));
+    assert!(!ok(std::fs::read_to_string(&sched)).contains("Hand"));
+
+    // No server plug-ins.
+    assert_eq!(ok(run("list plugins")), "ID\tName\tEnabled\tVersion\n");
+    assert_eq!(ok(run("plugin list")), "ID\tName\tEnabled\tVersion\n");
+
+    // Certificates: the self-signed one, a signing request, delete.
+    let out = ok(run("certificate info"));
+    assert!(out.contains("Subject:"), "{out}");
+    let out = ok(run("certificate create /CN=adm02b.example.com"));
+    assert!(out.contains("BEGIN CERTIFICATE REQUEST"), "{out}");
+    assert!(run("certificate import missing.pem").is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&certs);
+    let _ = std::fs::remove_dir_all(&elsewhere);
+}

@@ -19,8 +19,16 @@ commands:
   list files|clients|schedules      hosted files, connected clients, schedules
   open|close|pause|resume [FILE...] all files, or those named (name or id)
   disconnect client [ID]            one client, or all of them
-  backup [FILE...]                  back up now into the default backup folder
-  run schedule ID                   run a schedule now
+  backup [FILE...] [-d FOLDER]      back up now (default backup folder, or FOLDER)
+  cancel backup                     stop the running backup
+  verify [FILE...]                  consistency check of open files
+  remove [FILE...]                  move closed files out of hosting
+  send -m MESSAGE [-c ID] [FILE...] message to clients (logged, not shown)
+  run|enable|disable|delete schedule ID
+  list plugins | plugin list        server plug-ins (none: not supported)
+  certificate create SUBJECT        signing request, e.g. /CN=host.example.com
+  certificate import CERT [--keyfile KEY] [--intermediateCA CHAIN]
+  certificate delete | certificate info
   get serverconfig                  the general settings
   set serverconfig NAME=VALUE...    change general settings
   start|stop|restart server         open or close every hosted file
@@ -34,6 +42,8 @@ options:
   -m MESSAGE    message for close and disconnect
   -t SECONDS    grace time for disconnect
   -k N          backups to keep;  -x  clone too;  --verify  check each copy
+  -d FOLDER     backup folder (absolute path)
+  -c ID         the client a message is for
   --port N      the server's HTTPS port (default 443, or from --config)
   --config FILE the server's settings file";
 
@@ -48,6 +58,10 @@ pub struct Opts {
     pub keep: u64,
     pub clone: bool,
     pub verify: bool,
+    pub dest: Option<String>,
+    pub client: Option<String>,
+    pub keyfile: Option<String>,
+    pub chain: Option<String>,
 }
 
 /// Splits options from the command words.
@@ -66,6 +80,10 @@ pub fn parse(args: &[String]) -> Result<(Opts, Vec<String>), String> {
             "--verify" => o.verify = true,
             "-m" | "--message" => o.message = Some(val()?),
             "-t" | "--gracetime" => o.grace = val()?.parse().map_err(|_| "-t needs seconds")?,
+            "-d" | "--dest" => o.dest = Some(val()?),
+            "-c" | "--client" => o.client = Some(val()?),
+            "--keyfile" => o.keyfile = Some(val()?),
+            "--intermediateCA" | "--intermediateca" => o.chain = Some(val()?),
             "-k" | "--keep" => o.keep = val()?.parse().map_err(|_| "-k needs a number")?,
             "--port" => o.port = Some(val()?.parse().map_err(|_| "--port needs a port")?),
             "--config" => {
@@ -82,7 +100,15 @@ pub fn parse(args: &[String]) -> Result<(Opts, Vec<String>), String> {
 /// Command words are case-insensitive (`LIST FILES`); file names and
 /// values keep their case.
 fn keyword(w: &str, at: usize) -> String {
-    const WORDS: [&str; 8] = [
+    const WORDS: [&str; 16] = [
+        "backup",
+        "plugins",
+        "plugin",
+        "list",
+        "create",
+        "import",
+        "delete",
+        "info",
         "files",
         "clients",
         "schedules",
@@ -428,6 +454,7 @@ fn command(api: &Api, o: &Opts, w: &[String], out: &mut String) -> Result<(), St
                 "keep": o.keep,
                 "clone": o.clone,
                 "verify": o.verify,
+                "folder": o.dest,
             });
             let r = api.call("POST", "/server/backup", Some(body))?;
             for f in r["databases"].as_array().into_iter().flatten() {
@@ -437,6 +464,127 @@ fn command(api: &Api, o: &Opts, w: &[String], out: &mut String) -> Result<(), St
             if r["failed"].as_array().is_some_and(|f| !f.is_empty()) {
                 return Err(format!("verification failed: {}", r["failed"]));
             }
+        }
+        ("cancel", "backup") => {
+            let r = api.call("DELETE", "/server/backup", None)?;
+            row(
+                out,
+                &[if r["cancelled"] == true {
+                    "Backup cancelled".into()
+                } else {
+                    "No backup is running".into()
+                }],
+            );
+        }
+        ("verify", _) => {
+            let names: Vec<String> = pick(api, &w[1..])?.iter().map(|d| s(&d["filename"])).collect();
+            let body = json!({"databases": if w.len() > 1 { names } else { vec![] }});
+            let r = api.call("POST", "/server/verify", Some(body))?;
+            let failed: Vec<String> = r["failed"].as_array().into_iter().flatten().map(s).collect();
+            for f in r["databases"].as_array().into_iter().flatten().map(s) {
+                let state = if failed.contains(&f) { "FAILED" } else { "passed" };
+                row(out, &[format!("{f}: consistency check {state}")]);
+            }
+            if !failed.is_empty() {
+                return Err(format!("consistency check failed: {}", failed.join(", ")));
+            }
+        }
+        ("remove", _) => {
+            let files = pick(api, &w[1..])?;
+            for d in files {
+                if s(&d["status"]) != "CLOSED" {
+                    row(out, &[format!("{}: close it first", s(&d["filename"]))]);
+                    continue;
+                }
+                api.call("DELETE", &format!("/databases/{}", s(&d["id"])), None)?;
+                row(out, &[format!("{}: removed", s(&d["filename"]))]);
+            }
+        }
+        ("send", _) => {
+            let text = o.message.as_deref().ok_or("send needs -m MESSAGE")?;
+            let clients = api.call("GET", "/clients", None)?;
+            let files: Vec<String> = match w.len() {
+                1 => vec![],
+                _ => pick(api, &w[1..])?.iter().map(|d| s(&d["filename"])).collect(),
+            };
+            let to: Vec<String> = clients["clients"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|c| o.client.as_ref().is_none_or(|id| s(&c["id"]) == *id))
+                .filter(|c| {
+                    files.is_empty()
+                        || c["guestFiles"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .any(|f| files.contains(&s(&f["filename"])))
+                })
+                .map(|c| s(&c["id"]))
+                .collect();
+            if let Some(id) = &o.client
+                && to.is_empty()
+            {
+                return Err(format!("no client {id}"));
+            }
+            for id in &to {
+                api.call(
+                    "POST",
+                    &format!("/clients/{}/message", pct(id)),
+                    Some(json!({"messageText": text})),
+                )?;
+            }
+            row(out, &[format!("Message sent to {} client(s)", to.len())]);
+        }
+        (verb @ ("enable" | "disable"), "schedule") if w.len() == 3 => {
+            let r = api.call(
+                "PATCH",
+                &format!("/schedules/{}", pct(&w[2])),
+                Some(json!({"enabled": verb == "enable"})),
+            )?;
+            row(
+                out,
+                &[format!("Schedule {} {verb}d", s(&r["schedule"]["name"]))],
+            );
+        }
+        ("delete", "schedule") if w.len() == 3 => {
+            api.call("DELETE", &format!("/schedules/{}", pct(&w[2])), None)?;
+            row(out, &[format!("Schedule {} deleted", w[2])]);
+        }
+        // basecraft-server runs no server plug-ins (HOST-05): an empty list.
+        ("list", "plugins") | ("plugin", "list") => {
+            row(out, &["ID", "Name", "Enabled", "Version"].map(String::from));
+        }
+        ("certificate", "create") if w.len() == 3 => {
+            let r = api.call(
+                "PATCH",
+                "/server/certificate/csr",
+                Some(json!({"subject": b64(w[2].as_bytes())})),
+            )?;
+            out.push_str(&s(&r["csr"]));
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+        }
+        ("certificate", "import") if w.len() == 3 => {
+            let read = |p: &str| std::fs::read_to_string(p).map_err(|e| format!("{p}: {e}"));
+            let mut body = json!({"certificate": read(&w[2])?});
+            if let Some(k) = &o.keyfile {
+                body["privateKey"] = json!(read(k)?);
+            }
+            if let Some(c) = &o.chain {
+                body["intermediateCertificates"] = json!(read(c)?);
+            }
+            let r = api.call("PATCH", "/server/certificate/import", Some(body))?;
+            show_certificate(&r["certificate"], out);
+        }
+        ("certificate", "delete") => {
+            api.call("DELETE", "/server/certificate/delete", None)?;
+            row(out, &["Certificate deleted; a self-signed one is presented".into()]);
+        }
+        ("certificate", "info") => {
+            let r = api.call("GET", "/server/certificate/info", None)?;
+            show_certificate(&r["certificate"], out);
         }
         ("run", "schedule") if w.len() == 3 => {
             let r = api.call(
@@ -527,6 +675,16 @@ fn command(api: &Api, o: &Opts, w: &[String], out: &mut String) -> Result<(), St
     Ok(())
 }
 
+fn show_certificate(c: &Json, out: &mut String) {
+    for (k, label) in [
+        ("subjectName", "Subject"),
+        ("issuerName", "Issuer"),
+        ("expirationDate", "Expires"),
+    ] {
+        row(out, &[format!("{label}: {}", s(&c[k]))]);
+    }
+}
+
 /// `Name = value` lines, with the `fmsadmin` names where there is one.
 fn show_config(r: &Json, out: &mut String) {
     for (k, v) in r.as_object().into_iter().flatten() {
@@ -555,6 +713,12 @@ mod tests {
             (Some("admin"), Some("pw"), true)
         );
         assert_eq!(w, ["list", "files", "close", "My File"]);
+        let a: Vec<String> = ["PLUGIN", "LIST", "-d", "/b", "-c", "7"]
+            .map(String::from)
+            .into();
+        let (o, w) = parse(&a).unwrap_or_default();
+        assert_eq!((o.dest.as_deref(), o.client.as_deref()), (Some("/b"), Some("7")));
+        assert_eq!(w, ["plugin", "list"]);
         assert!(parse(&["-q".to_string()]).is_err());
         assert!(parse(&["-t".to_string(), "x".to_string()]).is_err());
     }

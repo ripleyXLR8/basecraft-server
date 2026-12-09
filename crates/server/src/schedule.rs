@@ -595,15 +595,15 @@ impl Scheduler {
     }
 
     /// An on-demand backup of every hosted file, kept (FileMaker Server's
-    /// Back Up Now).
+    /// Back Up Now), into `to` or the default backup folder.
     pub fn backup_now(
         &self,
         only: &[String],
         opts: backup::Options,
+        to: Option<&Path>,
     ) -> Result<backup::Report, String> {
-        let root = self
-            .backups
-            .as_deref()
+        let root = to
+            .or(self.backups.as_deref())
             .ok_or("no backup folder: start with --backups DIR")?;
         let _one = self.running.lock();
         let r = backup::hosted(&self.host, root, "Backup", only, opts)?;
