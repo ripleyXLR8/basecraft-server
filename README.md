@@ -71,6 +71,8 @@ basecraft-server fmsadmin --config settings.json -u admin backup -k 7
 basecraft-server fmsadmin --config settings.json -u admin disconnect client 3 -m "Maintenance" -t 60
 ```
 
+Web admin console ([docs/admin/console.md](docs/admin/console.md)): with `--admin`, `https://host/admin-console` is a page for the server administrator, built on the Admin API: server status, files (open, close, pause, resume), clients (disconnect), schedules and backups (run now, enable, disable, new daily backup), and the settings.
+
 ## Progress
 
 | Measure | Count |

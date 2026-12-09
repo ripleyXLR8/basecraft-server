@@ -4,7 +4,8 @@
 //! upload folders of a file, and the upload itself. The FileMaker Data API
 //! (`/fmi/data/…`, dataapi.rs), the OData API (`/fmi/odata/…`,
 //! odata.rs) and the container URLs it hands out
-//! (`/Streaming_SSL/…`) are served here too. Request bodies above
+//! (`/Streaming_SSL/…`) are served here too, and so is the web admin
+//! console (`/admin-console`, web_console.rs). Request bodies above
 //! `Config::max_body` are refused with 413.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -177,6 +178,21 @@ fn connection(link: &Link, config: &Config) -> io::Result<()> {
             );
             return send(&mut w, &refuse(413), true);
         }
+        let local = link
+            .socket()
+            .peer_addr()
+            .is_ok_and(|a| a.ip().is_loopback());
+        if crate::web_console::wants(&req.path) {
+            discard(&mut r, len)?;
+            eprintln!("https {} {}", req.method, dataapi::loggable(&req.path));
+            let secure = link.is_tls() || local;
+            send(
+                &mut w,
+                &crate::web_console::page(&req.method, &req.path, secure),
+                false,
+            )?;
+            continue;
+        }
         if req.path.starts_with("/fmi/") || req.path.starts_with("/Streaming") {
             if req
                 .header("Expect")
@@ -197,10 +213,6 @@ fn connection(link: &Link, config: &Config) -> io::Result<()> {
             let reply = if req.path.starts_with("/fmi/odata/") {
                 crate::odata::handle(config, &dreq)
             } else if req.path.starts_with("/fmi/admin/") {
-                let local = link
-                    .socket()
-                    .peer_addr()
-                    .is_ok_and(|a| a.ip().is_loopback());
                 crate::admin::handle(config, &dreq, local)
             } else if req.path.starts_with("/fmi/") {
                 dataapi::handle(config, &dreq)
