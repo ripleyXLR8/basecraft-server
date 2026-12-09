@@ -12,6 +12,7 @@ use std::time::Instant;
 use calc::Value;
 use engine::Database;
 use fmp12::schema::DataType;
+use fmp12::schema_edit::{Editor, FieldSpec};
 use script::Window;
 use serde_json::{Map, Value as Json, json};
 
@@ -28,6 +29,7 @@ const FIELD_MISSING: u32 = 102;
 const SCRIPT_MISSING: u32 = 104;
 const TABLE_MISSING: u32 = 106;
 const RECORD_DENIED: u32 = 200;
+const RECORD_IN_USE: u32 = 301;
 const BAD_LOGIN: u32 = 212;
 const NO_FILE: u32 = 802;
 const BAD_PARAMETER: u32 = 960;
@@ -65,7 +67,7 @@ fn error(code: u32) -> Reply {
         BAD_LOGIN => 401,
         NO_PRIVILEGE | RECORD_DENIED | 201 => 403,
         UNSUPPORTED | RECORD_MISSING | SCRIPT_MISSING | TABLE_MISSING | NO_FILE => 404,
-        FIELD_MISSING | BAD_PARAMETER | 500..=509 => 400,
+        FIELD_MISSING | BAD_PARAMETER | 500..=511 => 400,
         301 => 409,
         _ => 500,
     };
@@ -104,13 +106,16 @@ pub fn handle(cfg: &Config, req: &Req) -> Reply {
         Err(c) => return error(c),
     };
     let root = format!("{base}/{}", db.replace(' ', "%20"));
-    let pairs = query.split('&').filter(|p| !p.is_empty()).filter_map(|p| {
-        let (k, v) = p.split_once('=').unwrap_or((p, ""));
-        Some((
-            dataapi::percent_decode(k, false)?,
-            dataapi::percent_decode(v, false)?,
-        ))
-    });
+    let pairs = query_pairs(query);
+    // `$format=json`, or a client that accepts JSON and not XML.
+    let json_wanted = pairs
+        .iter()
+        .find(|(k, _)| k == "$format")
+        .map(|(_, v)| v.to_ascii_lowercase().starts_with("json") || v.contains("/json"))
+        .unwrap_or_else(|| {
+            req.header("Accept")
+                .is_some_and(|a| a.contains("json") && !a.contains("xml"))
+        });
     let opts = match Opts::parse(pairs) {
         Ok(o) => o,
         Err(c) => return error(c),
@@ -119,11 +124,17 @@ pub fn handle(cfg: &Config, req: &Req) -> Reply {
         ("GET", []) => dataapi::run(cfg, &s, |db, _| Ok(service(db, &root))),
         ("GET", ["$metadata"]) => {
             let ns = dataapi::stem(db).to_string();
-            dataapi::run(cfg, &s, |d, _| Ok(metadata(d, &ns)))
+            match json_wanted {
+                true => dataapi::run(cfg, &s, |d, _| Ok(ok_json(200, metadata_json(d, &ns)))),
+                false => dataapi::run(cfg, &s, |d, _| Ok(metadata(d, &ns))),
+            }
         }
         ("POST", ["$batch"]) => Ok(batch(cfg, req, path)),
         ("POST", [name]) if name.starts_with("Script.") => {
             run_script(cfg, &s, &name["Script.".len()..], req.body)
+        }
+        (m, [kind @ ("FileMaker_Tables" | "FileMaker_Indexes"), more @ ..]) => {
+            schema(cfg, &s, m, kind, more, req.body)
         }
         (_, [set, more @ ..]) => {
             let dir = cfg.host.by_name(&s.file).and_then(|f| {
@@ -143,6 +154,21 @@ pub fn handle(cfg: &Config, req: &Req) -> Reply {
         _ => Err(UNSUPPORTED),
     };
     r.unwrap_or_else(error)
+}
+
+/// A query string's options, decoded.
+fn query_pairs(query: &str) -> Vec<(String, String)> {
+    query
+        .split('&')
+        .filter(|p| !p.is_empty())
+        .filter_map(|p| {
+            let (k, v) = p.split_once('=').unwrap_or((p, ""));
+            Some((
+                dataapi::percent_decode(k, false)?,
+                dataapi::percent_decode(v, false)?,
+            ))
+        })
+        .collect()
 }
 
 /// The session of a request: Basic credentials of an account of `db`
@@ -304,8 +330,21 @@ fn service(db: &Database, root: &str) -> Reply {
     )
 }
 
+/// The entity container's name: the namespace, unless an entity set
+/// has that name (Contacts.fmp12 with a Contacts occurrence), where JSON
+/// would put both under one key; then `_Container` is added until free.
+fn container_name(db: &Database, ns: &str) -> String {
+    let names: Vec<String> = sets(db).into_iter().map(|s| s.name).collect();
+    let mut c = ns.to_string();
+    while names.contains(&c) {
+        c.push_str("_Container");
+    }
+    c
+}
+
 /// `GET /{db}/$metadata`: the CSDL of every entity set.
 fn metadata(db: &Database, ns: &str) -> Reply {
+    let cname = xml(&container_name(db, ns));
     let ns = xml(ns);
     let mut types = String::new();
     let mut container = String::new();
@@ -357,9 +396,56 @@ fn metadata(db: &Database, ns: &str) -> Reply {
         container.push_str("</EntitySet>");
     }
     let doc = format!(
-        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<edmx:Edmx Version=\"4.0\" xmlns:edmx=\"http://docs.oasis-open.org/odata/ns/edmx\"><edmx:DataServices><Schema Namespace=\"{ns}\" xmlns=\"http://docs.oasis-open.org/odata/ns/edm\">{types}<EntityContainer Name=\"{ns}\">{container}</EntityContainer></Schema></edmx:DataServices></edmx:Edmx>"
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<edmx:Edmx Version=\"4.0\" xmlns:edmx=\"http://docs.oasis-open.org/odata/ns/edmx\"><edmx:DataServices><Schema Namespace=\"{ns}\" xmlns=\"http://docs.oasis-open.org/odata/ns/edm\">{types}<EntityContainer Name=\"{cname}\">{container}</EntityContainer></Schema></edmx:DataServices></edmx:Edmx>"
     );
     body(200, "application/xml; charset=utf-8", doc.into_bytes())
+}
+
+/// `GET /{db}/$metadata?$format=json`: the same model in CSDL JSON
+/// (OData 4.01 CSDL JSON format).
+fn metadata_json(db: &Database, ns: &str) -> Json {
+    let mut schema = Map::new();
+    let mut container = Map::new();
+    container.insert("$Kind".into(), json!("EntityContainer"));
+    let q = |n: &str| format!("{ns}.{n}");
+    for s in sets(db) {
+        let Some(t) = db.table(s.table) else { continue };
+        let key = key_field(db, s.table);
+        let key_name = t.field(key).map_or("ROWID".to_string(), |f| f.name.clone());
+        let mut ty = Map::new();
+        ty.insert("$Kind".into(), json!("EntityType"));
+        ty.insert("$Key".into(), json!([key_name]));
+        for f in &t.fields {
+            let mut p = json!({"$Type": edm(f.data_type)});
+            if f.id == key {
+                p["$Nullable"] = json!(false);
+            }
+            ty.insert(f.name.clone(), p);
+        }
+        let mut rowid = json!({"$Type": "Edm.Decimal"});
+        if key == ROWID {
+            rowid["$Nullable"] = json!(false);
+        }
+        ty.insert("ROWID".into(), rowid);
+        ty.insert("ROWMODID".into(), json!({"$Type": "Edm.Decimal"}));
+        let mut bindings = Map::new();
+        for n in navigation(db, s.to) {
+            ty.insert(
+                n.name.clone(),
+                json!({"$Kind": "NavigationProperty", "$Type": q(&n.name), "$Collection": true}),
+            );
+            bindings.insert(n.name.clone(), json!(n.name));
+        }
+        schema.insert(s.name.clone(), Json::Object(ty));
+        let mut set = json!({"$Collection": true, "$Type": q(&s.name)});
+        if !bindings.is_empty() {
+            set["$NavigationPropertyBinding"] = Json::Object(bindings);
+        }
+        container.insert(s.name.clone(), set);
+    }
+    let cname = container_name(db, ns);
+    schema.insert(cname.clone(), Json::Object(container));
+    json!({"$Version": "4.01", "$EntityContainer": q(&cname), ns: Json::Object(schema)})
 }
 
 /// A value as `$filter` compares it.
@@ -541,7 +627,67 @@ enum Expr {
     Not(Box<Expr>),
     Bin(Op, Box<Expr>, Box<Expr>),
     Call(String, Vec<Expr>),
+    /// `nav/any(x: …)` (`all` false) or `nav/all(x: …)` over the related
+    /// records of navigation property `to`; the body's fields are the
+    /// related table's. `nav/any()` without a body: any related record.
+    Lambda {
+        all: bool,
+        to: u32,
+        body: Option<Box<Expr>>,
+    },
 }
+
+/// A record as `$filter` reads it: its values and, for `any` and `all`,
+/// its related records.
+trait Row {
+    fn get(&self, f: u32) -> Lit;
+    fn related(&self, to: u32) -> Vec<Box<dyn Row + '_>>;
+}
+
+/// A row without related records (tests).
+impl<F: Fn(u32) -> Lit> Row for F {
+    fn get(&self, f: u32) -> Lit {
+        self(f)
+    }
+    fn related(&self, _: u32) -> Vec<Box<dyn Row + '_>> {
+        Vec::new()
+    }
+}
+
+/// Record `r` of occurrence `to`.
+struct Rec<'a> {
+    db: &'a Database,
+    table: u32,
+    to: u32,
+    r: usize,
+}
+
+impl Row for Rec<'_> {
+    fn get(&self, f: u32) -> Lit {
+        Lit::of(&prop(self.db, self.table, self.r, f))
+    }
+    fn related(&self, to: u32) -> Vec<Box<dyn Row + '_>> {
+        let Some(t) = self.db.table_of(to).map(|t| t.id) else {
+            return Vec::new();
+        };
+        self.db
+            .related(self.to, self.r, to)
+            .into_iter()
+            .map(|r| {
+                Box::new(Rec {
+                    db: self.db,
+                    table: t,
+                    to,
+                    r,
+                }) as Box<dyn Row + '_>
+            })
+            .collect()
+    }
+}
+
+/// Resolves a navigation property and, given, a field of its table:
+/// (occurrence, field).
+type NavFn<'a> = &'a dyn Fn(&str, Option<&str>) -> R<(u32, u32)>;
 
 const FUNCTIONS: [&str; 7] = [
     "contains",
@@ -586,6 +732,9 @@ struct Parser<'a> {
     at: usize,
     depth: usize,
     field: &'a dyn Fn(&str) -> R<u32>,
+    nav: NavFn<'a>,
+    /// Inside a lambda: its variable and navigation property.
+    var: Option<(String, String)>,
 }
 
 impl Parser<'_> {
@@ -651,6 +800,65 @@ impl Parser<'_> {
         Ok(Expr::Bin(op, Box::new(left), Box::new(self.primary()?)))
     }
 
+    /// A property: a field of the entity, or inside a lambda `x/Field`, a
+    /// field of the related record (fields of the entity are refused
+    /// there).
+    fn property(&self, name: &str) -> R<Expr> {
+        match &self.var {
+            None => Ok(Expr::Prop((self.field)(name)?)),
+            Some((v, nav)) => {
+                let f = name
+                    .strip_prefix(v.as_str())
+                    .and_then(|r| r.strip_prefix('/'))
+                    .ok_or(BAD_PARAMETER)?;
+                Ok(Expr::Prop((self.nav)(nav, Some(f))?.1))
+            }
+        }
+    }
+
+    /// `nav/any(x: body)`, `nav/all(x: body)`, `nav/any()`; the opening
+    /// parenthesis is next. Lambdas do not nest.
+    fn lambda(&mut self, nav: &str, all: bool) -> R<Expr> {
+        if self.var.is_some() {
+            return Err(BAD_PARAMETER);
+        }
+        let (to, _) = (self.nav)(nav, None)?;
+        self.at += 1;
+        if self.toks.get(self.at) == Some(&Tok::Close) && !all {
+            self.at += 1;
+            return Ok(Expr::Lambda {
+                all,
+                to,
+                body: None,
+            });
+        }
+        // `x:` alone, or glued to the start of the body (`x:x/Item`).
+        let Some(Tok::Word(w)) = self.toks.get(self.at).cloned() else {
+            return Err(BAD_PARAMETER);
+        };
+        let (v, rest) = w.split_once(':').ok_or(BAD_PARAMETER)?;
+        if v.is_empty() || !v.chars().all(|c| c.is_alphanumeric() || c == '_') {
+            return Err(BAD_PARAMETER);
+        }
+        if rest.is_empty() {
+            self.at += 1;
+        } else {
+            self.toks[self.at] = Tok::Word(rest.to_string());
+        }
+        self.var = Some((v.to_string(), nav.to_string()));
+        let body = self.or();
+        self.var = None;
+        let body = body?;
+        match self.next() {
+            Some(Tok::Close) => Ok(Expr::Lambda {
+                all,
+                to,
+                body: Some(Box::new(body)),
+            }),
+            _ => Err(BAD_PARAMETER),
+        }
+    }
+
     fn primary(&mut self) -> R<Expr> {
         match self.next().ok_or(BAD_PARAMETER)? {
             Tok::Open => {
@@ -661,8 +869,11 @@ impl Parser<'_> {
                 }
             }
             Tok::Str(s) => Ok(Expr::Lit(Lit::Str(s))),
-            Tok::Name(n) => Ok(Expr::Prop((self.field)(&n)?)),
+            Tok::Name(n) => self.property(&n),
             Tok::Word(w) if self.toks.get(self.at) == Some(&Tok::Open) => {
+                if let Some((nav, op @ ("any" | "all"))) = w.rsplit_once('/') {
+                    return self.lambda(nav, op == "all");
+                }
                 let f = w.to_ascii_lowercase();
                 if !FUNCTIONS.contains(&f.as_str()) {
                     return Err(BAD_PARAMETER);
@@ -688,19 +899,26 @@ impl Parser<'_> {
             }
             Tok::Word(w) => match word_lit(&w) {
                 Some(l) => Ok(Expr::Lit(l)),
-                None => Ok(Expr::Prop((self.field)(&w)?)),
+                None => self.property(&w),
             },
             _ => Err(BAD_PARAMETER),
         }
     }
 }
 
+#[cfg(test)]
 fn parse_filter(s: &str, field: &dyn Fn(&str) -> R<u32>) -> R<Expr> {
+    parse_filter_nav(s, field, &|_, _| Err(BAD_PARAMETER))
+}
+
+fn parse_filter_nav(s: &str, field: &dyn Fn(&str) -> R<u32>, nav: NavFn) -> R<Expr> {
     let mut p = Parser {
         toks: tokens(s)?,
         at: 0,
         depth: 0,
         field,
+        nav,
+        var: None,
     };
     let e = p.or()?;
     if p.at != p.toks.len() {
@@ -709,16 +927,25 @@ fn parse_filter(s: &str, field: &dyn Fn(&str) -> R<u32>) -> R<Expr> {
     Ok(e)
 }
 
-fn eval(e: &Expr, get: &dyn Fn(u32) -> Lit) -> Lit {
-    let truth = |e: &Expr| eval(e, get) == Lit::Bool(true);
+fn eval(e: &Expr, row: &dyn Row) -> Lit {
+    let truth = |e: &Expr| eval(e, row) == Lit::Bool(true);
     match e {
         Expr::Lit(l) => l.clone(),
-        Expr::Prop(f) => get(*f),
+        Expr::Prop(f) => row.get(*f),
+        Expr::Lambda { all, to, body } => {
+            let rows = row.related(*to);
+            let holds = |x: &dyn Row| body.as_ref().is_none_or(|b| eval(b, x) == Lit::Bool(true));
+            Lit::Bool(if *all {
+                rows.iter().all(|x| holds(x.as_ref()))
+            } else {
+                rows.iter().any(|x| holds(x.as_ref()))
+            })
+        }
         Expr::Not(x) => Lit::Bool(!truth(x)),
         Expr::Bin(Op::And, a, b) => Lit::Bool(truth(a) && truth(b)),
         Expr::Bin(Op::Or, a, b) => Lit::Bool(truth(a) || truth(b)),
         Expr::Bin(op, a, b) => {
-            let (a, b) = (eval(a, get), eval(b, get));
+            let (a, b) = (eval(a, row), eval(b, row));
             let both_null = a == Lit::Null && b == Lit::Null;
             let c = compare(&a, &b);
             Lit::Bool(match op {
@@ -732,7 +959,7 @@ fn eval(e: &Expr, get: &dyn Fn(u32) -> Lit) -> Lit {
             })
         }
         Expr::Call(f, args) => {
-            let v: Vec<Option<String>> = args.iter().map(|a| eval(a, get).text()).collect();
+            let v: Vec<Option<String>> = args.iter().map(|a| eval(a, row).text()).collect();
             let (a, b) = (v.first().cloned().flatten(), v.get(1).cloned().flatten());
             match (f.as_str(), a, b) {
                 ("contains", Some(a), Some(b)) => Lit::Bool(a.contains(&b)),
@@ -909,25 +1136,94 @@ fn from_iso(v: &Json, dt: DataType) -> Json {
     out.map_or_else(|| v.clone(), Json::String)
 }
 
+/// The file name a container gets from data sent without one: the
+/// field's name and an extension from the content type, else from the
+/// first octets (public Claris documentation: the server infers the type
+/// of base64 data from its first bytes).
+fn file_name(field: &str, content_type: Option<&str>, data: &[u8]) -> String {
+    let by_type = content_type.and_then(|t| {
+        let t = t.split(';').next()?.trim().to_ascii_lowercase();
+        Some(match t.as_str() {
+            "image/png" => "png",
+            "image/jpeg" | "image/jpg" => "jpg",
+            "image/gif" => "gif",
+            "image/tiff" => "tif",
+            "image/bmp" => "bmp",
+            "application/pdf" => "pdf",
+            "text/plain" => "txt",
+            _ => return None,
+        })
+    });
+    let sniffed = || {
+        let magic: [(&[u8], &str); 6] = [
+            (&[0x89, b'P', b'N', b'G'], "png"),
+            (&[0xFF, 0xD8, 0xFF], "jpg"),
+            (b"GIF8", "gif"),
+            (b"%PDF", "pdf"),
+            (b"II*\0", "tif"),
+            (b"BM", "bmp"),
+        ];
+        magic
+            .iter()
+            .find(|(m, _)| data.starts_with(m))
+            .map_or("bin", |(_, e)| e)
+    };
+    let ext = by_type.unwrap_or_else(sniffed);
+    format!("{}.{ext}", dataapi::safe_name(field))
+}
+
 /// Writes a request body's properties into record `r`, then validates it.
+/// A container takes base64 data, with `{field}@com.filemaker.odata.Filename`
+/// and `…ContentType` (public Claris documentation), or `null` to empty it.
+/// `Name[2]` writes a repetition (not of a container).
 fn write(db: &mut Database, set: &Set, r: usize, body: &Json) -> R<()> {
     let Json::Object(m) = body else {
         return Err(BAD_PARAMETER);
     };
     let mut values = Vec::new();
+    let mut files = Vec::new();
     for (k, v) in m.iter().filter(|(k, _)| !k.contains('@')) {
-        let f = field_id(db, set.table, k)?;
+        let (name, rep) = match k.strip_suffix(']').and_then(|x| x.rsplit_once('[')) {
+            Some((n, i)) => (n, i.trim().parse::<u32>().map_err(|_| BAD_PARAMETER)?),
+            None => (k.as_str(), 1),
+        };
+        let f = field_id(db, set.table, name)?;
         let dt = data_type(db, set.table, f);
-        // The record id and containers are not written this way.
-        if f == ROWID || f == ROWMODID || dt == DataType::Container {
+        // The record id is not written.
+        if f == ROWID || f == ROWMODID || rep == 0 {
             return Err(BAD_PARAMETER);
         }
+        if dt == DataType::Container {
+            if rep != 1 {
+                return Err(BAD_PARAMETER);
+            }
+            match v {
+                Json::Null => values.push((engine::rep_key(f, 1), String::new())),
+                Json::String(b64) => {
+                    let data = dataapi::base64_decode(b64.trim()).ok_or(BAD_PARAMETER)?;
+                    let ann = |a: &str| m.get(&format!("{k}@com.filemaker.odata.{a}"));
+                    let file = match ann("Filename").and_then(Json::as_str) {
+                        Some(n) if !n.trim().is_empty() => dataapi::safe_name(n),
+                        _ => file_name(name, ann("ContentType").and_then(Json::as_str), &data),
+                    };
+                    files.push((f, file, data));
+                }
+                _ => return Err(BAD_PARAMETER),
+            }
+            continue;
+        }
         let s = dataapi::stored(db, set.table, f, &from_iso(v, dt), 0);
-        values.push((engine::rep_key(f, 1), s));
+        values.push((engine::rep_key(f, rep), s));
     }
     db.set_values(set.table, r, &values);
     if let Some(c) = db.last_denied() {
         return Err(c);
+    }
+    for (f, name, data) in files {
+        db.insert_file(set.table, r, f, 1, &name, data);
+        if let Some(c) = db.last_denied() {
+            return Err(c);
+        }
     }
     match db.validate(set.table, r).first() {
         Some(bad) => Err(bad.rule.code()),
@@ -1000,8 +1296,7 @@ impl Call<'_> {
         o: &Opts,
     ) -> R<(Vec<Json>, usize)> {
         if let Some(f) = &o.filter {
-            let e = parse_filter(f, &|n| field_id(db, set.table, n))?;
-            rows.retain(|&r| eval(&e, &|f| Lit::of(&prop(db, set.table, r, f))) == Lit::Bool(true));
+            filter(db, set, &mut rows, f)?;
         }
         let count = rows.len();
         sort(db, set, &mut rows, &o.orderby)?;
@@ -1043,6 +1338,22 @@ impl Call<'_> {
         Ok(reply)
     }
 
+    /// Containers set to external storage get their files next to the
+    /// hosted file, as Data API uploads do.
+    fn externals(&self, db: &Database) -> R<()> {
+        if let Some(dir) = &self.dir {
+            db.write_external_containers(dir).map_err(|e| {
+                eprintln!("odata: external container not written: {e}");
+                UNSUPPORTED
+            })?;
+        }
+        Ok(())
+    }
+
+    fn no_content() -> Reply {
+        body(204, "text/plain", Vec::new())
+    }
+
     fn request_body(&self) -> R<Json> {
         serde_json::from_slice::<Json>(self.req.body)
             .ok()
@@ -1075,7 +1386,49 @@ impl Call<'_> {
                     let r = r.ok_or(RECORD_DENIED)?;
                     write(db, &set, r, &b)?;
                     db.commit_record(set.table, r);
+                    self.externals(db)?;
                     self.entity_reply(201, db, &set, r)
+                }
+                // Updates and deletions by `$filter` (public Claris
+                // documentation); without one, 400.
+                ("PATCH", []) => {
+                    let f = self.opts.filter.as_deref().ok_or(BAD_PARAMETER)?;
+                    let b = self.request_body()?;
+                    let mut rows = all();
+                    filter(db, &set, &mut rows, f)?;
+                    for r in rows {
+                        write(db, &set, r, &b)?;
+                        db.commit_record(set.table, r);
+                    }
+                    self.externals(db)?;
+                    Ok(Self::no_content())
+                }
+                ("DELETE", []) => {
+                    let f = self.opts.filter.as_deref().ok_or(BAD_PARAMETER)?;
+                    let mut rows = all();
+                    filter(db, &set, &mut rows, f)?;
+                    // By record id: indexes move as records go.
+                    let ids: Vec<u32> = rows
+                        .iter()
+                        .filter_map(|&r| Some(db.table(set.table)?.records.get(r)?.id))
+                        .collect();
+                    for id in ids {
+                        let Some(r) = db
+                            .table(set.table)
+                            .and_then(|t| t.records.iter().position(|x| x.id == id))
+                        else {
+                            // Deleted with a related record already.
+                            continue;
+                        };
+                        let gone = db.delete_record(set.table, r);
+                        if let Some(c) = db.last_denied() {
+                            return Err(c);
+                        }
+                        if gone.is_empty() {
+                            return Err(RECORD_DENIED);
+                        }
+                    }
+                    Ok(Self::no_content())
                 }
                 _ => Err(UNSUPPORTED),
             };
@@ -1088,6 +1441,7 @@ impl Call<'_> {
                 let b = self.request_body()?;
                 write(db, &set, r, &b)?;
                 db.commit_record(set.table, r);
+                self.externals(db)?;
                 let wants = self
                     .req
                     .header("Prefer")
@@ -1095,8 +1449,33 @@ impl Call<'_> {
                 if wants {
                     self.entity_reply(200, db, &set, r)
                 } else {
-                    Ok(body(204, "text/plain", Vec::new()))
+                    Ok(Self::no_content())
                 }
+            }
+            // A container's file as the body (public Claris
+            // documentation): its type in `Content-Type`, its name in
+            // `Content-Disposition`.
+            ("PATCH" | "PUT", [field] | [field, "$value"]) => {
+                let f = field_id(db, set.table, field)?;
+                if data_type(db, set.table, f) != DataType::Container {
+                    return Err(BAD_PARAMETER);
+                }
+                let given = self.req.header("Content-Disposition").and_then(|d| {
+                    let n = d
+                        .split(';')
+                        .find_map(|p| p.trim().strip_prefix("filename="))?;
+                    Some(dataapi::safe_name(n.trim().trim_matches('"')))
+                });
+                let name = given.filter(|n| !n.is_empty()).unwrap_or_else(|| {
+                    file_name(field, self.req.header("Content-Type"), self.req.body)
+                });
+                db.insert_file(set.table, r, f, 1, &name, self.req.body.to_vec());
+                if let Some(c) = db.last_denied() {
+                    return Err(c);
+                }
+                db.commit_record(set.table, r);
+                self.externals(db)?;
+                Ok(Self::no_content())
             }
             ("DELETE", []) => {
                 let gone = db.delete_record(set.table, r);
@@ -1106,7 +1485,7 @@ impl Call<'_> {
                 if gone.is_empty() {
                     return Err(RECORD_DENIED);
                 }
-                Ok(body(204, "text/plain", Vec::new()))
+                Ok(Self::no_content())
             }
             ("GET", [nav])
                 if navigation(db, set.to)
@@ -1140,6 +1519,32 @@ impl Call<'_> {
             _ => Err(UNSUPPORTED),
         }
     }
+}
+
+/// Keeps the rows of `set` for which `$filter` expression `f` is true.
+fn filter(db: &Database, set: &Set, rows: &mut Vec<usize>, f: &str) -> R<()> {
+    let nav = |name: &str, field: Option<&str>| -> R<(u32, u32)> {
+        let other = navigation(db, set.to)
+            .into_iter()
+            .find(|s| s.name.eq_ignore_ascii_case(name))
+            .ok_or(BAD_PARAMETER)?;
+        let f = match field {
+            Some(f) => field_id(db, other.table, f)?,
+            None => 0,
+        };
+        Ok((other.to, f))
+    };
+    let e = parse_filter_nav(f, &|n| field_id(db, set.table, n), &nav)?;
+    rows.retain(|&r| {
+        let row = Rec {
+            db,
+            table: set.table,
+            to: set.to,
+            r,
+        };
+        eval(&e, &row) == Lit::Bool(true)
+    });
+    Ok(())
 }
 
 /// `$orderby`: FileMaker's sort for fields; the record id alone sorts by
@@ -1239,6 +1644,251 @@ fn run_script(cfg: &Config, s: &Session, name: &str, req_body: &[u8]) -> R<Reply
     })
 }
 
+// ---- schema changes ----
+
+/// A field definition of `FileMaker_Tables` (public Claris
+/// documentation): `name`, `type` (`varchar(100)`, `int[4]`…),
+/// `primary`, `unique`, `nullable`, `global`, `default`.
+fn field_spec(j: &Json) -> R<FieldSpec> {
+    use fmp12::schema::AutoStamp;
+    let name = j["name"]
+        .as_str()
+        .filter(|n| !n.trim().is_empty())
+        .ok_or(BAD_PARAMETER)?;
+    let ty = j["type"].as_str().ok_or(BAD_PARAMETER)?.trim();
+    let (ty, reps) = match ty.strip_suffix(']').and_then(|t| t.rsplit_once('[')) {
+        Some((t, n)) => (
+            t.trim(),
+            n.trim()
+                .parse::<u16>()
+                .ok()
+                .filter(|n| *n >= 1)
+                .ok_or(BAD_PARAMETER)?,
+        ),
+        None => (ty, 1),
+    };
+    let (base, size) = match ty.strip_suffix(')').and_then(|t| t.split_once('(')) {
+        Some((t, n)) => (t.trim(), Some(n.trim())),
+        None => (ty, None),
+    };
+    let dt = match base.to_ascii_uppercase().as_str() {
+        "NUMERIC" | "DECIMAL" | "INT" | "INTEGER" => DataType::Number,
+        "DATE" => DataType::Date,
+        "TIME" => DataType::Time,
+        "TIMESTAMP" => DataType::Timestamp,
+        "VARCHAR" | "CHARACTER VARYING" => DataType::Text,
+        "BLOB" | "VARBINARY" | "LONGVARBINARY" | "BINARY VARYING" => DataType::Container,
+        _ => return Err(BAD_PARAMETER),
+    };
+    let mut spec = FieldSpec::new(name.trim(), dt);
+    spec.storage.repetitions = reps;
+    if dt == DataType::Text
+        && let Some(n) = size
+    {
+        // `varchar(n)`: at most n characters, as FileMaker's SQL does.
+        spec.validation.max_chars = Some(n.parse().map_err(|_| BAD_PARAMETER)?);
+    }
+    let flag = |k: &str| j[k].as_bool().unwrap_or(false);
+    if flag("primary") {
+        spec.validation.unique = true;
+        spec.validation.not_empty = true;
+    }
+    if flag("unique") {
+        spec.validation.unique = true;
+    }
+    if j["nullable"] == json!(false) {
+        spec.validation.not_empty = true;
+    }
+    spec.storage.global = flag("global");
+    if let Some(d) = j["default"].as_str() {
+        spec.auto_enter.stamp = Some(match d.trim().to_ascii_uppercase().as_str() {
+            "USER" | "USERNAME" | "CURRENT_USER" => AutoStamp::CreationAccountName,
+            "CURRENT_DATE" | "CURDATE" => AutoStamp::CreationDate,
+            "CURRENT_TIME" | "CURTIME" => AutoStamp::CreationTime,
+            "CURRENT_TIMESTAMP" | "CURTIMESTAMP" | "NULL" => AutoStamp::CreationTimestamp,
+            _ => return Err(BAD_PARAMETER),
+        });
+    }
+    Ok(spec)
+}
+
+/// A table of the file by name or by id.
+fn table_named(ed: &Editor, name: &str) -> R<u32> {
+    ed.table_id(name)
+        .or_else(|| {
+            let id = name.trim().parse::<u32>().ok()?;
+            ed.names().tables.iter().any(|t| t.id == id).then_some(id)
+        })
+        .ok_or(TABLE_MISSING)
+}
+
+/// A field of table `t` by name or by id.
+fn field_named(ed: &Editor, t: u32, name: &str) -> R<u32> {
+    ed.field_id(t, name)
+        .or_else(|| {
+            let id = name.trim().parse::<u32>().ok()?;
+            ed.field_spec(t, id).is_ok().then_some(id)
+        })
+        .ok_or(FIELD_MISSING)
+}
+
+fn edit_error(e: fmp12::schema_edit::EditError) -> u32 {
+    use fmp12::schema_edit::EditError;
+    eprintln!("odata: schema change refused: {e}");
+    match e {
+        EditError::NotFound(_) => FIELD_MISSING,
+        // "Name already exists" / not valid.
+        EditError::Exists(_) | EditError::Invalid(_) | EditError::Calc(_) => BAD_PARAMETER,
+        EditError::File(_) => UNSUPPORTED,
+    }
+}
+
+/// `FileMaker_Tables` and `FileMaker_Indexes` (public Claris
+/// documentation): create a table, add fields, delete a table or a
+/// field, create or delete a field's index. The account needs full
+/// access; the file is rewritten at once and FileMaker Pro clients are
+/// told the structure changed, as after a schema edit of theirs.
+fn schema(
+    cfg: &Config,
+    s: &Session,
+    method: &str,
+    kind: &str,
+    more: &[&str],
+    req_body: &[u8],
+) -> R<Reply> {
+    let hosted = cfg.host.by_name(&s.file).ok_or(NO_FILE)?;
+    if hosted.state() != FileState::Open {
+        return Err(NO_FILE);
+    }
+    let json_body = || -> R<Json> {
+        serde_json::from_slice::<Json>(req_body)
+            .ok()
+            .filter(Json::is_object)
+            .ok_or(BAD_PARAMETER)
+    };
+    let fields_of = |j: &Json| -> R<Vec<FieldSpec>> {
+        j["fields"]
+            .as_array()
+            .filter(|a| !a.is_empty())
+            .ok_or(BAD_PARAMETER)?
+            .iter()
+            .map(field_spec)
+            .collect()
+    };
+    let (reply, touched) = match (method, kind, more) {
+        ("POST", "FileMaker_Tables", []) => {
+            let j = json_body()?;
+            let name = j["tableName"]
+                .as_str()
+                .filter(|n| !n.trim().is_empty())
+                .ok_or(BAD_PARAMETER)?
+                .trim()
+                .to_string();
+            let specs = fields_of(&j)?;
+            let t = scripts::edit_schema(hosted, &s.account, &s.password, |ed, _| {
+                let (t, _, _) = ed.add_table(&name).map_err(edit_error)?;
+                for f in &specs {
+                    ed.add_field(t, f).map_err(edit_error)?;
+                }
+                Ok((t, Vec::new()))
+            })?;
+            (
+                ok_json(200, json!({"tableName": name, "fields": j["fields"]})),
+                t,
+            )
+        }
+        ("PATCH", "FileMaker_Tables", [table]) => {
+            let j = json_body()?;
+            let specs = fields_of(&j)?;
+            let t = scripts::edit_schema(hosted, &s.account, &s.password, |ed, _| {
+                let t = table_named(ed, table)?;
+                // ponytail: all or nothing; FileMaker Server adds the
+                // fields that can be added (public Claris documentation).
+                for f in &specs {
+                    ed.add_field(t, f).map_err(edit_error)?;
+                }
+                Ok((t, Vec::new()))
+            })?;
+            (
+                ok_json(200, json!({"tableName": table, "fields": j["fields"]})),
+                t,
+            )
+        }
+        ("DELETE", "FileMaker_Tables", [table]) => {
+            let t = scripts::edit_schema(hosted, &s.account, &s.password, |ed, busy| {
+                let t = table_named(ed, table)?;
+                if busy(t) {
+                    return Err(RECORD_IN_USE);
+                }
+                ed.delete_table(t).map_err(edit_error)?;
+                Ok((t, Vec::new()))
+            })?;
+            (body(204, "text/plain", Vec::new()), t)
+        }
+        ("DELETE", "FileMaker_Tables", [table, field]) => {
+            let t = scripts::edit_schema(hosted, &s.account, &s.password, |ed, busy| {
+                let t = table_named(ed, table)?;
+                let f = field_named(ed, t, field)?;
+                if busy(t) {
+                    return Err(RECORD_IN_USE);
+                }
+                ed.delete_field(t, f).map_err(edit_error)?;
+                Ok((t, Vec::new()))
+            })?;
+            (body(204, "text/plain", Vec::new()), t)
+        }
+        ("POST", "FileMaker_Indexes", [table]) | ("DELETE", "FileMaker_Indexes", [table, _]) => {
+            let create = method == "POST";
+            let field = match more {
+                [_, f] => f.to_string(),
+                _ => json_body()?["indexName"]
+                    .as_str()
+                    .ok_or(BAD_PARAMETER)?
+                    .to_string(),
+            };
+            let t = scripts::edit_schema(hosted, &s.account, &s.password, |ed, _| {
+                let t = table_named(ed, table)?;
+                let f = field_named(ed, t, &field)?;
+                let mut spec = ed.field_spec(t, f).map_err(edit_error)?;
+                spec.storage.indexing = if create {
+                    fmp12::schema::Indexing::All
+                } else {
+                    fmp12::schema::Indexing::None
+                };
+                // A deleted index is not built again by the next find.
+                spec.storage.auto_index = create;
+                ed.set_field(t, f, &spec).map_err(edit_error)?;
+                Ok((t, vec![t]))
+            })?;
+            let r = match create {
+                true => ok_json(200, json!({"indexName": field})),
+                false => body(204, "text/plain", Vec::new()),
+            };
+            (r, t)
+        }
+        _ => return Err(UNSUPPORTED),
+    };
+    eprintln!("odata: {method} {kind} on {:?} by {:?}", s.file, s.account);
+    // As after a FileMaker Pro client's schema edit (schema.md §1): the
+    // catalogues replaced, then the schema lock's key.
+    let elem = fmp12::save::path_elem;
+    let keys = [
+        vec![elem(3), elem(16)],
+        vec![elem(3), elem(17)],
+        vec![elem(touched), elem(3)],
+    ];
+    let owner = crate::perform::new_owner();
+    for k in &keys {
+        cfg.host.notify(hosted.id, owner, |sub| {
+            crate::notify::message(crate::notify::ITEM, sub.session, sub.id, k)
+        });
+    }
+    cfg.host.notify(hosted.id, owner, |sub| {
+        crate::notify::message(crate::notify::SCHEMA, sub.session, sub.id, &[vec![8]])
+    });
+    Ok(reply)
+}
+
 // ---- $batch ----
 
 fn boundary(content_type: &str) -> Option<String> {
@@ -1308,14 +1958,41 @@ fn get<'h>(h: &'h [(String, String)], name: &str) -> Option<&'h str> {
         .map(|(_, v)| v.as_str())
 }
 
-/// One `application/http` part: the request it holds, answered.
-fn sub_request(cfg: &Config, outer: &Req, service: &str, part: &[u8]) -> (Option<String>, Reply) {
+/// The request an `application/http` part holds.
+struct Part<'b> {
+    id: Option<String>,
+    method: String,
+    /// Path and query, from `/fmi/`.
+    path: String,
+    headers: Vec<(String, String)>,
+    body: &'b [u8],
+}
+
+impl Part<'_> {
+    fn req(&self, tls: bool) -> Req<'_> {
+        Req {
+            method: &self.method,
+            target: &self.path,
+            headers: &self.headers,
+            body: self.body,
+            tls,
+        }
+    }
+}
+
+/// Reads one `application/http` part; the error to answer it with when
+/// it is not a request, or a nested `$batch`.
+fn parse_part<'b>(
+    outer: &Req,
+    service: &str,
+    part: &'b [u8],
+) -> Result<Part<'b>, (Option<String>, Reply)> {
     let (mime, _, msg) = split_head(part);
     let id = get(&mime, "Content-ID").map(str::to_string);
     let (headers, lines, body) = split_head(msg);
     let mut words = lines.first().map(|l| l.split(' ')).into_iter().flatten();
     let (Some(method), Some(url)) = (words.next(), words.next()) else {
-        return (id, error(BAD_PARAMETER));
+        return Err((id, error(BAD_PARAMETER)));
     };
     // Relative to the service root, an absolute path or a full URL.
     let path = match url.find("/fmi/") {
@@ -1329,7 +2006,7 @@ fn sub_request(cfg: &Config, outer: &Req, service: &str, part: &[u8]) -> (Option
         .rfind(|s| !s.is_empty())
         .is_some_and(|s| dataapi::percent_decode(s, false).is_none_or(|s| s == "$batch"))
     {
-        return (id, error(BAD_PARAMETER));
+        return Err((id, error(BAD_PARAMETER)));
     }
     let mut hs = headers.clone();
     for k in ["Authorization", "Host"] {
@@ -1337,17 +2014,124 @@ fn sub_request(cfg: &Config, outer: &Req, service: &str, part: &[u8]) -> (Option
             hs.push((k.to_string(), v.to_string()));
         }
     }
-    let r = handle(
-        cfg,
-        &Req {
-            method,
-            target: &path,
-            headers: &hs,
-            body,
-            tls: outer.tls,
-        },
+    Ok(Part {
+        id,
+        method: method.to_string(),
+        path,
+        headers: hs,
+        body,
+    })
+}
+
+/// One `application/http` part: the request it holds, answered.
+fn sub_request(cfg: &Config, outer: &Req, service: &str, part: &[u8]) -> (Option<String>, Reply) {
+    match parse_part(outer, service, part) {
+        Ok(p) => {
+            let r = handle(cfg, &p.req(outer.tls));
+            (p.id, r)
+        }
+        Err(e) => e,
+    }
+}
+
+/// A change set: its requests run in one transaction on one file, all
+/// or nothing (OData v4 §11.7.4). Each must change entities of the same
+/// file (`POST`, `PATCH`, `PUT`, `DELETE`). On success the answers come
+/// as a change set; on a failure, nothing is saved and the failing
+/// request's answer stands for the whole change set.
+fn changeset(cfg: &Config, outer: &Req, service: &str, raw: &[&[u8]], out: &mut Vec<u8>) {
+    let mut parts = Vec::new();
+    for p in raw {
+        match parse_part(outer, service, p) {
+            Ok(p) => parts.push(p),
+            Err((id, r)) => return http_part(out, BATCH, id, &r),
+        }
+    }
+    let Some(first) = parts.first() else { return };
+    let fail = |out: &mut Vec<u8>, id: Option<String>, c: u32| http_part(out, BATCH, id, &error(c));
+    // Every request: (entity set segment, what follows, query).
+    let mut targets = Vec::new();
+    let mut file: Option<String> = None;
+    for p in &parts {
+        let (path, query) = p.path.split_once('?').unwrap_or((&p.path, ""));
+        let seg: Option<Vec<String>> = path
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .map(|s| dataapi::percent_decode(s, false))
+            .collect();
+        let ok_method = matches!(p.method.as_str(), "POST" | "PATCH" | "PUT" | "DELETE");
+        let Some(seg) = seg.filter(|s| s.len() >= 5 && s[..3] == ["fmi", "odata", "v4"]) else {
+            return fail(out, p.id.clone(), BAD_PARAMETER);
+        };
+        let special = seg[4].starts_with("Script.")
+            || seg[4].starts_with('$')
+            || seg[4].starts_with("FileMaker_");
+        if !ok_method || special || file.as_ref().is_some_and(|f| *f != seg[3]) {
+            return fail(out, p.id.clone(), BAD_PARAMETER);
+        }
+        file = Some(seg[3].clone());
+        targets.push((seg[4..].to_vec(), query_pairs(query)));
+    }
+    let Some(db_name) = file else { return };
+    let s = match auth(cfg, &first.req(outer.tls), &db_name) {
+        Ok(s) => s,
+        Err(c) => return fail(out, first.id.clone(), c),
+    };
+    let root = format!(
+        "{}/fmi/odata/v4/{}",
+        dataapi::base_url(outer),
+        db_name.replace(' ', "%20")
     );
-    (id, r)
+    let dir = cfg.host.by_name(&s.file).and_then(|f| {
+        f.store
+            .lock()
+            .ok()
+            .map(|st| crate::containers::hosting_dir(&st.path))
+    });
+    let mut failed: Option<(Option<String>, Reply)> = None;
+    let done = dataapi::run(cfg, &s, |db, _| {
+        let mut replies = Vec::new();
+        for (p, (seg, pairs)) in parts.iter().zip(&targets) {
+            let opts = Opts::parse(pairs.clone());
+            let req = p.req(outer.tls);
+            let r = opts.and_then(|opts| {
+                let x = Call {
+                    root: &root,
+                    req: &req,
+                    opts: &opts,
+                    dir: dir.clone(),
+                };
+                let more: Vec<&str> = seg[1..].iter().map(String::as_str).collect();
+                x.entity_path(db, &seg[0], &more)
+            });
+            match r {
+                Ok(r) if r.status < 400 => replies.push((p.id.clone(), r)),
+                Ok(r) => {
+                    failed = Some((p.id.clone(), r));
+                    return Err(BAD_PARAMETER);
+                }
+                Err(c) => {
+                    failed = Some((p.id.clone(), error(c)));
+                    return Err(c);
+                }
+            }
+        }
+        Ok(replies)
+    });
+    match (done, failed) {
+        (Ok(replies), _) => {
+            out.extend_from_slice(
+                format!("--{BATCH}\r\nContent-Type: multipart/mixed; boundary={CHANGESET}\r\n\r\n")
+                    .as_bytes(),
+            );
+            for (id, r) in replies {
+                http_part(out, CHANGESET, id, &r);
+            }
+            out.extend_from_slice(format!("--{CHANGESET}--\r\n").as_bytes());
+        }
+        (Err(_), Some((id, r))) => http_part(out, BATCH, id, &r),
+        (Err(c), None) => fail(out, first.id.clone(), c),
+    }
 }
 
 fn http_part(out: &mut Vec<u8>, b: &str, id: Option<String>, r: &Reply) {
@@ -1374,8 +2158,7 @@ fn http_part(out: &mut Vec<u8>, b: &str, id: Option<String>, r: &Reply) {
 }
 
 /// `POST /{db}/$batch` (multipart/mixed): each request answered in turn
-/// with the batch's credentials; change sets are answered as change sets.
-// ponytail: change sets are not atomic: each request commits on its own.
+/// with the batch's credentials; change sets are atomic ([`changeset`]).
 fn batch(cfg: &Config, req: &Req, path: &str) -> Reply {
     let Some(b) = req.header("Content-Type").and_then(boundary) else {
         return error(BAD_PARAMETER);
@@ -1387,15 +2170,7 @@ fn batch(cfg: &Config, req: &Req, path: &str) -> Reply {
         let ct = get(&mime, "Content-Type").unwrap_or_default();
         if ct.to_ascii_lowercase().starts_with("multipart/mixed") {
             let Some(cb) = boundary(ct) else { continue };
-            out.extend_from_slice(
-                format!("--{BATCH}\r\nContent-Type: multipart/mixed; boundary={CHANGESET}\r\n\r\n")
-                    .as_bytes(),
-            );
-            for p in parts(content, &cb) {
-                let (id, r) = sub_request(cfg, req, service, p);
-                http_part(&mut out, CHANGESET, id, &r);
-            }
-            out.extend_from_slice(format!("--{CHANGESET}--\r\n").as_bytes());
+            changeset(cfg, req, service, &parts(content, &cb), &mut out);
         } else {
             let (id, r) = sub_request(cfg, req, service, part);
             http_part(&mut out, BATCH, id, &r);
@@ -1464,6 +2239,96 @@ mod tests {
         assert_eq!(parse_filter(&nots, &names), Err(BAD_PARAMETER));
         let ok = format!("{}Age eq 36{}", "(".repeat(50), ")".repeat(50));
         assert!(check(&ok));
+    }
+
+    /// A row whose navigation property 7 holds two related rows.
+    struct Parent;
+    impl Row for Parent {
+        fn get(&self, f: u32) -> Lit {
+            row(f)
+        }
+        fn related(&self, to: u32) -> Vec<Box<dyn Row + '_>> {
+            let kid = |n: f64| -> Box<dyn Row> {
+                Box::new(move |f: u32| if f == 2 { Lit::Num(n) } else { Lit::Null })
+            };
+            if to == 7 {
+                vec![kid(1.0), kid(5.0)]
+            } else {
+                Vec::new()
+            }
+        }
+    }
+
+    #[test]
+    fn lambdas() {
+        let nav = |n: &str, f: Option<&str>| -> R<(u32, u32)> {
+            if n != "Kids" {
+                return Err(BAD_PARAMETER);
+            }
+            Ok((7, f.map_or(Ok(0), names)?))
+        };
+        let check = |f: &str| {
+            let e = parse_filter_nav(f, &names, &nav).unwrap_or_else(|c| panic!("{f}: {c}"));
+            eval(&e, &Parent) == Lit::Bool(true)
+        };
+        assert!(check("Kids/any(k:k/Age gt 4)"));
+        assert!(!check("Kids/all(k: k/Age gt 4)"));
+        assert!(check("Kids/all(k:k/Age lt 9) and Age eq 36"));
+        assert!(check("Kids/any()"));
+        assert!(check("not Kids/any(k:k/Age eq 3)"));
+        assert_eq!(
+            parse_filter_nav("Kids/any(k:Age eq 1)", &names, &nav),
+            Err(BAD_PARAMETER)
+        );
+        assert_eq!(
+            parse_filter_nav("Kids/any(k:k/Kids/any(j:j/Age eq 1))", &names, &nav),
+            Err(BAD_PARAMETER)
+        );
+        assert_eq!(
+            parse_filter_nav("Nope/any(k:k/Age eq 1)", &names, &nav),
+            Err(BAD_PARAMETER)
+        );
+        assert_eq!(
+            parse_filter_nav("Kids/all()", &names, &nav),
+            Err(BAD_PARAMETER)
+        );
+    }
+
+    #[test]
+    fn schema_fields() {
+        let f = field_spec(&json!({"name": "Id", "type": "INT", "primary": true}))
+            .unwrap_or_else(|c| panic!("{c}"));
+        assert_eq!(f.data_type, DataType::Number);
+        assert!(f.validation.unique && f.validation.not_empty);
+        let f = field_spec(
+            &json!({"name": "T", "type": "varchar(20)[4]", "global": true,
+                                    "default": "CURRENT_USER", "nullable": false}),
+        )
+        .unwrap_or_else(|c| panic!("{c}"));
+        assert_eq!(f.data_type, DataType::Text);
+        assert_eq!(f.validation.max_chars, Some(20));
+        assert_eq!(f.storage.repetitions, 4);
+        assert!(f.storage.global && f.validation.not_empty);
+        assert_eq!(
+            f.auto_enter.stamp,
+            Some(fmp12::schema::AutoStamp::CreationAccountName)
+        );
+        assert_eq!(
+            field_spec(&json!({"name": "B", "type": "binary varying"})).map(|f| f.data_type),
+            Ok(DataType::Container)
+        );
+        for bad in [
+            json!({"name": "X", "type": "money"}),
+            json!({"type": "int"}),
+            json!({"name": "X", "type": "int[0]"}),
+            json!({"name": "X", "type": "varchar(x)"}),
+            json!({"name": "X", "type": "int", "default": "SOMETIMES"}),
+        ] {
+            assert_eq!(field_spec(&bad).err(), Some(BAD_PARAMETER), "{bad}");
+        }
+        assert_eq!(file_name("Photo", Some("image/png"), b""), "Photo.png");
+        assert_eq!(file_name("P", None, b"%PDF-1.7"), "P.pdf");
+        assert_eq!(file_name("P", None, b"??"), "P.bin");
     }
 
     #[test]

@@ -453,3 +453,271 @@ Content-Type: multipart/mixed; boundary=b2
     assert_eq!(s, 200);
     assert_eq!(h.get("/Contacts(1)")["Name"], "Ada");
 }
+
+/// Base64 (standard alphabet, padded).
+fn b64(b: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for c in b.chunks(3) {
+        let n = c
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, x)| n | (u32::from(*x) << (16 - 8 * i)));
+        for i in 0..4 {
+            out.push(if i <= c.len() {
+                A[(n >> (18 - 6 * i) & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+    }
+    out
+}
+
+/// API-02 leftovers: JSON `$metadata`, `any`/`all`, updates and
+/// deletions by `$filter`, schema changes, container writes, atomic
+/// change sets.
+#[test]
+fn odata_leftovers() {
+    let host = fixture("odata-more");
+    let h = Http {
+        addr: serve(Arc::clone(&host)),
+    };
+
+    // CSDL JSON.
+    let j = h.get("/$metadata?$format=json");
+    assert_eq!(j["$Version"], "4.01", "{j}");
+    assert_eq!(j["$EntityContainer"], "Test.Test");
+    assert_eq!(j["Test"]["Orders"]["$Key"], json!(["Code"]));
+    assert_eq!(j["Test"]["Contacts"]["Born"]["$Type"], "Edm.Date");
+    assert_eq!(
+        j["Test"]["Contacts"]["Orders"],
+        json!({"$Kind": "NavigationProperty", "$Type": "Test.Orders", "$Collection": true})
+    );
+    assert_eq!(j["Test"]["Test"]["Contacts"]["$Collection"], true);
+
+    // any / all over a navigation property.
+    let j = h.get("/Contacts?$filter=Orders/any(o:o/Item%20eq%20'Compiler')");
+    assert_eq!(names(&j, "Name"), ["Grace"]);
+    let j = h.get("/Contacts?$filter=Orders/any()");
+    assert_eq!(names(&j, "Name"), ["Ada", "Grace"]);
+    let j = h.get("/Contacts?$filter=Orders/all(o:%20startswith(o/Code,'A'))");
+    assert_eq!(names(&j, "Name"), ["Ada", "Alan"]);
+    let j =
+        h.get("/Contacts?$filter=Age%20gt%2030%20and%20not%20Orders/any(x:x/Item%20eq%20'Notes')");
+    assert_eq!(names(&j, "Name"), ["Grace", "Alan"]);
+    let (s, _) = h.json(
+        "GET",
+        &format!("{DB}/Contacts?$filter=Orders/any(o:Name%20eq%20'x')"),
+        None,
+    );
+    assert_eq!(s, 400);
+
+    // Update and delete by $filter.
+    let (s, _) = h.json(
+        "PATCH",
+        &format!("{DB}/Orders?$filter=ContactId%20eq%201"),
+        Some(json!({"Item": "Gear"})),
+    );
+    assert_eq!(s, 204);
+    let j = h.get("/Contacts(1)/Orders");
+    assert_eq!(names(&j, "Item"), ["Gear", "Gear"]);
+    assert_eq!(h.get("/Orders('G1')")["Item"], "Compiler");
+    let (s, _) = h.json("PATCH", &format!("{DB}/Orders"), Some(json!({"Item": "x"})));
+    assert_eq!(s, 400, "no filter, no mass update");
+    let (s, _) = h.json(
+        "DELETE",
+        &format!("{DB}/Orders?$filter=Item%20eq%20'Gear'"),
+        None,
+    );
+    assert_eq!(s, 204);
+    assert_eq!(names(&h.get("/Orders"), "Code"), ["G1"]);
+
+    // Atomic change sets: a failing request undoes the ones before it.
+    let changeset = |c: &str, second: &str| {
+        format!(
+            "--b\r\nContent-Type: multipart/mixed; boundary=c\r\n\r\n--c\r\nContent-Type: application/http\r\nContent-ID: 1\r\n\r\nPOST Orders HTTP/1.1\r\nContent-Type: application/json\r\n\r\n{{\"Code\":\"{c}\",\"ContactId\":3}}\r\n--c\r\nContent-Type: application/http\r\nContent-ID: 2\r\n\r\nPOST Orders HTTP/1.1\r\nContent-Type: application/json\r\n\r\n{{\"Code\":\"{second}\"}}\r\n--c--\r\n--b--\r\n"
+        )
+    };
+    let batch = |body: String| {
+        let (s, _, out) = h.raw(
+            "POST",
+            &format!("{DB}/$batch"),
+            &[
+                ("Authorization", OD),
+                ("Content-Type", "multipart/mixed; boundary=b"),
+            ],
+            body.as_bytes(),
+        );
+        assert_eq!(s, 200);
+        String::from_utf8_lossy(&out).to_string()
+    };
+    let text = batch(changeset("Z1", "G1"));
+    assert!(text.contains("HTTP/1.1 400"), "{text}");
+    assert!(!text.contains("201"), "{text}");
+    let (s, _) = h.json("GET", &format!("{DB}/Orders('Z1')"), None);
+    assert_eq!(s, 404, "the change set was rolled back");
+    let text = batch(changeset("Z1", "Z2"));
+    assert_eq!(text.matches("HTTP/1.1 201").count(), 2, "{text}");
+    assert!(text.contains("changesetresponse"), "{text}");
+    assert_eq!(names(&h.get("/Orders"), "Code"), ["G1", "Z1", "Z2"]);
+
+    // Schema: a table, fields, an index, deletions.
+    let (s, j) = h.json(
+        "POST",
+        &format!("{DB}/FileMaker_Tables"),
+        Some(json!({"tableName": "Notes", "fields": [
+            {"name": "NoteId", "type": "int", "primary": true},
+            {"name": "Body", "type": "varchar(5)"},
+            {"name": "Tags", "type": "varchar[3]"},
+            {"name": "Made", "type": "timestamp", "default": "CURRENT_TIMESTAMP"},
+        ]})),
+    );
+    assert_eq!(s, 200, "{j}");
+    assert_eq!(j["tableName"], "Notes");
+    assert!(names(&h.get(""), "name").contains(&"Notes".to_string()));
+    let (s, j) = h.json(
+        "POST",
+        &format!("{DB}/Notes"),
+        Some(json!({"NoteId": 1, "Body": "hello", "Tags[2]": "b"})),
+    );
+    assert_eq!(s, 201, "{j}");
+    assert!(j["Made"].is_string(), "{j}");
+    let (s, j) = h.json(
+        "POST",
+        &format!("{DB}/Notes"),
+        Some(json!({"NoteId": 2, "Body": "too long"})),
+    );
+    assert_eq!(s, 400, "{j}");
+    assert_eq!(h.get("/Notes(1)")["Body"], "hello");
+    let (s, j) = h.json(
+        "POST",
+        &format!("{DB}/FileMaker_Tables"),
+        Some(json!({"tableName": "Notes", "fields": [{"name": "X", "type": "int"}]})),
+    );
+    assert_eq!(s, 400, "a table of that name exists: {j}");
+    let (s, j) = h.json(
+        "PATCH",
+        &format!("{DB}/FileMaker_Tables/Contacts"),
+        Some(json!({"fields": [{"name": "Photo", "type": "blob"}]})),
+    );
+    assert_eq!(s, 200, "{j}");
+    let (s, j) = h.json(
+        "POST",
+        &format!("{DB}/FileMaker_Indexes/Contacts"),
+        Some(json!({"indexName": "Name"})),
+    );
+    assert_eq!((s, &j["indexName"]), (200, &json!("Name")), "{j}");
+    let j = h.get("/Contacts?$filter=Name%20eq%20'Grace'");
+    assert_eq!(names(&j, "Name"), ["Grace"]);
+    let (s, _) = h.json(
+        "DELETE",
+        &format!("{DB}/FileMaker_Indexes/Contacts/Name"),
+        None,
+    );
+    assert_eq!(s, 204);
+    // Not while a client edits a record of the table.
+    let on_disk = ok(fmp12::File::open(
+        host.files[0].dir.join(&host.files[0].name),
+    ));
+    let table = ok(fmp12::schema::tables(&on_disk))
+        .iter()
+        .find(|t| t.name == "Notes")
+        .map_or_else(|| panic!("no Notes"), |t| t.id);
+    let key = vec![
+        fmp12::save::path_elem(table),
+        vec![5],
+        fmp12::save::path_elem(1),
+    ];
+    if let Ok(mut st) = host.files[0].store.lock() {
+        st.locks.insert(key.clone(), (u64::MAX, 9));
+    }
+    for path in ["Notes/Body", "Notes"] {
+        let (s, _) = h.json("DELETE", &format!("{DB}/FileMaker_Tables/{path}"), None);
+        assert_eq!(s, 409, "{path} deleted under a record lock");
+    }
+    if let Ok(mut st) = host.files[0].store.lock() {
+        st.locks.remove(&key);
+    }
+    let (s, _) = h.json("DELETE", &format!("{DB}/FileMaker_Tables/Notes/Body"), None);
+    assert_eq!(s, 204);
+    assert!(h.get("/Notes(1)").get("Body").is_none());
+    let (s, _) = h.json("DELETE", &format!("{DB}/FileMaker_Tables/Notes"), None);
+    assert_eq!(s, 204);
+    let (s, _) = h.json("GET", &format!("{DB}/Notes"), None);
+    assert_eq!(s, 404);
+    let (s, _) = h.json("DELETE", &format!("{DB}/FileMaker_Tables/Nope"), None);
+    assert_eq!(s, 404);
+
+    // A table named as the file: its type and the container both kept.
+    let (s, j) = h.json(
+        "POST",
+        &format!("{DB}/FileMaker_Tables"),
+        Some(json!({"tableName": "Test", "fields": [{"name": "X", "type": "int"}]})),
+    );
+    assert_eq!(s, 200, "{j}");
+    let j = h.get("/$metadata?$format=json");
+    assert_eq!(j["Test"]["Test"]["$Kind"], "EntityType", "{j}");
+    assert_eq!(j["$EntityContainer"], "Test.Test_Container");
+    assert_eq!(j["Test"]["Test_Container"]["Test"]["$Type"], "Test.Test");
+
+    // Containers: base64 in JSON, then binary into the field.
+    let (s, j) = h.json(
+        "PATCH",
+        &format!("{DB}/Contacts(1)"),
+        Some(json!({"Photo": b64(b"hello file"),
+                    "Photo@com.filemaker.odata.Filename": "note.txt"})),
+    );
+    assert_eq!(s, 204, "{j}");
+    let (s, hs, out) = h.raw(
+        "GET",
+        &format!("{DB}/Contacts(1)/Photo/$value"),
+        &[("Authorization", OD)],
+        b"",
+    );
+    assert_eq!((s, &out[..]), (200, &b"hello file"[..]));
+    assert!(hs.contains("note.txt"), "{hs}");
+    let png = [0x89, b'P', b'N', b'G', 1, 2, 3];
+    let (s, _, _) = h.raw(
+        "PATCH",
+        &format!("{DB}/Contacts(2)/Photo"),
+        &[
+            ("Authorization", OD),
+            ("Content-Type", "image/png"),
+            ("Content-Disposition", "inline; filename=grace.png"),
+        ],
+        &png,
+    );
+    assert_eq!(s, 204);
+    let (_, _, out) = h.raw(
+        "GET",
+        &format!("{DB}/Contacts(2)/Photo/$value"),
+        &[("Authorization", OD)],
+        b"",
+    );
+    assert_eq!(out, png);
+    assert!(
+        h.get("/Contacts(2)")["Photo@odata.mediaReadLink"]
+            .as_str()
+            .is_some_and(|l| l.ends_with("/Contacts(2)/Photo/$value"))
+    );
+    let (s, _) = h.json(
+        "PATCH",
+        &format!("{DB}/Contacts(1)"),
+        Some(json!({"Photo": "!!not base64"})),
+    );
+    assert_eq!(s, 400);
+    let (s, _) = h.json(
+        "PATCH",
+        &format!("{DB}/Contacts(1)"),
+        Some(json!({"Photo": null})),
+    );
+    assert_eq!(s, 204);
+    let (s, _, _) = h.raw(
+        "GET",
+        &format!("{DB}/Contacts(1)/Photo/$value"),
+        &[("Authorization", OD)],
+        b"",
+    );
+    assert_eq!(s, 404);
+}

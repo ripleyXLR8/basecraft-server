@@ -121,7 +121,7 @@ The network access settings of [security.md](security.md) (address lists, idle t
 - **Close.** The file stops taking commands, and every FileMaker Pro session that has it open is disconnected as in §2.5. Its Data API sessions get errors until it opens again. A session that tries to open it gets "file not found".
 - `PATCH /databases` does the same for every file and lists each one's new status. A file whose state does not allow the change is left as it is.
 - **Download.** `GET /databases/{id}` sends the file as of its last commit, read under its store lock (clients go on working), in a zip archive holding `<name>.fmp12`, stored without compression. Files of 4 GB or more are refused (500).
-- **Upload.** `POST /databases/upload` takes the `uploadFile` part of a `multipart/form-data` body. `uploadDest` must name the database folder (empty, `Databases`, or the folder's path). The file must open with BaseCraft's reader; it is written into the database folder under its own name (folder parts dropped), never over an existing file (409). It is hosted from the next start: the reply's `status` is `CLOSED` and `id` empty. An `EARKey` (encrypted file) gets 501. The body limit is `--max-body-mb`.
+- **Upload.** `POST /databases/upload` takes the `uploadFile` part of a `multipart/form-data` body. `uploadDest` must name the database folder (empty, `Databases`, or the folder's path). The file must open with BaseCraft's reader; it is written into the database folder under its own name (folder parts dropped), never over an existing file, nor under the name of a hosted file in any database folder, in any case (409). The running server hosts it at once, like a file dropped into the folder (HOST-01): closed, or opened when `openOnServer` is `true` (the reference's default is `false`). The reply's `database` gives its `filename`, `id` and `status` (`CLOSED` or `NORMAL`). An `EARKey` (encrypted file) gets 501. The body limit is `--max-body-mb`.
 - **Removal.** `DELETE /databases/{id}` needs a closed file (409 otherwise). The file moves into `Removed_by_admin/` inside the database folder, under a new name (`Name 2.fmp12`…) if that one is taken. Nothing is deleted, and nothing moves outside the database folder. The file is no longer listed or opened. Hosting it again means moving it back and restarting.
 
 ### 2.5 Clients
@@ -151,13 +151,15 @@ How the API fields (§1.3) map onto the file:
 | `verifyType` | `verify` |
 | `messageType.messageText` | `message.text` |
 | `systemScriptType.osScript`, `osScriptParam`, `timeout`, `autoAbort` | `system_script.script`, `parameter`, `time_limit_minutes`, `abort` |
+| `scriptSequenceType.resource`, `fmScriptName`, `fmScriptAccount`, `fmScriptPassword`, `fmScriptParam`, `osScript`, `osScriptParam`, `osScript2`, `osScriptParam2`, `timeout`, `autoAbort` | `sequence.database`, `script`, `account`, `password`, `parameter`, `before`, `before_parameter`, `after`, `after_parameter`, `time_limit_minutes`, `abort` ([backups.md](backups.md) §3.5) |
 
-- `POST /schedules/backup`, `filemakerscript`, `message`, `systemscript` and `verify` create a schedule; the task object of the kind is required (400). `scriptsequence` gets 501; another kind 404.
+- `POST /schedules/backup`, `filemakerscript`, `message`, `scriptsequence`, `systemscript` and `verify` create a schedule; the task object of the kind is required (400). Another kind gets 404. A script sequence needs `osScript` or `osScript2` (400 otherwise); `osScript2` and `osScriptParam2` are the post-processing script and its parameter, as the API reference names them.
 - `POST /schedules?source={id}` duplicates a schedule under the name `<name> copy` (FileMaker Server's name to verify).
 - `PATCH /schedules/{id}` changes the fields given; a timing object replaces the whole timing. With `"status": "RUNNING"` it then runs the schedule at once and returns when it ends.
 - `DELETE /schedules/{id}` removes it from the file.
 - Replies give `status` `IDLE` and `lastError` 0; `lastRun` and `nextRun` are not given. The script password is written to the file but never returned.
-- `systemScriptType.runOSScriptsAsUser` gets 400: system scripts run as the server's user ([backups.md](backups.md) §3.4). `verifyType.messageText` and `timeDelay` and `sendEmail` are ignored.
+- `systemScriptType.runOSScriptsAsUser` and `scriptSequenceType.runOSScriptsAsUser` get 400: system scripts run as the server's user ([backups.md](backups.md) §3.4).
+- Script sequences run system scripts: an administrator role needs the general schedule privilege to create or change one, not only the script schedule privilege. `verifyType.messageText` and `timeDelay` and `sendEmail` are ignored.
 
 ### 2.7 Certificates (SEC-02)
 
@@ -174,4 +176,4 @@ Without `--certs` these calls get 409. `importcertfiles` (multipart) and the Let
 
 ### 2.8 Not supported
 
-Licences, plug-ins, standby, notifications, the other web publishing switches, script sequence schedules and the other setting groups get 501.
+Licences, plug-ins, standby, notifications, the other web publishing switches and the other setting groups get 501. Messages to clients are checked and logged, not shown in FileMaker Pro (§2.5).

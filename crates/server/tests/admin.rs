@@ -490,17 +490,62 @@ fn schedules_round_trip_through_the_file() {
         (200, Some("Check copy")),
         "{j}"
     );
+    // A script sequence: system scripts around a FileMaker script.
     assert_eq!(
         call(
             t.addr,
             "POST",
             "/schedules/scriptsequence",
             &tok,
-            Some(json!({}))
+            Some(json!({"name": "Seq"}))
         )
         .0,
-        501
+        400
     );
+    let (st, j) = call(
+        t.addr,
+        "POST",
+        "/schedules/scriptsequence",
+        &tok,
+        Some(
+            json!({"name": "Seq", "weeklyType": {"daysOfTheWeek": ["MON"], "startTimeStamp": "2027-01-04T02:00:00"},
+            "scriptSequenceType": {"resource": "Test", "fmScriptName": "Nightly", "fmScriptAccount": "Admin",
+                "fmScriptPassword": "test123", "osScript": "before.sh", "osScriptParam": "-v",
+                "osScript2": "after.sh", "timeout": 5, "autoAbort": true}}),
+        ),
+    );
+    assert_eq!(st, 200, "{j}");
+    let q = &j["response"]["schedule"]["scriptSequenceType"];
+    assert_eq!(
+        (
+            &q["fmScriptName"],
+            &q["osScript"],
+            &q["osScriptParam"],
+            &q["osScript2"],
+            &q["timeout"]
+        ),
+        (
+            &json!("Nightly"),
+            &json!("before.sh"),
+            &json!("-v"),
+            &json!("after.sh"),
+            &json!(5)
+        ),
+        "{j}"
+    );
+    assert!(q.get("fmScriptPassword").is_none(), "never returned");
+    let (st, _) = call(
+        t.addr,
+        "POST",
+        "/schedules/scriptsequence",
+        &tok,
+        Some(
+            json!({"name": "Seq2", "scriptSequenceType": {"resource": "Test", "fmScriptName": "N",
+            "fmScriptAccount": "Admin", "osScript": "x.sh",
+            "runOSScriptsAsUser": {"osScriptAccount": "root"}}}),
+        ),
+    );
+    assert_eq!(st, 400);
     assert_eq!(
         call(t.addr, "POST", "/schedules/nope", &tok, Some(json!({}))).0,
         404
@@ -510,7 +555,7 @@ fn schedules_round_trip_through_the_file() {
     assert_eq!(call(t.addr, "DELETE", "/schedules/2", &tok, None).0, 200);
     assert_eq!(call(t.addr, "GET", "/schedules/2", &tok, None).0, 404);
     assert!(!ok(std::fs::read_to_string(&file)).contains("Clean"));
-    assert_eq!(loaded(&t).len(), 6);
+    assert_eq!(loaded(&t).len(), 7);
     let _ = std::fs::remove_dir_all(&t.dir);
     let _ = std::fs::remove_dir_all(&backups);
     let _ = std::fs::remove_file(&file);
@@ -632,22 +677,28 @@ fn settings_messages_download_upload() {
 
     // Upload: a copy under a new name goes into the database folder.
     let boundary = "XbcsX";
-    let mut body = Vec::new();
-    for (name, file, data) in [
-        ("uploadDest", None, &b""[..]),
-        ("uploadFile", Some("Copy.fmp12"), &bytes[..]),
-    ] {
-        body.extend(
-            format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"").as_bytes(),
-        );
-        if let Some(f) = file {
-            body.extend(format!("; filename=\"{f}\"").as_bytes());
+    let form = |file_name: &str, open: &[u8]| {
+        let mut body = Vec::new();
+        for (name, file, data) in [
+            ("uploadDest", None, &b""[..]),
+            ("uploadFile", Some(file_name), &bytes[..]),
+            ("openOnServer", None, open),
+        ] {
+            body.extend(
+                format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"")
+                    .as_bytes(),
+            );
+            if let Some(f) = file {
+                body.extend(format!("; filename=\"{f}\"").as_bytes());
+            }
+            body.extend(b"\r\n\r\n");
+            body.extend(data);
+            body.extend(b"\r\n");
         }
-        body.extend(b"\r\n\r\n");
-        body.extend(data);
-        body.extend(b"\r\n");
-    }
-    body.extend(format!("--{boundary}--\r\n").as_bytes());
+        body.extend(format!("--{boundary}--\r\n").as_bytes());
+        body
+    };
+    let body = form("Copy.fmp12", b"false");
     let send = |body: &[u8]| {
         let mut s = ok(TcpStream::connect(t.addr));
         ok(s.write_all(
@@ -665,6 +716,19 @@ fn settings_messages_download_upload() {
     assert!(send(&body).contains(" 200 "));
     assert_eq!(ok(std::fs::read(t.dir.join("Copy.fmp12"))), bytes);
     assert!(send(&body).contains(" 409 "), "never over an existing file");
+    // Hosted at once: closed, or open with openOnServer.
+    assert!(send(&form("Open.fmp12", b"true")).contains(" 200 "));
+    let (_, j) = call(t.addr, "GET", "/databases", &tok, None);
+    let status = |name: &str| {
+        j["response"]["databases"]
+            .as_array()
+            .and_then(|l| l.iter().find(|d| d["filename"] == name))
+            .map(|d| d["status"].clone())
+    };
+    assert_eq!(status("Copy.fmp12"), Some(json!("CLOSED")), "{j}");
+    assert_eq!(status("Open.fmp12"), Some(json!("NORMAL")), "{j}");
+    // A hosted name in another case is refused, not taken for the upload.
+    assert!(send(&form("open.fmp12", b"true")).contains(" 409 "));
     let _ = std::fs::remove_dir_all(&t.dir);
     let _ = std::fs::remove_file(t.dir.with_extension("schedules.json"));
 }

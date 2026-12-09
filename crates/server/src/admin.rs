@@ -542,12 +542,6 @@ pub fn handle(cfg: &Config, req: &Req, local: bool) -> Reply {
                 .to_string();
             edit_schedules(cfg, Some(&source), "duplicate", &body)
         }
-        ("POST", ["schedules", "scriptsequence"]) => reply_text(
-            501,
-            UNAVAILABLE,
-            "Script sequence schedules are not supported",
-            json!({}),
-        ),
         ("POST", ["schedules", kind]) => edit_schedules(cfg, None, kind, &body),
         ("PATCH", ["schedules", id]) => edit_schedules(cfg, Some(id), "", &body),
         ("DELETE", ["schedules", id]) => edit_schedules(cfg, Some(id), "delete", &body),
@@ -1301,8 +1295,8 @@ fn download(f: &Hosted) -> Reply {
 /// `POST /databases/upload` (multipart: `uploadFile`, `uploadDest`,
 /// `openOnServer`): the file is checked with BaseCraft's reader and
 /// written into the database folder under its own name, never over an
-/// existing file. It is hosted from the next start: files cannot be
-/// added to a running server yet.
+/// existing file. The running server hosts it at once, closed, or open
+/// with `openOnServer` true.
 fn upload(cfg: &Config, req: &Req) -> Reply {
     let ct = req.header("Content-Type").unwrap_or_default();
     let Some((name, data)) = dataapi::form_part(ct, req.body, "uploadFile") else {
@@ -1336,19 +1330,36 @@ fn upload(cfg: &Config, req: &Req) -> Reply {
     if fmp12::File::from_bytes(data.to_vec()).is_err() {
         return bad("uploadFile is not a FileMaker file");
     }
+    // Any folder, any case: else the rescan skips the new file and the
+    // reply names the hosted one.
+    if cfg.host.by_name(&name).is_some() {
+        return conflict("A file of that name is hosted");
+    }
     let to = dir.join(&name);
     let written = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&to)
         .and_then(|mut f| std::io::Write::write_all(&mut f, data));
+    let open = dataapi::form_part(ct, req.body, "openOnServer").is_some_and(|(_, v)| {
+        String::from_utf8_lossy(v)
+            .trim()
+            .eq_ignore_ascii_case("true")
+    });
     match written {
         Ok(()) => {
-            eprintln!(
-                "admin api: {name:?} uploaded ({} octets), hosted from the next start",
-                data.len()
-            );
-            ok(json!({"database": {"filename": name, "id": "", "status": "CLOSED"}}))
+            eprintln!("admin api: {name:?} uploaded ({} octets)", data.len());
+            // Hosted like a file dropped into the folder: listed closed.
+            cfg.host.rescan();
+            let Some(f) = cfg.host.by_name(&name) else {
+                return ok(json!({"database": {"filename": name, "id": "", "status": "CLOSED"}}));
+            };
+            if open && f.act(crate::hosting::Action::Open).is_none() {
+                eprintln!("admin api: {name:?} not opened");
+            }
+            ok(
+                json!({"database": {"filename": f.name, "id": f.id.to_string(), "status": status_name(f)}}),
+            )
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             conflict("A file of that name is in the database folder")
@@ -1511,6 +1522,21 @@ fn api_schedule(cfg: &Config, s: &Json) -> Json {
     let m = &s["message"];
     if m.is_object() {
         o["messageType"] = with_resource(json!({"messageText": m["text"]}), m);
+    }
+    let q = &s["sequence"];
+    if q.is_object() {
+        o["scriptSequenceType"] = json!({
+            "resource": q["database"],
+            "fmScriptName": q["script"],
+            "fmScriptAccount": q["account"],
+            "fmScriptParam": q["parameter"].as_str().unwrap_or(""),
+            "osScript": q["before"].as_str().unwrap_or(""),
+            "osScriptParam": q["before_parameter"].as_str().unwrap_or(""),
+            "osScript2": q["after"].as_str().unwrap_or(""),
+            "osScriptParam2": q["after_parameter"].as_str().unwrap_or(""),
+            "timeout": q["time_limit_minutes"].as_u64().unwrap_or(0),
+            "autoAbort": q["abort"].as_bool().unwrap_or(false),
+        });
     }
     let y = &s["system_script"];
     if y.is_object() {
@@ -1710,6 +1736,34 @@ fn apply(s: &mut Map<String, Json>, b: &Json) -> Result<(), String> {
     if x.is_object() {
         merge(s, "message", x, &[("messageText", "text")]);
     }
+    let x = &b["scriptSequenceType"];
+    if x.is_object() {
+        if !x["runOSScriptsAsUser"].is_null() {
+            return Err("runOSScriptsAsUser is not supported".into());
+        }
+        merge(
+            s,
+            "sequence",
+            x,
+            &[
+                ("fmScriptName", "script"),
+                ("fmScriptAccount", "account"),
+                ("fmScriptPassword", "password"),
+                ("fmScriptParam", "parameter"),
+                ("osScript", "before"),
+                ("osScriptParam", "before_parameter"),
+                ("osScript2", "after"),
+                ("osScriptParam2", "after_parameter"),
+                ("timeout", "time_limit_minutes"),
+                ("autoAbort", "abort"),
+            ],
+        );
+        if let Some(n) = resource_name(&x["resource"])
+            && let Some(Json::Object(o)) = s.get_mut("sequence")
+        {
+            o.insert("database".into(), json!(n));
+        }
+    }
     let x = &b["systemScriptType"];
     if x.is_object() {
         if !x["runOSScriptsAsUser"].is_null() {
@@ -1737,6 +1791,7 @@ fn kind_key(kind: &str) -> Option<&'static str> {
         "filemakerscript" => "filemakerScriptType",
         "message" => "messageType",
         "systemscript" => "systemScriptType",
+        "scriptsequence" => "scriptSequenceType",
         "verify" => "verifyType",
         _ => return None,
     })
