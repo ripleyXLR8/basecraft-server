@@ -628,7 +628,10 @@ fn backup(cfg: &Config, b: &Json) -> Reply {
         Ok(o) => o,
         Err(r) => return r,
     };
-    let to = b["folder"].as_str().filter(|f| !f.trim().is_empty()).map(Path::new);
+    let to = b["folder"]
+        .as_str()
+        .filter(|f| !f.trim().is_empty())
+        .map(Path::new);
     if to.is_some_and(|t| !t.is_absolute()) {
         return bad("folder must be an absolute path");
     }

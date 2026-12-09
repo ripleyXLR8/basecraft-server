@@ -272,8 +272,12 @@ impl Meter {
     /// The interval's counts; they start again from 0 (calls in
     /// progress stay counted).
     pub fn take(&self) -> Sample {
-        let mut top = self.top.lock().map(|mut t| std::mem::take(&mut *t)).unwrap_or_default();
-        top.sort_by(|a, b| b.elapsed.cmp(&a.elapsed));
+        let mut top = self
+            .top
+            .lock()
+            .map(|mut t| std::mem::take(&mut *t))
+            .unwrap_or_default();
+        top.sort_by_key(|a| std::cmp::Reverse(a.elapsed));
         let clients = self
             .clients
             .lock()
@@ -482,7 +486,19 @@ mod tests {
         let top = top_call_lines(at(0, 0), 0, &m);
         let f: Vec<&str> = top[0].split('\t').collect();
         assert_eq!(f.len(), 12);
-        assert_eq!(&f[1..9], ["1.500000", "1.530000", "30000", "Perform", "Test.fmp12", "2048", "10240", "30000"]);
+        assert_eq!(
+            &f[1..9],
+            [
+                "1.500000",
+                "1.530000",
+                "30000",
+                "Perform",
+                "Test.fmp12",
+                "2048",
+                "10240",
+                "30000"
+            ]
+        );
         assert_eq!(f[11], "ann (PC1) [10.0.0.5]");
         let cl = client_lines(at(0, 0), 0, &m);
         assert_eq!(cl.len(), 2, "{cl:?}");

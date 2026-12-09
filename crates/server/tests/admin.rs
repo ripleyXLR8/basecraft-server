@@ -518,7 +518,11 @@ fn schedules_round_trip_through_the_file() {
     assert_eq!(st, 200, "{j}");
     let q = &j["response"]["schedule"]["scriptSequenceType"];
     assert_eq!(
-        (q["resource"].as_str(), q["osScript"].as_str(), q["osScript2"].as_str()),
+        (
+            q["resource"].as_str(),
+            q["osScript"].as_str(),
+            q["osScript2"].as_str()
+        ),
         (Some("Test.fmp12"), Some("pre.sh"), Some(""))
     );
     assert!(q["fmScriptPassword"].is_null() && !j.to_string().contains("test123"));

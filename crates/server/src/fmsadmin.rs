@@ -484,12 +484,24 @@ fn command(api: &Api, o: &Opts, w: &[String], out: &mut String) -> Result<(), St
             );
         }
         ("verify", _) => {
-            let names: Vec<String> = pick(api, &w[1..])?.iter().map(|d| s(&d["filename"])).collect();
+            let names: Vec<String> = pick(api, &w[1..])?
+                .iter()
+                .map(|d| s(&d["filename"]))
+                .collect();
             let body = json!({"databases": if w.len() > 1 { names } else { vec![] }});
             let r = api.call("POST", "/server/verify", Some(body))?;
-            let failed: Vec<String> = r["failed"].as_array().into_iter().flatten().map(s).collect();
+            let failed: Vec<String> = r["failed"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(s)
+                .collect();
             for f in r["databases"].as_array().into_iter().flatten().map(s) {
-                let state = if failed.contains(&f) { "FAILED" } else { "passed" };
+                let state = if failed.contains(&f) {
+                    "FAILED"
+                } else {
+                    "passed"
+                };
                 row(out, &[format!("{f}: consistency check {state}")]);
             }
             if !failed.is_empty() {
@@ -512,7 +524,10 @@ fn command(api: &Api, o: &Opts, w: &[String], out: &mut String) -> Result<(), St
             let clients = api.call("GET", "/clients", None)?;
             let files: Vec<String> = match w.len() {
                 1 => vec![],
-                _ => pick(api, &w[1..])?.iter().map(|d| s(&d["filename"])).collect(),
+                _ => pick(api, &w[1..])?
+                    .iter()
+                    .map(|d| s(&d["filename"]))
+                    .collect(),
             };
             let to: Vec<String> = clients["clients"]
                 .as_array()
@@ -587,7 +602,10 @@ fn command(api: &Api, o: &Opts, w: &[String], out: &mut String) -> Result<(), St
         }
         ("certificate", "delete") => {
             api.call("DELETE", "/server/certificate/delete", None)?;
-            row(out, &["Certificate deleted; a self-signed one is presented".into()]);
+            row(
+                out,
+                &["Certificate deleted; a self-signed one is presented".into()],
+            );
         }
         ("certificate", "info") => {
             let r = api.call("GET", "/server/certificate/info", None)?;
@@ -724,7 +742,10 @@ mod tests {
             .map(String::from)
             .into();
         let (o, w) = parse(&a).unwrap_or_default();
-        assert_eq!((o.dest.as_deref(), o.client.as_deref()), (Some("/b"), Some("7")));
+        assert_eq!(
+            (o.dest.as_deref(), o.client.as_deref()),
+            (Some("/b"), Some("7"))
+        );
         assert_eq!(w, ["plugin", "list"]);
         assert!(parse(&["-q".to_string()]).is_err());
         assert!(parse(&["-t".to_string(), "x".to_string()]).is_err());

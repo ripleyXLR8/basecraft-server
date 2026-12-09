@@ -19,7 +19,10 @@ fn password_protected_only_and_last_opened() {
         dir.join("Bare.fmp12"),
         ok(fmp12::schema_edit::new_file("Things")),
     ));
-    ok(std::fs::copy(dir.join("Test.fmp12"), dir.join("Other.fmp12")));
+    ok(std::fs::copy(
+        dir.join("Test.fmp12"),
+        dir.join("Other.fmp12"),
+    ));
     let host = ok(Host::open_dir(&dir, basecraft_server::random_u64));
     let by = |n: &str| host.by_name(n).unwrap_or_else(|| panic!("{n}"));
     let protected = |n: &str| {
@@ -43,7 +46,10 @@ fn password_protected_only_and_last_opened() {
 
     // At start: only the files of the last run's list, and never Bare.
     let list = dir.with_extension("open.json");
-    ok(hosting::write_open_list(&list, &["Bare.fmp12".into(), "Other.fmp12".into()]));
+    ok(hosting::write_open_list(
+        &list,
+        &["Bare.fmp12".into(), "Other.fmp12".into()],
+    ));
     let last = hosting::read_open_list(&list);
     assert_eq!(last.as_deref().map(<[String]>::len), Some(2));
     let host = ok(Host::open_dir(&dir, basecraft_server::random_u64));

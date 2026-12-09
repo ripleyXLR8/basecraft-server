@@ -451,7 +451,10 @@ fn remove_admin_access_and_reset_uuid() {
 
     // A new UUID; accounts, passwords and records unchanged.
     let old = ok(tools::file_uuid(&ok(std::fs::read(&src))));
-    let out = ok(run(&format!("--resetFileUUID|{}|Admin|test123", src.display())));
+    let out = ok(run(&format!(
+        "--resetFileUUID|{}|Admin|test123",
+        src.display()
+    )));
     let to = dir.join("Test New UUID.fmp12");
     assert!(out.starts_with(&to.display().to_string()), "{out}");
     let f = ok(tools::open(&to, None));
@@ -507,8 +510,14 @@ fn upload_to_the_local_server() {
     };
     assert!(run(&cmd("localhost", "wrong")).is_err_and(|e| e.contains("212")));
     assert!(run(&cmd("example.com", "tool upload pass")).is_err());
-    assert_eq!(ok(run(&cmd("localhost", "tool upload pass"))), "Test.fmp12 uploaded");
-    assert_eq!(ok(std::fs::read(db.join("Test.fmp12"))), ok(std::fs::read(&src)));
+    assert_eq!(
+        ok(run(&cmd("localhost", "tool upload pass"))),
+        "Test.fmp12 uploaded"
+    );
+    assert_eq!(
+        ok(std::fs::read(db.join("Test.fmp12"))),
+        ok(std::fs::read(&src))
+    );
     // Never over an existing file.
     assert!(run(&cmd("127.0.0.1", "tool upload pass")).is_err_and(|e| e.contains("Test.fmp12")));
     let _ = std::fs::remove_dir_all(&dir);

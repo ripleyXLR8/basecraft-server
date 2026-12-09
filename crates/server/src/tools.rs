@@ -205,9 +205,17 @@ pub fn remove_admin_access(
     let f = open(src, key)?;
     full_access(&f, login)?;
     let sec = Security::load(&f).map_err(|e| format!("accounts: {e}"))?;
-    let full = |a: &&fmp12::security::Account| sec.set(a.privilege_set).is_some_and(|s| s.full_access());
-    if sec.accounts.iter().filter(full).any(|a| a.is_guest() && a.active) {
-        return Err("the guest account has full access: give it another privilege set first".into());
+    let full =
+        |a: &&fmp12::security::Account| sec.set(a.privilege_set).is_some_and(|s| s.full_access());
+    if sec
+        .accounts
+        .iter()
+        .filter(full)
+        .any(|a| a.is_guest() && a.active)
+    {
+        return Err(
+            "the guest account has full access: give it another privilege set first".into(),
+        );
     }
     if !sec.accounts.iter().any(|a| a.active && !full(&a)) {
         return Err("no active account without full access would be left to open the file".into());

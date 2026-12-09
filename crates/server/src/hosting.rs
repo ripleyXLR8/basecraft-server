@@ -274,8 +274,12 @@ pub fn read_open_list(path: &Path) -> Option<Vec<String>> {
 /// file).
 pub fn write_open_list(path: &Path, names: &[String]) -> io::Result<()> {
     let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, serde_json::json!({ "open": names }).to_string() + "
-")?;
+    std::fs::write(
+        &tmp,
+        serde_json::json!({ "open": names }).to_string()
+            + "
+",
+    )?;
     std::fs::rename(&tmp, path)
 }
 
@@ -383,7 +387,9 @@ impl Host {
         use std::sync::atomic::Ordering::SeqCst;
         let cap = self.psos_cap.load(SeqCst);
         self.psos_running
-            .try_update(SeqCst, SeqCst, |n| (cap == 0 || n + 1 < cap).then_some(n + 1))
+            .try_update(SeqCst, SeqCst, |n| {
+                (cap == 0 || n + 1 < cap).then_some(n + 1)
+            })
             .ok()?;
         Some(PsosRun(&self.psos_running))
     }

@@ -329,7 +329,11 @@ fn calls_are_metered() {
     let m = c.meter.take();
     assert_eq!((m.calls, m.in_progress), (2, 0));
     assert!(m.bytes_in > 24 && m.bytes_out > 24);
-    assert!(m.top.iter().any(|x| x.operation == "Connect"), "{:?}", m.top);
+    assert!(
+        m.top.iter().any(|x| x.operation == "Connect"),
+        "{:?}",
+        m.top
+    );
     assert!(m.top.iter().all(|x| x.client.contains("[127.0.0.1]")));
     let lines = basecraft_server::logs::top_call_lines(std::time::SystemTime::now(), 0, &m);
     assert_eq!(lines.len(), 2);

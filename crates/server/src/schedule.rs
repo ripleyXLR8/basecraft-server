@@ -272,7 +272,8 @@ pub fn parse(text: &str) -> Result<Vec<Schedule>, String> {
         let given: Vec<&str> = kinds.into_iter().filter(|k| !s[*k].is_null()).collect();
         let fm_script = |x: &Json, part: &str| -> Result<Task, String> {
             Ok(Task::Script {
-                database: text(x, "database").ok_or_else(|| err(&format!("{part}: no database")))?,
+                database: text(x, "database")
+                    .ok_or_else(|| err(&format!("{part}: no database")))?,
                 script: text(x, "script").ok_or_else(|| err(&format!("{part}: no script")))?,
                 parameter: text(x, "parameter").unwrap_or_default(),
                 account: text(x, "account").ok_or_else(|| err(&format!("{part}: no account")))?,
