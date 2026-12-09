@@ -369,11 +369,27 @@ pub fn rename_files(
             return Err(format!("{name}: the new name {new_stem:?} is not valid"));
         }
         let new = format!("{new_stem}.fmp12");
-        if renames.values().any(|n| n.eq_ignore_ascii_case(&new)) {
+        if work
+            .iter()
+            .any(|(_, _, n): &(_, _, String)| n.eq_ignore_ascii_case(&new))
+        {
             return Err(format!("two files would be named {new:?}"));
         }
         renames.insert(stem.to_lowercase(), new_stem);
         work.push((p, name, new));
+    }
+    // A target that is a file of the list would be overwritten before it
+    // is read.
+    let same = |a: &Path, b: &Path| {
+        std::fs::canonicalize(a).is_ok_and(|a| std::fs::canonicalize(b).is_ok_and(|b| a == b))
+    };
+    for (_, name, new) in &work {
+        let to = target.join(new);
+        if files.iter().any(|f| same(f, &to)) {
+            return Err(format!(
+                "{name}: the new name {new:?} is a file of the list"
+            ));
+        }
     }
     std::fs::create_dir_all(target).map_err(|e| format!("{}: {e}", target.display()))?;
     let mut done = Vec::new();
@@ -510,6 +526,9 @@ pub struct Args {
     pub cmd: String,
     pub pos: Vec<String>,
     pub opts: BTreeMap<&'static str, Vec<String>>,
+    /// The values given as `-`, in command-line order: option (None for
+    /// a positional argument) and index.
+    dashes: Vec<(Option<&'static str>, usize)>,
 }
 
 impl Args {
@@ -527,6 +546,9 @@ impl Args {
         };
         while let Some(a) = it.next() {
             if !is_opt(&a) {
+                if a == "-" {
+                    out.dashes.push((None, out.pos.len()));
+                }
                 out.pos.push(a);
                 continue;
             }
@@ -536,12 +558,19 @@ impl Args {
                 .find(|(l, s, _)| *l == n || *s == n)
                 .ok_or_else(|| format!("unknown option {a} for --{}", out.cmd))?;
             let v = out.opts.entry(long).or_default();
+            let dashes = &mut out.dashes;
+            let mut add = |x: String| {
+                if x == "-" {
+                    dashes.push((Some(long), v.len()));
+                }
+                v.push(x);
+            };
             match arity {
                 Flag => {}
-                One => v.push(it.next().ok_or_else(|| format!("{a} needs a value"))?),
+                One => add(it.next().ok_or_else(|| format!("{a} needs a value"))?),
                 Many => {
                     while let Some(x) = it.next_if(|x| !is_opt(x)) {
-                        v.push(x);
+                        add(x);
                     }
                 }
             }
@@ -561,11 +590,37 @@ impl Args {
     }
 }
 
-/// A secret given as `-` is the next line of standard input.
-fn secret(v: &str) -> Result<String, String> {
-    if v != "-" {
-        return Ok(v.to_string());
+impl Args {
+    /// Replaces each secret given as `-` (the account password,
+    /// `-encryption_key`, `-passcode`, `-new_password`) with the next
+    /// line of `next`, in command-line order.
+    pub fn read_secrets(
+        &mut self,
+        mut next: impl FnMut() -> Result<String, String>,
+    ) -> Result<(), String> {
+        let password = match self.cmd.as_str() {
+            "renameFiles" => Some(1),
+            "recover" | "checkConsistency" => None,
+            _ => Some(2),
+        };
+        for (opt, i) in std::mem::take(&mut self.dashes) {
+            let slot = match opt {
+                None if Some(i) == password => self.pos.get_mut(i),
+                Some(o @ ("encryption_key" | "passcode" | "new_password")) => {
+                    self.opts.get_mut(o).and_then(|v| v.get_mut(i))
+                }
+                _ => None,
+            };
+            if let Some(slot) = slot {
+                *slot = next()?;
+            }
+        }
+        Ok(())
     }
+}
+
+/// The next line of standard input.
+fn stdin_line() -> Result<String, String> {
     let mut line = String::new();
     std::io::stdin()
         .lock()
@@ -588,14 +643,14 @@ pub fn cli(args: impl IntoIterator<Item = String>) -> ExitCode {
         }
         _ => {}
     }
-    let a = match Args::parse(args) {
+    let mut a = match Args::parse(args) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("{e}\n{USAGE}");
             return ExitCode::from(2);
         }
     };
-    match run(&a) {
+    match a.read_secrets(stdin_line).and_then(|()| run(&a)) {
         Ok(text) => {
             if !a.flag("quiet") && !text.is_empty() {
                 println!("{text}");
@@ -611,8 +666,7 @@ pub fn cli(args: impl IntoIterator<Item = String>) -> ExitCode {
 
 /// Runs a parsed command; the text to print.
 pub fn run(a: &Args) -> Result<String, String> {
-    let key = a.one("encryption_key").map(secret).transpose()?;
-    let key = key.as_deref();
+    let key = a.one("encryption_key");
     let force = a.flag("force");
     let file = |i: usize| -> Result<PathBuf, String> {
         a.pos
@@ -624,7 +678,7 @@ pub fn run(a: &Args) -> Result<String, String> {
         match (a.pos.get(at), a.pos.get(at + 1)) {
             (Some(u), Some(p)) => Ok(Login {
                 user: u.clone(),
-                password: secret(p)?,
+                password: p.clone(),
             }),
             _ => Err("the account name and password of a full-access account are required".into()),
         }
@@ -665,11 +719,7 @@ pub fn run(a: &Args) -> Result<String, String> {
             let src = file(0)?;
             let dest = target(&src, "Encrypted");
             let new = NewKey {
-                passcode: a
-                    .one("passcode")
-                    .map(secret)
-                    .transpose()?
-                    .unwrap_or_default(),
+                passcode: a.one("passcode").unwrap_or_default().into(),
                 shared_id: a.one("sharedID").unwrap_or_default().into(),
                 hint: a.one("passcode_hint").unwrap_or_default().into(),
             };
@@ -687,12 +737,8 @@ pub fn run(a: &Args) -> Result<String, String> {
             let account = a
                 .one("target_useraccount")
                 .ok_or("-target_useraccount is required")?;
-            let np = a
-                .one("new_password")
-                .map(secret)
-                .transpose()?
-                .unwrap_or_default();
-            change_account_password(&src, &login(1)?, key, account, &np)?;
+            let np = a.one("new_password").unwrap_or_default();
+            change_account_password(&src, &login(1)?, key, account, np)?;
             Ok(format!("password of {account:?} changed"))
         }
         "recover" => {
@@ -871,6 +917,21 @@ mod tests {
         assert!(parse("--copy a -p x").is_err());
         assert!(parse("--removeAdminAccess a").is_err());
         assert!(parse("--copy a -t").is_err());
+    }
+
+    #[test]
+    fn secrets_in_order() {
+        let mut lines = ["one", "two", "three"].into_iter().map(String::from);
+        let mut a = parse("--changeAccountPassword f A - -np - -tu - -e -").unwrap_or_default();
+        assert!(
+            a.read_secrets(|| lines.next().ok_or_else(|| "eof".to_string()))
+                .is_ok()
+        );
+        assert_eq!(a.pos[2], "one");
+        assert_eq!(a.one("new_password"), Some("two"));
+        // -target_useraccount is not a secret.
+        assert_eq!(a.one("target_useraccount"), Some("-"));
+        assert_eq!(a.one("encryption_key"), Some("three"));
     }
 
     #[test]

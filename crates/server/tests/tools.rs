@@ -307,19 +307,49 @@ fn rename_files() {
         &ok(tools::open(&out.join("Prod.fmp12"), None)),
         &admin(),
     ));
-    // Two files may not get the same name.
-    assert!(
-        tools::rename_files(
-            &[src.clone(), dir.join("Other Test.fmp12")],
-            &admin(),
-            None,
-            "Test",
-            "",
-            &out,
-            true
-        )
-        .is_err()
+    // Two files may not get the same name: a1 and a both become a.
+    let a = dir.join("a.fmp12");
+    let a1 = dir.join("a1.fmp12");
+    ok(std::fs::copy(&src, &a));
+    ok(std::fs::copy(&src, &a1));
+    let before = ok(std::fs::read(&a));
+    let r = tools::rename_files(
+        &[a1.clone(), a.clone()],
+        &admin(),
+        None,
+        "1",
+        "",
+        &dir,
+        true,
     );
+    assert!(r.as_ref().is_err_and(|e| e.contains("two files")), "{r:?}");
+    // The same stem in two folders.
+    let sub = dir.join("sub");
+    ok(std::fs::create_dir_all(&sub));
+    ok(std::fs::copy(&src, sub.join("a.fmp12")));
+    let r = tools::rename_files(
+        &[a.clone(), sub.join("a.fmp12")],
+        &admin(),
+        None,
+        "a",
+        "b",
+        &out,
+        true,
+    );
+    assert!(r.as_ref().is_err_and(|e| e.contains("two files")), "{r:?}");
+    // A target that is another file of the list: ab -> abb, abb -> abbbb.
+    let ab = dir.join("ab.fmp12");
+    let abb = dir.join("abb.fmp12");
+    ok(std::fs::copy(&src, &ab));
+    ok(std::fs::copy(&src, &abb));
+    let r = tools::rename_files(&[ab, abb], &admin(), None, "b", "bb", &dir, true);
+    assert!(
+        r.as_ref().is_err_and(|e| e.contains("file of the list")),
+        "{r:?}"
+    );
+    // Nothing was written.
+    assert_eq!(ok(std::fs::read(&a)), before);
+    assert!(!dir.join("abbbb.fmp12").exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -352,6 +382,33 @@ fn command_line() {
     // The password is never printed.
     let all = [out.stdout, out.stderr].concat();
     assert!(!String::from_utf8_lossy(&all).contains("nope"));
+    // Secrets given as - are read in command-line order.
+    let enc = dir.join("enc.fmp12");
+    let enc = enc.to_string_lossy();
+    let out = tool(
+        &[
+            "--enableEncryption",
+            &s,
+            "Admin",
+            "-",
+            "-s",
+            "id",
+            "-p",
+            "-",
+            "-t",
+            &enc,
+        ],
+        "test123\nthe key\n",
+    );
+    assert!(out.status.success(), "{out:?}");
+    ok(tools::open(Path::new(&*enc), Some("the key")));
+    let cp = dir.join("cp.fmp12");
+    let cp = cp.to_string_lossy();
+    let out = tool(
+        &["--copy", &enc, "Admin", "-", "-e", "-", "-t", &cp],
+        "test123\nthe key\n",
+    );
+    assert!(out.status.success(), "{out:?}");
     assert_eq!(tool(&["--bogus"], "").status.code(), Some(2));
     assert!(tool(&["--help"], "").status.success());
     let _ = std::fs::remove_dir_all(&dir);
