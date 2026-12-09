@@ -111,9 +111,7 @@ pub struct State {
     pub idle: Duration,
     /// `PATCH /server/status` STOPPED: every file closed.
     stopped: AtomicBool,
-    /// `PATCH /fmdapi/config`.
-    // ponytail: in memory, back on at each start; persist with the other
-    // settings once the server has a settings file.
+    /// `PATCH /fmdapi/config`; saved in the settings (`dataAPI.enabled`).
     data_api_off: AtomicBool,
     /// One edit of the schedule file at a time.
     schedule_edit: Mutex<()>,
@@ -134,6 +132,10 @@ impl Default for State {
 impl State {
     pub fn data_api_enabled(&self) -> bool {
         !self.data_api_off.load(Ordering::Relaxed)
+    }
+
+    pub fn set_data_api(&self, on: bool) {
+        self.data_api_off.store(!on, Ordering::Relaxed);
     }
 }
 
@@ -226,29 +228,34 @@ pub fn handle(cfg: &Config, req: &Req, local: bool) -> Reply {
         })),
         ("GET", ["server", "status"]) => ok(json!({"status": server_status(cfg)})),
         ("PATCH", ["server", "status"]) => set_server_status(cfg, &body),
-        ("GET", ["server", "config", "general"]) => ok(json!({
-            "maxFiles": 256,
-            "maxProConnections": cfg.host.max_clients,
-            "openDatabasesOnStart": true,
-            "onlyOpenLastOpenedDatabases": false,
-            "useSchedules": cfg.scheduler.is_some(),
-            "autostartDBS": true,
-            "autostartWPE": false,
-            "autostartAIServer": false,
+        ("GET", ["server", "config", "general"]) => ok(settings_of(cfg, "general")),
+        ("PATCH", ["server", "config", "general"]) => change(cfg, "general", &body),
+        ("GET", ["server", "config", "security"]) => ok(json!({
+            "requireSecureDB": settings_of(cfg, "security")["requireSecureDB"],
         })),
-        ("GET", ["server", "config", "security"]) => ok(json!({"requireSecureDB": false})),
+        ("PATCH", ["server", "config", "security"]) => {
+            match body
+                .as_object()
+                .map(|o| o.keys().all(|k| k == "requireSecureDB"))
+            {
+                Some(true) => match change(cfg, "security", &body) {
+                    r if r.status == 200 => ok(json!({
+                        "requireSecureDB": settings_of(cfg, "security")["requireSecureDB"],
+                    })),
+                    r => r,
+                },
+                _ => bad("only requireSecureDB can be set"),
+            }
+        }
         ("GET", ["fmdapi", "config"]) => ok(json!({"enabled": cfg.admin_api.data_api_enabled()})),
         ("PATCH", ["fmdapi", "config"]) => match body["enabled"].as_bool() {
-            Some(on) => {
-                cfg.admin_api.data_api_off.store(!on, Ordering::Relaxed);
-                eprintln!(
-                    "admin api: Data API {}",
-                    if on { "enabled" } else { "disabled" }
-                );
-                ok(json!({"enabled": on}))
-            }
+            Some(on) => match cfg.change_settings("dataAPI", &json!({"enabled": on})) {
+                Ok(_) => ok(json!({"enabled": on})),
+                Err(e) => bad(&e),
+            },
             None => bad("enabled must be true or false"),
         },
+        ("POST", ["server", "backup"]) => backup(cfg, &body),
         ("GET", ["databases"]) => databases(cfg),
         ("PATCH", ["databases"]) => {
             let mut out = Vec::new();
@@ -309,6 +316,52 @@ pub fn handle(cfg: &Config, req: &Req, local: bool) -> Reply {
             "Not supported by basecraft-server",
             json!({}),
         ),
+    }
+}
+
+fn settings_of(cfg: &Config, section: &str) -> Json {
+    cfg.settings
+        .lock()
+        .map(|s| s.section(section))
+        .unwrap_or_default()
+}
+
+fn change(cfg: &Config, section: &str, body: &Json) -> Reply {
+    match cfg.change_settings(section, body) {
+        Ok(j) => ok(j),
+        Err(e) => bad(&e),
+    }
+}
+
+/// `POST /server/backup` (basecraft-server's own, for `fmsadmin backup`;
+/// not in FileMaker Server's Admin API): an on-demand backup into the
+/// default backup folder of every hosted file, or of `databases`, with
+/// `keep`, `clone` and `verify`.
+fn backup(cfg: &Config, b: &Json) -> Reply {
+    let Some(s) = &cfg.scheduler else {
+        return conflict("No backup folder: start with --backups DIR");
+    };
+    let only: Vec<String> = b["databases"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
+    if let Some(n) = only.iter().find(|n| cfg.host.by_name(n).is_none()) {
+        return reply_text(404, NO_FILE, &format!("Database not found: {n}"), json!({}));
+    }
+    let opts = crate::backup::Options {
+        keep: b["keep"].as_u64().unwrap_or(0) as usize,
+        verify: b["verify"].as_bool().unwrap_or(false),
+        clone: b["clone"].as_bool().unwrap_or(false),
+    };
+    match s.backup_now(&only, opts) {
+        Ok(r) => ok(json!({
+            "folder": r.dir.display().to_string(),
+            "databases": r.files,
+            "failed": r.failed,
+        })),
+        Err(e) => conflict(&e),
     }
 }
 

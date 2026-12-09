@@ -1,0 +1,569 @@
+//! `basecraft-server fmsadmin` (ADM-02, docs/admin/fmsadmin.md): the
+//! commonly used commands of FileMaker Server's `fmsadmin`, from the
+//! public Claris documentation. It talks to the server running on this
+//! machine through the Admin API (API-03) on the HTTPS port's loopback
+//! address, where a login may travel in clear, logged in as the server
+//! administrator; it logs out when done.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::process::ExitCode;
+use std::time::Duration;
+
+use serde_json::{Value as Json, json};
+
+use crate::settings::{self, Settings};
+
+pub const HELP: &str = "usage: basecraft-server fmsadmin [options] COMMAND
+commands:
+  list files|clients|schedules      hosted files, connected clients, schedules
+  open|close|pause|resume [FILE...] all files, or those named (name or id)
+  disconnect client [ID]            one client, or all of them
+  backup [FILE...]                  back up now into the default backup folder
+  run schedule ID                   run a schedule now
+  get serverconfig                  the general settings
+  set serverconfig NAME=VALUE...    change general settings
+  start|stop|restart server         open or close every hosted file
+  status [file NAME | client ID]    the server, a file or a client
+  help
+options:
+  -u USER       the server administrator (asked when missing)
+  -p PASSWORD   asked on standard input when missing
+  -y            no confirmation (none is asked)
+  -s            more columns in lists
+  -m MESSAGE    message for close and disconnect
+  -t SECONDS    grace time for disconnect
+  -k N          backups to keep;  -x  clone too;  --verify  check each copy
+  --port N      the server's HTTPS port (default 443, or from --config)
+  --config FILE the server's settings file";
+
+#[derive(Default)]
+pub struct Opts {
+    pub user: Option<String>,
+    pub password: Option<String>,
+    pub port: Option<u16>,
+    pub stats: bool,
+    pub message: Option<String>,
+    pub grace: u64,
+    pub keep: u64,
+    pub clone: bool,
+    pub verify: bool,
+}
+
+/// Splits options from the command words.
+pub fn parse(args: &[String]) -> Result<(Opts, Vec<String>), String> {
+    let mut o = Opts::default();
+    let mut words = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let mut val = || it.next().cloned().ok_or(format!("{a} needs a value"));
+        match a.as_str() {
+            "-u" | "--username" => o.user = Some(val()?),
+            "-p" | "--password" => o.password = Some(val()?),
+            "-y" | "--yes" => {}
+            "-s" | "--stats" => o.stats = true,
+            "-x" | "--clone" => o.clone = true,
+            "--verify" => o.verify = true,
+            "-m" | "--message" => o.message = Some(val()?),
+            "-t" | "--gracetime" => o.grace = val()?.parse().map_err(|_| "-t needs seconds")?,
+            "-k" | "--keep" => o.keep = val()?.parse().map_err(|_| "-k needs a number")?,
+            "--port" => o.port = Some(val()?.parse().map_err(|_| "--port needs a port")?),
+            "--config" => {
+                let s = Settings::load(val()?.as_ref())?;
+                o.port = o.port.or(Some(s.int("server", "httpsPort") as u16));
+            }
+            x if x.starts_with('-') && x.len() > 1 => return Err(format!("unknown option {x}")),
+            _ => words.push(keyword(a, words.len())),
+        }
+    }
+    Ok((o, words))
+}
+
+/// Command words are case-insensitive (`LIST FILES`); file names and
+/// values keep their case.
+fn keyword(w: &str, at: usize) -> String {
+    const WORDS: [&str; 8] = [
+        "files",
+        "clients",
+        "schedules",
+        "client",
+        "file",
+        "server",
+        "schedule",
+        "serverconfig",
+    ];
+    let l = w.to_lowercase();
+    if at == 0 || WORDS.contains(&l.as_str()) {
+        l
+    } else {
+        w.to_string()
+    }
+}
+
+fn ask(prompt: &str) -> Option<String> {
+    eprint!("{prompt}: ");
+    let mut l = String::new();
+    std::io::stdin().lock().read_line(&mut l).ok()?;
+    Some(l.trim_end_matches(['\r', '\n']).to_string())
+}
+
+pub fn main(args: &[String]) -> ExitCode {
+    let (mut o, words) = match parse(args) {
+        Ok(x) => x,
+        Err(e) => {
+            eprintln!("{e}\n{HELP}");
+            return ExitCode::from(2);
+        }
+    };
+    if words.is_empty() || words[0] == "help" {
+        println!("{HELP}");
+        return ExitCode::SUCCESS;
+    }
+    if o.user.is_none() {
+        o.user = ask("username");
+    }
+    if o.password.is_none() {
+        o.password = ask("password");
+    }
+    let mut out = String::new();
+    let r = run(&o, &words, &mut out);
+    print!("{out}");
+    match r {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn b64(data: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut s = String::new();
+    for c in data.chunks(3) {
+        let n = c
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, b)| n | u32::from(*b) << (16 - 8 * i));
+        for i in 0..4 {
+            s.push(if i <= c.len() {
+                A[(n >> (18 - 6 * i) & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+    }
+    s
+}
+
+fn pct(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// An Admin API session with the local server.
+pub struct Api {
+    port: u16,
+    auth: String,
+}
+
+impl Api {
+    /// The `response` of a request, or the error's code and text.
+    pub fn call(&self, method: &str, path: &str, body: Option<Json>) -> Result<Json, String> {
+        let body = body.map(|b| b.to_string()).unwrap_or_default();
+        let mut s = TcpStream::connect(("127.0.0.1", self.port))
+            .map_err(|e| format!("no server on port {}: {e}", self.port))?;
+        let _ = s.set_read_timeout(Some(Duration::from_secs(600)));
+        let head = format!(
+            "{method} /fmi/admin/api/v2{path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            self.auth,
+            body.len()
+        );
+        s.write_all(head.as_bytes()).map_err(|e| e.to_string())?;
+        let mut r = BufReader::new(s);
+        let mut line = String::new();
+        r.read_line(&mut line).map_err(|e| e.to_string())?;
+        let mut len = 0;
+        loop {
+            let mut h = String::new();
+            r.read_line(&mut h).map_err(|e| e.to_string())?;
+            if h.trim().is_empty() {
+                break;
+            }
+            if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                len = v.trim().parse().unwrap_or(0);
+            }
+        }
+        let mut b = vec![0; len];
+        r.read_exact(&mut b).map_err(|e| e.to_string())?;
+        let j: Json =
+            serde_json::from_slice(&b).map_err(|_| format!("bad reply: {}", line.trim()))?;
+        let m = &j["messages"][0];
+        match m["code"].as_str() {
+            Some("0") => Ok(j["response"].clone()),
+            Some(c) => Err(format!("{c} ({})", m["text"].as_str().unwrap_or(""))),
+            None => Err(format!("bad reply: {}", line.trim())),
+        }
+    }
+
+    /// Logs in as the administrator.
+    pub fn login(port: u16, user: &str, password: &str) -> Result<Api, String> {
+        let basic = Api {
+            port,
+            auth: format!("Basic {}", b64(format!("{user}:{password}").as_bytes())),
+        };
+        let r = basic.call("POST", "/user/auth", None)?;
+        let token = r["token"].as_str().ok_or("no token")?;
+        Ok(Api {
+            port,
+            auth: format!("Bearer {token}"),
+        })
+    }
+
+    pub fn logout(&self) {
+        if let Some(t) = self.auth.strip_prefix("Bearer ") {
+            let _ = self.call("DELETE", &format!("/user/auth/{t}"), None);
+        }
+    }
+}
+
+/// Runs one command; what it prints goes to `out`.
+pub fn run(o: &Opts, words: &[String], out: &mut String) -> Result<(), String> {
+    let api = Api::login(
+        o.port.unwrap_or(443),
+        o.user.as_deref().unwrap_or_default(),
+        o.password.as_deref().unwrap_or_default(),
+    )?;
+    let r = command(&api, o, words, out);
+    api.logout();
+    r
+}
+
+fn s(j: &Json) -> String {
+    match j {
+        Json::String(s) => s.clone(),
+        Json::Null => String::new(),
+        x => x.to_string(),
+    }
+}
+
+fn row(out: &mut String, cols: &[String]) {
+    out.push_str(&cols.join("\t"));
+    out.push('\n');
+}
+
+/// The databases named in `names` (name with or without the extension,
+/// or id); all of them when `names` is empty.
+fn pick(api: &Api, names: &[String]) -> Result<Vec<Json>, String> {
+    let all = api.call("GET", "/databases", None)?["databases"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    if names.is_empty() {
+        return Ok(all);
+    }
+    names
+        .iter()
+        .map(|n| {
+            let l = n.to_lowercase();
+            all.iter()
+                .find(|d| {
+                    let f = s(&d["filename"]).to_lowercase();
+                    s(&d["id"]) == *n || f == l || f.strip_suffix(".fmp12") == Some(&l)
+                })
+                .cloned()
+                .ok_or(format!("802 (Database not found: {n})"))
+        })
+        .collect()
+}
+
+fn command(api: &Api, o: &Opts, w: &[String], out: &mut String) -> Result<(), String> {
+    let word = |i: usize| w.get(i).map_or("", String::as_str);
+    match (word(0), word(1)) {
+        ("list", "files") => {
+            let r = api.call("GET", "/databases", None)?;
+            if o.stats {
+                row(
+                    out,
+                    &[
+                        "ID",
+                        "File",
+                        "Clients",
+                        "Size",
+                        "Status",
+                        "Enabled Extended Privileges",
+                    ]
+                    .map(String::from),
+                );
+            }
+            for d in r["databases"].as_array().into_iter().flatten() {
+                if o.stats {
+                    let ext: Vec<String> = d["enabledExtPrivileges"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(s)
+                        .collect();
+                    row(
+                        out,
+                        &[
+                            s(&d["id"]),
+                            s(&d["filename"]),
+                            s(&d["clients"]),
+                            s(&d["size"]),
+                            s(&d["status"]),
+                            ext.join(" "),
+                        ],
+                    );
+                } else {
+                    row(out, &[format!("{}{}", s(&d["folder"]), s(&d["filename"]))]);
+                }
+            }
+        }
+        ("list", "clients") => {
+            let r = api.call("GET", "/clients", None)?;
+            let mut head = vec!["Client ID", "User Name", "Computer Name", "Ext Privilege"];
+            if o.stats {
+                head.extend(["IP Address", "Connect Time", "Duration", "Files"]);
+            }
+            row(out, &head.iter().map(|x| x.to_string()).collect::<Vec<_>>());
+            for c in r["clients"].as_array().into_iter().flatten() {
+                let mut cols = vec![
+                    s(&c["id"]),
+                    s(&c["userName"]),
+                    s(&c["computerName"]),
+                    s(&c["extpriv"]),
+                ];
+                if o.stats {
+                    let files: Vec<String> = c["guestFiles"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|f| s(&f["filename"]))
+                        .collect();
+                    cols.extend([
+                        s(&c["ipaddress"]),
+                        s(&c["connectTime"]),
+                        s(&c["connectDuration"]),
+                        files.join(", "),
+                    ]);
+                }
+                row(out, &cols);
+            }
+        }
+        ("list", "schedules") => {
+            let r = api.call("GET", "/schedules", None)?;
+            row(out, &["ID", "Name", "Type", "Enabled"].map(String::from));
+            for x in r["schedules"].as_array().into_iter().flatten() {
+                let kind = if x["backupType"].is_object() {
+                    "Backup"
+                } else {
+                    "Script"
+                };
+                row(
+                    out,
+                    &[s(&x["id"]), s(&x["name"]), kind.into(), s(&x["enabled"])],
+                );
+            }
+        }
+        (verb @ ("open" | "close" | "pause" | "resume"), _) => {
+            let status = match verb {
+                "open" => "OPENED",
+                "close" => "CLOSED",
+                "pause" => "PAUSED",
+                _ => "RESUMED",
+            };
+            let mut body = json!({"status": status});
+            if let Some(m) = &o.message {
+                body["messageText"] = json!(m);
+            }
+            for d in pick(api, &w[1..])? {
+                let id = s(&d["id"]);
+                match api.call("PATCH", &format!("/databases/{id}"), Some(body.clone())) {
+                    Ok(r) => row(
+                        out,
+                        &[format!(
+                            "{}: {}",
+                            s(&d["filename"]),
+                            s(&r["database"]["status"])
+                        )],
+                    ),
+                    // Already in that state: as fmsadmin, a note, not a failure.
+                    Err(e) if e.starts_with("3 ") => row(
+                        out,
+                        &[format!("{}: {}", s(&d["filename"]), s(&d["status"]))],
+                    ),
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        ("disconnect", "client") => {
+            let ids: Vec<String> = match w.get(2) {
+                Some(id) => vec![id.clone()],
+                None => api.call("GET", "/clients", None)?["clients"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|c| s(&c["id"]))
+                    .collect(),
+            };
+            for id in ids {
+                let mut q = format!("?graceTime={}", o.grace);
+                if let Some(m) = &o.message {
+                    q += &format!("&messageText={}", pct(m));
+                }
+                api.call("DELETE", &format!("/clients/{}{q}", pct(&id)), None)?;
+                row(out, &[format!("Client {id} disconnected")]);
+            }
+        }
+        ("backup", _) => {
+            let body = json!({
+                "databases": w[1..],
+                "keep": o.keep,
+                "clone": o.clone,
+                "verify": o.verify,
+            });
+            let r = api.call("POST", "/server/backup", Some(body))?;
+            for f in r["databases"].as_array().into_iter().flatten() {
+                row(out, &[format!("Backed up: {}", s(f))]);
+            }
+            row(out, &[format!("Folder: {}", s(&r["folder"]))]);
+            if r["failed"].as_array().is_some_and(|f| !f.is_empty()) {
+                return Err(format!("verification failed: {}", r["failed"]));
+            }
+        }
+        ("run", "schedule") if w.len() == 3 => {
+            let r = api.call(
+                "PATCH",
+                &format!("/schedules/{}", pct(&w[2])),
+                Some(json!({"status": "RUNNING"})),
+            )?;
+            row(
+                out,
+                &[format!("Schedule {} run", s(&r["schedule"]["name"]))],
+            );
+        }
+        ("get", "serverconfig") => {
+            let r = api.call("GET", "/server/config/general", None)?;
+            show_config(&r, out);
+        }
+        ("set", "serverconfig") if w.len() > 2 => {
+            let mut body = json!({});
+            for kv in &w[2..] {
+                let (k, v) = kv
+                    .split_once('=')
+                    .ok_or(format!("{kv}: NAME=VALUE expected"))?;
+                let key = settings::general_key(k.trim()).ok_or(format!("unknown setting {k}"))?;
+                body[key] = settings::parse_value(v.trim());
+            }
+            let r = api.call("PATCH", "/server/config/general", Some(body))?;
+            show_config(&r, out);
+        }
+        (verb @ ("start" | "stop" | "restart"), "server") => {
+            let steps: &[&str] = match verb {
+                "start" => &["RUNNING"],
+                "stop" => &["STOPPED"],
+                _ => &["STOPPED", "RUNNING"],
+            };
+            for st in steps {
+                let r = api.call("PATCH", "/server/status", Some(json!({"status": st})))?;
+                row(out, &[format!("Server {}", s(&r["status"]))]);
+            }
+        }
+        ("status", "") => {
+            let r = api.call("GET", "/server/status", None)?;
+            row(out, &[format!("Server: {}", s(&r["status"]))]);
+        }
+        ("status", "file") if w.len() == 3 => {
+            for d in pick(api, &w[2..])? {
+                row(
+                    out,
+                    &[format!(
+                        "{}: {}, {} client(s)",
+                        s(&d["filename"]),
+                        s(&d["status"]),
+                        s(&d["clients"])
+                    )],
+                );
+            }
+        }
+        ("status", "client") if w.len() == 3 => {
+            let r = api.call("GET", "/clients", None)?;
+            let c = r["clients"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|c| s(&c["id"]) == w[2])
+                .ok_or(format!("no client {}", w[2]))?;
+            row(
+                out,
+                &[format!(
+                    "Client {}: {} ({}), connected {}",
+                    s(&c["id"]),
+                    s(&c["userName"]),
+                    s(&c["computerName"]),
+                    s(&c["connectTime"])
+                )],
+            );
+            for f in c["guestFiles"].as_array().into_iter().flatten() {
+                row(
+                    out,
+                    &[format!(
+                        "  {} as {}",
+                        s(&f["filename"]),
+                        s(&f["accountName"])
+                    )],
+                );
+            }
+        }
+        _ => return Err(format!("unknown command: {}\n{HELP}", w.join(" "))),
+    }
+    Ok(())
+}
+
+/// `Name = value` lines, with the `fmsadmin` names where there is one.
+fn show_config(r: &Json, out: &mut String) {
+    for (k, v) in r.as_object().into_iter().flatten() {
+        let name = settings::SERVERCONFIG
+            .iter()
+            .find(|(_, api)| api == k)
+            .map_or(k.as_str(), |(n, _)| n);
+        row(out, &[format!("{name} = {}", s(v))]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn options_and_words() {
+        let a: Vec<String> = [
+            "-u", "admin", "-p", "pw", "LIST", "Files", "-s", "close", "My File",
+        ]
+        .map(String::from)
+        .into();
+        let (o, w) = parse(&a).unwrap_or_default();
+        assert_eq!(
+            (o.user.as_deref(), o.password.as_deref(), o.stats),
+            (Some("admin"), Some("pw"), true)
+        );
+        assert_eq!(w, ["list", "files", "close", "My File"]);
+        assert!(parse(&["-q".to_string()]).is_err());
+        assert!(parse(&["-t".to_string(), "x".to_string()]).is_err());
+    }
+
+    #[test]
+    fn encodings() {
+        assert_eq!(b64(b"admin:correct horse"), "YWRtaW46Y29ycmVjdCBob3JzZQ==");
+        assert_eq!(b64(b"ab"), "YWI=");
+        assert_eq!(b64(b"abc"), "YWJj");
+        assert_eq!(pct("see you & bye"), "see%20you%20%26%20bye");
+    }
+}

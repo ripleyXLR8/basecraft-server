@@ -140,12 +140,12 @@ Limit: the script engine cannot be stopped mid-script, so a run past its time li
 
 ## 4. Log
 
-Schedule events go to the server's standard error in the `Event.log` layout (§1.4), with id 0 where FileMaker Server's id is not known:
+Schedule events go to the server's standard error and, with a logs folder, to `Event.log` ([logs.md](logs.md)), with id 0 where FileMaker Server's id is not known:
 
 ```
-2026-12-04 00:00:01 +0100	Information	0	HOST	Schedule "Daily" running.
-2026-12-04 00:00:01 +0100	Information	0	HOST	Schedule "Daily": 3 file(s) backed up to D:/Backups/Daily_2026-12-04_0000.
-2026-12-04 00:00:01 +0100	Information	0	HOST	Schedule "Daily" completed.
+2026-12-04 00:00:01.250 +0100	Information	0	HOST	Schedule "Daily" running.
+2026-12-04 00:00:01.250 +0100	Information	0	HOST	Schedule "Daily": 3 file(s) backed up to D:/Backups/Daily_2026-12-04_0000.
+2026-12-04 00:00:01.250 +0100	Information	0	HOST	Schedule "Daily" completed.
 ```
 
 ## 5. Not done

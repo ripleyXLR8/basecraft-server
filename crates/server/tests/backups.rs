@@ -242,7 +242,7 @@ fn script_schedule_edits_records() {
         .map_or(0, |st| st.all_records(&table).len());
     assert_eq!(n, 4);
     // A backup schedule without a folder fails, an on-demand backup too.
-    assert!(s.backup_now().is_err());
+    assert!(s.backup_now(&[], Default::default()).is_err());
     let _ = std::fs::remove_file(&file);
     let _ = std::fs::remove_dir_all(&dir);
 }

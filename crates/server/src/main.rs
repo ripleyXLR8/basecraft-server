@@ -3,12 +3,17 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use basecraft_server::{Config, hosting, random_u64, serve, tls};
+use basecraft_server::settings::Settings;
+use basecraft_server::{Config, hosting, logs as log, random_u64, serve, tls};
+use serde_json::json;
 
-const USAGE: &str = "usage: basecraft-server [--port N] [--bind IP] [--name NAME] [--databases DIR]                      [--tls-cert PEM --tls-key PEM | --tls-self-signed] [--https-port N] [--max-body-mb N]
+const USAGE: &str = "usage: basecraft-server [--port N] [--bind IP] [--name NAME] [--databases DIR]
+                       [--tls-cert PEM --tls-key PEM | --tls-self-signed] [--https-port N] [--max-body-mb N]
                        [--backups DIR] [--schedules FILE]
                        [--allow-ip CIDR,...] [--deny-ip CIDR,...] [--max-clients N]
                        [--idle-minutes N] [--list-all-files] [--admin FILE]
+                       [--config FILE] [--logs DIR]
+       basecraft-server fmsadmin COMMAND ...   (basecraft-server fmsadmin help)
        basecraft-server admin-password --user NAME --file FILE   (password read from standard input)
        basecraft-server backup --databases DIR --to DIR [--name NAME] [--keep N] [--verify] [--clone]";
 
@@ -129,110 +134,145 @@ fn admin_password_cmd(args: impl Iterator<Item = String>) -> ExitCode {
     }
 }
 
-fn main() -> ExitCode {
-    // ponytail: IPv4 only by default (NET-01 B-1 wants IPv4 and IPv6); use --bind :: for IPv6.
-    let mut bind = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
-    let mut port = 5003u16;
-    // FileMaker Pro uploads container data above about 1 MB there (0: off).
-    let mut https_port = 443u16;
-    let mut name = std::env::var("COMPUTERNAME")
-        .or_else(|_| std::env::var("HOSTNAME"))
-        .unwrap_or_else(|_| "basecraft".into());
-    let mut databases: Option<PathBuf> = None;
-    let mut cert: Option<PathBuf> = None;
-    let mut key: Option<PathBuf> = None;
-    let mut self_signed = false;
-    let mut max_body = basecraft_server::DEFAULT_MAX_BODY;
-
-    let mut backups: Option<PathBuf> = None;
-    let mut schedules: Option<PathBuf> = None;
-    let mut access = basecraft_server::access::Access::default();
-    let (mut max_clients, mut idle_minutes, mut list_all) = (0usize, 0u64, false);
-
-    let mut args = std::env::args().skip(1).peekable();
-    if args.peek().map(String::as_str) == Some("backup") {
-        args.next();
-        return backup_cmd(args);
-    }
-    if args.peek().map(String::as_str) == Some("admin-password") {
-        args.next();
-        return admin_password_cmd(args);
-    }
-    let mut admin = None;
+/// Applies the command-line options onto the settings (ADM-01).
+fn apply_args(st: &mut Settings, mut args: impl Iterator<Item = String>) -> Result<(), String> {
     while let Some(a) = args.next() {
-        if a == "--tls-self-signed" {
-            self_signed = true;
+        let flag = match a.as_str() {
+            "--tls-self-signed" => Some(("server", "tlsSelfSigned")),
+            "--list-all-files" => Some(("security", "listAllFiles")),
+            _ => None,
+        };
+        if let Some((sec, key)) = flag {
+            st.set(sec, key, json!(true))?;
             continue;
         }
-        if a == "--list-all-files" {
-            list_all = true;
-            continue;
+        let v = args.next().ok_or(USAGE)?;
+        let num = |v: &str| {
+            v.parse::<u64>()
+                .map(|n| json!(n))
+                .map_err(|_| format!("{a}: {v:?} is not a number"))
+        };
+        let (sec, key, val) = match a.as_str() {
+            "--config" => continue,
+            "--port" => ("server", "port", num(&v)?),
+            "--https-port" => ("server", "httpsPort", num(&v)?),
+            "--max-body-mb" => ("server", "maxBodyMB", num(&v)?),
+            "--bind" => {
+                v.parse::<IpAddr>().map_err(|e| format!("--bind: {e}"))?;
+                ("server", "bind", json!(v))
+            }
+            "--name" => ("server", "name", json!(v)),
+            "--databases" => ("server", "databases", json!(v)),
+            "--backups" => ("server", "backups", json!(v)),
+            "--schedules" => ("server", "schedules", json!(v)),
+            "--admin" => ("server", "admin", json!(v)),
+            "--logs" => ("server", "logs", json!(v)),
+            "--tls-cert" => ("server", "tlsCert", json!(v)),
+            "--tls-key" => ("server", "tlsKey", json!(v)),
+            "--max-clients" => ("general", "maxProConnections", num(&v)?),
+            "--idle-minutes" => ("security", "idleMinutes", num(&v)?),
+            "--allow-ip" | "--deny-ip" => {
+                basecraft_server::access::parse_list(&v).map_err(|e| format!("{a}: {e}"))?;
+                let key = if a == "--allow-ip" {
+                    "allowIP"
+                } else {
+                    "denyIP"
+                };
+                let mut l = st.list("security", key);
+                l.extend(
+                    v.split(',')
+                        .map(|x| x.trim().to_string())
+                        .filter(|x| !x.is_empty()),
+                );
+                ("security", key, json!(l))
+            }
+            _ => return Err(USAGE.into()),
+        };
+        st.set(sec, key, val)?;
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("backup") => return backup_cmd(args.into_iter().skip(1)),
+        Some("admin-password") => return admin_password_cmd(args.into_iter().skip(1)),
+        Some("fmsadmin") => return basecraft_server::fmsadmin::main(&args[1..]),
+        _ => {}
+    }
+    // --config FILE first, then the other options over it.
+    let config_file = args
+        .iter()
+        .position(|a| a == "--config")
+        .and_then(|i| args.get(i + 1))
+        .map(PathBuf::from);
+    let mut st = match &config_file {
+        Some(f) => match Settings::load(f) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("--config: {e}");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => Settings::default(),
+    };
+    if let Err(e) = apply_args(&mut st, args.into_iter()) {
+        eprintln!("{e}");
+        return ExitCode::from(2);
+    }
+    let path = |k: &str| st.text("server", k).map(PathBuf::from);
+    if let Some(dir) = path("logs") {
+        let max = st.int("logging", "sizeMB") << 20;
+        if let Err(e) = basecraft_server::logs::init(&dir, max) {
+            eprintln!("logs {}: {e}", dir.display());
+            return ExitCode::FAILURE;
         }
-        let v = args.next();
-        let ok = match (a.as_str(), v) {
-            ("--port", Some(v)) => v.parse().map(|p| port = p).is_ok(),
-            ("--https-port", Some(v)) => v.parse().map(|p| https_port = p).is_ok(),
-            ("--max-body-mb", Some(v)) => v.parse::<u64>().map(|m| max_body = m << 20).is_ok(),
-            ("--bind", Some(v)) => v.parse().map(|b| bind = b).is_ok(),
-            ("--allow-ip" | "--deny-ip", Some(v)) => match basecraft_server::access::parse_list(&v)
-            {
-                Ok(l) => {
-                    let to = if a == "--allow-ip" {
-                        &mut access.allow
-                    } else {
-                        &mut access.deny
-                    };
-                    to.extend(l);
-                    true
-                }
+    }
+    let bind: IpAddr = st
+        .text("server", "bind")
+        .and_then(|b| b.parse().ok())
+        .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    let port = st.int("server", "port") as u16;
+    // FileMaker Pro uploads container data above about 1 MB there (0: off).
+    let https_port = st.int("server", "httpsPort") as u16;
+    let name = st.text("server", "name").unwrap_or_else(|| {
+        std::env::var("COMPUTERNAME")
+            .or_else(|_| std::env::var("HOSTNAME"))
+            .unwrap_or_else(|_| "basecraft".into())
+    });
+    let databases = path("databases");
+    let (cert, key) = (path("tlsCert"), path("tlsKey"));
+    let self_signed = st.flag("server", "tlsSelfSigned");
+    let max_body = st.int("server", "maxBodyMB") << 20;
+    let backups = path("backups");
+    let schedules = path("schedules").filter(|_| st.flag("general", "useSchedules"));
+    let mut access = basecraft_server::access::Access::default();
+    for (key, to) in [("allowIP", &mut access.allow), ("denyIP", &mut access.deny)] {
+        for x in st.list("security", key) {
+            match basecraft_server::access::parse_list(&x) {
+                Ok(l) => to.extend(l),
                 Err(e) => {
-                    eprintln!("{a}: {e}");
-                    false
-                }
-            },
-            ("--max-clients", Some(v)) => v.parse().map(|n| max_clients = n).is_ok(),
-            ("--idle-minutes", Some(v)) => v.parse().map(|n| idle_minutes = n).is_ok(),
-            ("--name", Some(v)) => {
-                name = v;
-                true
-            }
-            ("--databases", Some(v)) => {
-                databases = Some(v.into());
-                true
-            }
-            ("--backups", Some(v)) => {
-                backups = Some(v.into());
-                true
-            }
-            ("--admin", Some(v)) => match basecraft_server::admin::Account::load(v.as_ref()) {
-                Ok(a) => {
-                    admin = Some(a);
-                    true
-                }
-                Err(e) => {
-                    eprintln!("--admin: {e}");
+                    eprintln!("security.{key}: {e}");
                     return ExitCode::FAILURE;
                 }
-            },
-            ("--schedules", Some(v)) => {
-                schedules = Some(v.into());
-                true
             }
-            ("--tls-cert", Some(v)) => {
-                cert = Some(v.into());
-                true
-            }
-            ("--tls-key", Some(v)) => {
-                key = Some(v.into());
-                true
-            }
-            _ => false,
-        };
-        if !ok {
-            eprintln!("{USAGE}");
-            return ExitCode::from(2);
         }
     }
+    let max_clients = st.int("general", "maxProConnections") as usize;
+    let idle_minutes = st.int("security", "idleMinutes");
+    let list_all = st.flag("security", "listAllFiles");
+    let admin = match path("admin") {
+        Some(f) => match basecraft_server::admin::Account::load(&f) {
+            Ok(a) => Some(a),
+            Err(e) => {
+                eprintln!("admin: {e}");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
+    startup_events(&st, &name);
 
     let mut host = match &databases {
         Some(dir) => match hosting::Host::open_dir(dir, random_u64) {
@@ -245,7 +285,28 @@ fn main() -> ExitCode {
         None => hosting::Host::default(),
     };
     host.list_all_files = list_all;
-    host.max_clients = max_clients;
+    host.max_clients = max_clients.into();
+    let max_files = st.int("general", "maxFiles") as usize;
+    if host.files.len() > max_files {
+        for f in &host.files[max_files..] {
+            log::event(
+                log::WARNING,
+                0,
+                &format!(
+                    "Database \"{}\" not hosted: more than {max_files} files.",
+                    f.name
+                ),
+            );
+        }
+        host.files.truncate(max_files);
+    }
+    if !st.flag("general", "openDatabasesOnStart") {
+        for f in &host.files {
+            if let Ok(mut s) = f.state.lock() {
+                *s = hosting::FileState::Closed;
+            }
+        }
+    }
     let host = Arc::new(host);
     if let Some(f) = &schedules
         && let Err(e) = basecraft_server::schedule::load(f)
@@ -353,7 +414,16 @@ fn main() -> ExitCode {
     config.access = access;
     config.client_idle =
         (idle_minutes > 0).then(|| std::time::Duration::from_secs(idle_minutes * 60));
+    config.admin_api.set_data_api(st.flag("dataAPI", "enabled"));
+    let stats = (st.flag("logging", "stats") && st.text("server", "logs").is_some())
+        .then(|| std::time::Duration::from_secs(st.int("logging", "statsSeconds")));
+    config.settings = std::sync::Mutex::new(st);
+    config.settings_file = config_file;
     let config = Arc::new(config);
+    if let Some(every) = stats {
+        log::spawn_stats(config.clone(), every);
+    }
+    log::event(log::INFO, 486, "Database Server started.");
     if let Some(cert) = https {
         let addr = SocketAddr::new(bind, https_port);
         match TcpListener::bind(addr) {
@@ -371,5 +441,79 @@ fn main() -> ExitCode {
             eprintln!("{e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// The start-up block of `Event.log` (ADM-03): the settings in force.
+fn startup_events(st: &Settings, name: &str) {
+    let on = |b: bool| if b { "on" } else { "off" };
+    let path = |k: &str| st.text("server", k).unwrap_or_else(|| "(none)".into());
+    for (id, msg) in [
+        (
+            162,
+            format!("Starting Database Server {}...", env!("CARGO_PKG_VERSION")),
+        ),
+        (120, format!("Server host name: {name}")),
+        (
+            74,
+            format!(
+                "Maximum number of hosted files: {}",
+                st.int("general", "maxFiles")
+            ),
+        ),
+        (
+            166,
+            format!("Database cache size: {} MB", st.int("general", "cacheSize")),
+        ),
+        (
+            613,
+            format!(
+                "Maximum number of FileMaker Pro connections: {}",
+                st.int("general", "maxProConnections")
+            ),
+        ),
+        (
+            936,
+            format!(
+                "Maximum number of scripts run at once in server sessions: {}",
+                st.int("general", "maxPSOS")
+            ),
+        ),
+        (606, format!("Database folder: {}", path("databases"))),
+        (434, format!("Default backup folder: {}", path("backups"))),
+        (
+            968,
+            format!(
+                "Open databases when the Database Server starts: {}",
+                on(st.flag("general", "openDatabasesOnStart"))
+            ),
+        ),
+        (
+            1259,
+            format!(
+                "Only open the databases last opened: {}",
+                on(st.flag("general", "onlyOpenLastOpenedDatabases"))
+            ),
+        ),
+        (
+            468,
+            format!(
+                "File list filtering: {}",
+                on(!st.flag("security", "listAllFiles"))
+            ),
+        ),
+        (
+            472,
+            format!(
+                "Server schedules: {}",
+                on(st.flag("general", "useSchedules"))
+            ),
+        ),
+        (
+            178,
+            format!("Maximum log file size: {} MB", st.int("logging", "sizeMB")),
+        ),
+    ] {
+        log::event(log::INFO, id, &msg);
     }
 }

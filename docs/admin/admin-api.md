@@ -66,11 +66,12 @@ basecraft-server --databases DIR --admin admin.json …
 | `GET /server/metadata` | `serverName`, `serverID`, `productName`, `version` (field names to verify) |
 | `GET /server/status` | `RUNNING` or `STOPPED` |
 | `PATCH /server/status` | `STOPPED` closes every file and disconnects their clients; `RUNNING` opens every file again. While stopped, `OPENED` gets 409 |
-| `GET /server/config/general` | `maxFiles` 256, `maxProConnections` (`--max-clients`, 0 for no limit), `useSchedules` (a schedule file or a backup folder was given), the start-up switches. Read only: `PATCH` is not supported |
-| `GET /server/config/security` | `requireSecureDB` false (to verify). Read only |
-| `GET`, `PATCH /fmdapi/config` | `enabled`. Turned off, every Data API call gets HTTP 503 with code `3` (FileMaker Server's reply to verify). Back on at each start |
+| `GET`, `PATCH /server/config/general` | the `general` section of the settings ([settings.md](settings.md)): `cacheSize`, `maxFiles`, `maxProConnections` (0 for no limit), `maxPSOS`, the start-up switches, `useSchedules`. A `PATCH` checks every value against its bounds (one out of bounds: 400, code `960`, nothing changed), saves the settings file and answers the whole section. `maxProConnections` applies at once, the rest at the next start |
+| `GET`, `PATCH /server/config/security` | `requireSecureDB` (saved; no effect yet) |
+| `GET`, `PATCH /fmdapi/config` | `enabled`, saved in the settings. Turned off, every Data API call gets HTTP 503 with code `3` (FileMaker Server's reply to verify) |
+| `POST /server/backup` | basecraft-server's own, not in FileMaker Server's API (used by `fmsadmin backup`): backs up now into the default backup folder every hosted file, or those of `databases`, with `keep`, `clone`, `verify`; answers `folder`, `databases` and `failed` |
 
-The network access settings of [security.md](security.md) (address lists, idle time) stay on the command line: their Admin API calls' fields are not in the public documentation.
+The network access settings of [security.md](security.md) (address lists, idle time) are in the settings file's `security` section, read at start: their Admin API calls' fields are not in the public documentation.
 
 ### 2.4 Databases
 
@@ -109,4 +110,4 @@ How the API fields map onto the file (field names to verify):
 
 ### 2.7 Not supported
 
-Licences, certificates, plug-ins, standby, notifications, the other web publishing switches, uploading and downloading databases, and setting changes other than those above get 501.
+Licences, certificates, plug-ins, standby, notifications, the other web publishing switches, uploading and downloading databases, and the other setting groups get 501.

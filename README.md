@@ -12,8 +12,10 @@ basecraft-server --databases DIR [--bind IP] [--port 5003] [--name NAME]
                  [--max-body-mb 256] [--backups DIR] [--schedules FILE]
                  [--allow-ip CIDR,...] [--deny-ip CIDR,...] [--max-clients N]
                  [--idle-minutes N] [--list-all-files] [--admin FILE]
+                 [--config FILE] [--logs DIR]
 basecraft-server admin-password --user NAME --file FILE
 basecraft-server backup --databases DIR --to DIR [--name NAME] [--keep N] [--verify] [--clone]
+basecraft-server fmsadmin [-u USER] [-p PASSWORD] [--port N | --config FILE] COMMAND
 ```
 
 Every `.fmp12` file at the top of `DIR` is hosted. With a TLS option, clients that open with a TLS handshake get TLS on the same port and the others are served in clear ([docs/protocol/tls.md](docs/protocol/tls.md)); FileMaker Pro only stays in TLS with a certificate that Windows trusts, for the host name it was given (not an IP address). FileMaker Pro uploads container data above about 1 MB to the HTTPS port (443 by default, `0` turns it off), which uses the TLS certificate or a self-signed one ([docs/protocol/containers.md](docs/protocol/containers.md) §6).
@@ -43,6 +45,20 @@ Admin API ([docs/admin/admin-api.md](docs/admin/admin-api.md)): `basecraft-serve
 curl -k -X POST https://host/fmi/admin/api/v2/user/auth -u admin
 curl -k https://host/fmi/admin/api/v2/databases -H "Authorization: Bearer <token>"
 curl -k -X PATCH https://host/fmi/admin/api/v2/databases/2 -H "Authorization: Bearer <token>" -H "Content-Type: application/json" -d "{\"status\": \"CLOSED\"}"
+```
+
+Settings ([docs/admin/settings.md](docs/admin/settings.md)): `--config FILE` names a JSON settings file read at start: the options above, the general settings (`maxFiles`, `maxProConnections`, `openDatabasesOnStart`, `useSchedules`, …), the security settings, the Data API switch and the log settings. Options given on the command line override it for the run. Changes made through the Admin API (`PATCH /server/config/general`) or `fmsadmin set serverconfig` are saved to it.
+
+Logs ([docs/admin/logs.md](docs/admin/logs.md)): `--logs DIR` writes `Event.log`, `Access.log` and `Stats.log` in FileMaker Server's layout (tab-separated, local time with milliseconds and UTC offset, level, event number, host, message); a file past the size limit (40 MB) becomes `<name>-old.log`.
+
+Command line ([docs/admin/fmsadmin.md](docs/admin/fmsadmin.md)): `basecraft-server fmsadmin` runs the usual `fmsadmin` commands against the server on the same machine, through the Admin API, as the administrator of `--admin` (password asked on standard input when `-p` is not given). For example:
+
+```
+basecraft-server fmsadmin --config settings.json -u admin list files -s
+basecraft-server fmsadmin --config settings.json -u admin pause Contacts
+basecraft-server fmsadmin --config settings.json -u admin set serverconfig hostedfiles=50 proconnections=20
+basecraft-server fmsadmin --config settings.json -u admin backup -k 7
+basecraft-server fmsadmin --config settings.json -u admin disconnect client 3 -m "Maintenance" -t 60
 ```
 
 ## Progress

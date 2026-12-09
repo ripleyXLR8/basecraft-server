@@ -10,13 +10,16 @@ pub mod containers;
 pub mod dataapi;
 pub mod find;
 pub mod fm;
+pub mod fmsadmin;
 pub mod hosting;
 pub mod http;
+pub mod logs;
 pub mod notify;
 pub mod odata;
 pub mod perform;
 pub mod schedule;
 pub mod scripts;
+pub mod settings;
 pub mod stack;
 pub mod store;
 pub mod tls;
@@ -79,6 +82,11 @@ pub struct Config {
     pub admin_api: admin::State,
     /// Schedules and backups (HOST-03), for the Admin API.
     pub scheduler: Option<Arc<schedule::Scheduler>>,
+    /// The settings in force (ADM-01: the file with the command-line
+    /// options over it), and the file a change made through the Admin API
+    /// is saved to (`--config`).
+    pub settings: Mutex<settings::Settings>,
+    pub settings_file: Option<std::path::PathBuf>,
 }
 
 impl Config {
@@ -101,7 +109,43 @@ impl Config {
             admin: None,
             admin_api: admin::State::default(),
             scheduler: None,
+            settings: Mutex::default(),
+            settings_file: None,
         }
+    }
+
+    /// Changes the settings of `section` (ADM-01): all of `values` or
+    /// none, saved to the settings file when there is one. What can
+    /// change while the server runs takes effect at once (the FileMaker
+    /// Pro connection limit, the Data API switch); the rest at the next
+    /// start. Returns the section as it now is.
+    pub fn change_settings(
+        &self,
+        section: &str,
+        values: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let mut s = self.settings.lock().map_err(|_| "settings lock poisoned")?;
+        let mut next = s.clone();
+        next.patch(section, values)?;
+        // The file gets only this change, over what it holds: the
+        // command-line options in force are for this run only.
+        if let Some(f) = &self.settings_file {
+            let mut saved = settings::Settings::load(f)?;
+            saved.patch(section, values)?;
+            saved.save(f)?;
+        }
+        *s = next;
+        self.host.max_clients.store(
+            s.int("general", "maxProConnections") as usize,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        self.admin_api.set_data_api(s.flag("dataAPI", "enabled"));
+        logs::event(
+            logs::INFO,
+            0,
+            &format!("Settings changed: {section} {values}."),
+        );
+        Ok(s.section(section))
     }
 
     /// Disconnects the FileMaker Pro session of connection id `conn` after
@@ -115,10 +159,14 @@ impl Config {
             self.live.lock().ok().and_then(|l| l.get(&conn).cloned())
         };
         let Some(s) = s else { return false };
+        let host = self.host.clone();
         let hang_up = move || {
             let mut g = lock(&s);
             g.kicked = true;
             g.outbox.hang_up();
+            // Ended now (its locks go, Access.log has its close), not when
+            // its TCP connection's thread notices.
+            g.close(&host);
         };
         if grace.is_zero() {
             hang_up();
@@ -469,6 +517,15 @@ impl Connection {
                 s.peer = self.peer.to_string();
                 s.machine = a.ident.machine_name.clone();
                 s.product = a.ident.product.clone();
+                logs::access(
+                    638,
+                    &format!(
+                        "Client \"{}\" opening a connection from \"{}\" using \"{}\".",
+                        s.machine,
+                        self.peer.ip(),
+                        s.product
+                    ),
+                );
                 s.outbox.attach(self.stream.clone(), id);
                 self.session = shared(s);
                 self.list(id);
