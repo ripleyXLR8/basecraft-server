@@ -71,9 +71,9 @@ Protocol documentation, in our own words: [docs/protocol/](protocol/).
 
 | Milestone | Prio | Documented | Code | Tests | FileMaker Pro |
 |---|---|---|---|---|---|
-| ADM-01 Configuration model | 2 | 🟡 public doc | ⬜ | — | ⬜ |
-| ADM-02 `fmsadmin` command line | 3 | ⬜ | ⬜ | — | ⬜ |
-| ADM-03 Log formats | 3 | ✅ capture | ⬜ | — | ⬜ |
+| ADM-01 Configuration model | 2 | ✅ public doc ([settings.md](admin/settings.md)) | ✅ one JSON settings file (`--config`): every command-line option, the Admin API's general and security settings, the Data API switch, logging; bounds checked, command line over the file; Admin API `PATCH /server/config/general` and `/security` and `fmsadmin set serverconfig` save it; connection limit and Data API switch apply at once. Not yet: cache size, script session limit, "only last opened" and secure files have no effect | 4 | — |
+| ADM-02 `fmsadmin` command line | 3 | 🟡 public doc ([fmsadmin.md](admin/fmsadmin.md)) | ✅ `basecraft-server fmsadmin` over the local Admin API: list files, clients, schedules; open, close, pause, resume; disconnect; backup; run schedule; get and set serverconfig; start, stop, restart server; status. Not yet: send, verify, remove, certificates, plug-ins, backup elsewhere (`-d`) | 3 | — |
+| ADM-03 Log formats | 3 | ✅ capture + public doc ([logs.md](admin/logs.md)) | ✅ `--logs DIR`: `Event.log` (start-up block, file events, backups, schedules, setting changes) and `Access.log` (connection, file open and close, disconnection) with five tab-separated fields, `Stats.log` (header, 18 columns; clients and open databases measured), rotation to `-old.log` past the size limit. Not yet: `TopCallStats.log`, `ClientStats.log`, stop events, other columns of `Stats.log` | 5 | ⬜ |
 | ADM-04 File tools (FMDeveloperTool) | 3 | ✅ capture | ⬜ | — | ⬜ |
 | ADM-05 Web admin console | 4 | ⬜ | ⬜ | — | ⬜ |
 
