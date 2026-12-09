@@ -6,6 +6,7 @@ pub mod admin;
 pub mod auth;
 pub mod backup;
 pub mod calc;
+pub mod console;
 pub mod containers;
 pub mod dataapi;
 pub mod find;

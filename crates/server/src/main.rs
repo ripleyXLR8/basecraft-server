@@ -7,7 +7,7 @@ use basecraft_server::{Config, hosting, random_u64, serve, tls};
 
 const USAGE: &str = "usage: basecraft-server [--port N] [--bind IP] [--name NAME] [--databases DIR]                      [--tls-cert PEM --tls-key PEM | --tls-self-signed] [--https-port N] [--max-body-mb N]
                        [--giop-fragment OCTETS]
-                       [--backups DIR] [--schedules FILE]
+                       [--backups DIR] [--progressive DIR [--progressive-minutes N]] [--schedules FILE]
                        [--allow-ip CIDR,...] [--deny-ip CIDR,...] [--max-clients N]
                        [--idle-minutes N] [--list-all-files] [--admin FILE]
        basecraft-server admin-password --user NAME --file FILE   (password read from standard input)
@@ -140,6 +140,10 @@ fn main() -> ExitCode {
         .or_else(|_| std::env::var("HOSTNAME"))
         .unwrap_or_else(|_| "basecraft".into());
     let mut databases: Option<PathBuf> = None;
+    // Further `--databases`: additional database folders (HOST-01).
+    let mut more_databases: Vec<PathBuf> = Vec::new();
+    let mut progressive: Option<PathBuf> = None;
+    let mut progressive_minutes = 5u64;
     let mut cert: Option<PathBuf> = None;
     let mut key: Option<PathBuf> = None;
     let mut self_signed = false;
@@ -200,9 +204,20 @@ fn main() -> ExitCode {
                 true
             }
             ("--databases", Some(v)) => {
-                databases = Some(v.into());
+                match databases {
+                    None => databases = Some(v.into()),
+                    Some(_) => more_databases.push(v.into()),
+                }
                 true
             }
+            ("--progressive", Some(v)) => {
+                progressive = Some(v.into());
+                true
+            }
+            ("--progressive-minutes", Some(v)) => v
+                .parse()
+                .map(|n: u64| progressive_minutes = n.max(1))
+                .is_ok(),
             ("--backups", Some(v)) => {
                 backups = Some(v.into());
                 true
@@ -247,6 +262,12 @@ fn main() -> ExitCode {
         },
         None => hosting::Host::default(),
     };
+    for dir in &more_databases {
+        if let Err(e) = host.add_dir(dir, random_u64) {
+            eprintln!("database folder {}: {e}", dir.display());
+            return ExitCode::FAILURE;
+        }
+    }
     host.list_all_files = list_all;
     host.max_clients = max_clients;
     let host = Arc::new(host);
@@ -328,8 +349,42 @@ fn main() -> ExitCode {
             backups,
         ));
         s.spawn();
-        s.console();
         scheduler = Some(s);
+    }
+    match &progressive {
+        Some(dir) => {
+            eprintln!(
+                "progressive backup every {progressive_minutes} minute(s) to {}",
+                dir.display()
+            );
+            let (host, dir) = (host.clone(), dir.clone());
+            let every = std::time::Duration::from_secs(progressive_minutes * 60);
+            std::thread::spawn(move || {
+                loop {
+                    if let Err(e) = basecraft_server::backup::progressive(&host, &dir) {
+                        basecraft_server::schedule::event(
+                            "Error",
+                            0,
+                            &format!("Progressive backup: {e}"),
+                        );
+                    }
+                    std::thread::sleep(every);
+                }
+            });
+        }
+        None => {
+            basecraft_server::schedule::event("Information", 779, "Progressive backup is disabled.")
+        }
+    }
+    // Files dropped into a database folder are listed, closed (HOST-01).
+    if databases.is_some() {
+        let host = host.clone();
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(10));
+                host.rescan();
+            }
+        });
     }
     let mut config = Config::new(name, host);
     config.scheduler = scheduler;
@@ -358,6 +413,7 @@ fn main() -> ExitCode {
     config.client_idle =
         (idle_minutes > 0).then(|| std::time::Duration::from_secs(idle_minutes * 60));
     let config = Arc::new(config);
+    basecraft_server::console::spawn(config.clone());
     if let Some(cert) = https {
         let addr = SocketAddr::new(bind, https_port);
         match TcpListener::bind(addr) {

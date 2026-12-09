@@ -466,8 +466,8 @@ fn databases(cfg: &Config) -> Reply {
             json!({
                 "id": f.id.to_string(),
                 "filename": f.name,
-                "folder": folder(&cfg.host.dir),
-                "size": std::fs::metadata(cfg.host.dir.join(&f.name)).map_or(0, |m| m.len()),
+                "folder": folder(&f.dir),
+                "size": std::fs::metadata(f.dir.join(&f.name)).map_or(0, |m| m.len()),
                 "status": status_name(f),
                 "clients": clients_of(cfg, f.id),
                 "enabledExtPrivileges": ext,
@@ -485,7 +485,7 @@ fn databases(cfg: &Config) -> Reply {
 }
 
 /// Closes `f` and ends the sessions that have it open.
-fn close(cfg: &Config, f: &Hosted) -> bool {
+pub(crate) fn close(cfg: &Config, f: &Hosted) -> bool {
     if f.act(Action::Close).is_none() {
         return false;
     }
@@ -519,11 +519,11 @@ fn act(cfg: &Config, f: &Hosted, body: &Json) -> Result<(), (u16, &'static str)>
 
 /// Removes a closed file from hosting: it moves to `Removed_by_admin/`
 /// inside the database folder; nothing is deleted.
-fn remove(cfg: &Config, f: &Hosted) -> Reply {
+fn remove(_cfg: &Config, f: &Hosted) -> Reply {
     if f.state() != FileState::Closed {
         return conflict("Close the database first");
     }
-    let dir = &cfg.host.dir;
+    let dir = &f.dir;
     let (Some(from), Some(to_dir)) = (
         crate::containers::safe_join(dir, &f.name),
         crate::containers::safe_join(dir, "Removed_by_admin"),

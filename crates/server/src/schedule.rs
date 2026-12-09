@@ -532,39 +532,6 @@ impl Scheduler {
             }
         });
     }
-
-    /// The server console: `backup` makes an on-demand backup, `run NAME`
-    /// runs a schedule now, `reload` reads the schedule file again.
-    pub fn console(self: &Arc<Self>) {
-        let me = self.clone();
-        std::thread::spawn(move || {
-            for line in std::io::stdin().lines() {
-                let Ok(line) = line else { break };
-                let line = line.trim();
-                match line
-                    .split_once(' ')
-                    .map_or((line, ""), |(a, b)| (a, b.trim()))
-                {
-                    ("backup", "") => match me.backup_now() {
-                        Ok(r) => event(
-                            "Information",
-                            0,
-                            &format!("Backup: {} file(s) to {}.", r.files.len(), r.dir.display()),
-                        ),
-                        Err(e) => event("Error", 0, &format!("Backup: {e}")),
-                    },
-                    ("run", name) if !name.is_empty() => {
-                        if !me.run_named(name) {
-                            eprintln!("no schedule {name:?}");
-                        }
-                    }
-                    ("reload", "") => me.reload(),
-                    ("", _) => {}
-                    _ => eprintln!("commands: backup | run SCHEDULE | reload"),
-                }
-            }
-        });
-    }
 }
 
 /// Reads a schedule file (for `basecraft-server` start-up checks).
