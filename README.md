@@ -14,6 +14,7 @@ basecraft-server --databases DIR [--bind IP] [--port 5003] [--name NAME]
                  [--idle-minutes N] [--list-all-files] [--admin FILE]
 basecraft-server admin-password --user NAME --file FILE
 basecraft-server backup --databases DIR --to DIR [--name NAME] [--keep N] [--verify] [--clone]
+basecraft-server tool --<command> ...
 ```
 
 Every `.fmp12` file at the top of `DIR` is hosted. With a TLS option, clients that open with a TLS handshake get TLS on the same port and the others are served in clear ([docs/protocol/tls.md](docs/protocol/tls.md)); FileMaker Pro only stays in TLS with a certificate that Windows trusts, for the host name it was given (not an IP address). FileMaker Pro uploads container data above about 1 MB to the HTTPS port (443 by default, `0` turns it off), which uses the TLS certificate or a self-signed one ([docs/protocol/containers.md](docs/protocol/containers.md) §6).
@@ -30,6 +31,8 @@ Back up the folder first: commits are written to the files.
 Backups ([docs/admin/backups.md](docs/admin/backups.md)): `--backups DIR` is the backup folder; typing `backup` in the server's console copies every hosted file into a `Backup_<date>_<time>` folder while the files stay open. `--schedules FILE` names a JSON file of backup and script schedules (daily, weekly, every N minutes; keep N, verify, clone; scripts run as an account). `basecraft-server backup` backs up a database folder from the command line.
 
 Network access ([docs/admin/security.md](docs/admin/security.md)): FileMaker Pro clients need an account whose privilege set has `fmapp`, Data API callers one with `fmrest`; the Hosts dialog lists only the files the account can open (`--list-all-files` lists them all). `--allow-ip` and `--deny-ip` take IPv4 and IPv6 addresses or ranges (`10.0.0.0/8`, `fe80::/10`) and apply to port 5003 and the HTTPS port; a refused client's connection is closed at once. `--max-clients` limits the FileMaker Pro clients logged in at once (others get error 812), and `--idle-minutes` disconnects idle clients whose privilege set has "Disconnect user from server when idle". For example, `--allow-ip 192.168.1.0/24 --deny-ip 192.168.1.66 --max-clients 20 --idle-minutes 60`.
+
+File tools ([docs/admin/tools.md](docs/admin/tools.md)): `basecraft-server tool` works on closed files like FileMaker Server's developer tool: copies, compacted copies, clones, save as XML, encryption on, changed or off, account passwords, recovery, the consistency check, renaming files with their data sources, sizes. Each command that reads or changes a file needs a full-access account of the file.
 
 Admin API ([docs/admin/admin-api.md](docs/admin/admin-api.md)): `basecraft-server admin-password --user admin --file admin.json` reads a password on standard input and writes the server administrator's name and password hash; start the server with `--admin admin.json`. The FileMaker Admin API v2 at `/fmi/admin/api/v2/` on the HTTPS port then stops and starts the server, opens, closes, pauses, resumes and removes databases (a removed file moves into `Removed_by_admin` inside the database folder), lists and disconnects FileMaker Pro clients, edits and runs the schedules of `--schedules`, and turns the Data API on or off. For example:
 

@@ -74,7 +74,7 @@ Protocol documentation, in our own words: [docs/protocol/](protocol/).
 | ADM-01 Configuration model | 2 | 🟡 public doc | ⬜ | — | ⬜ |
 | ADM-02 `fmsadmin` command line | 3 | ⬜ | ⬜ | — | ⬜ |
 | ADM-03 Log formats | 3 | ✅ capture | ⬜ | — | ⬜ |
-| ADM-04 File tools (FMDeveloperTool) | 3 | ✅ capture | ⬜ | — | ⬜ |
+| ADM-04 File tools (FMDeveloperTool) | 3 | ✅ public doc + capture ([tools.md](admin/tools.md)) | ✅ `basecraft-server tool`: copy, compacted copy, clone, self-contained copy, save as XML, enable / change / remove encryption, change an account password, recover, consistency check, rename files with their data sources, query and sort sizes; full-access account required. Not yet: remove admin access, kiosk, reset file UUID, upload | 8 | ⬜ |
 | ADM-05 Web admin console | 4 | ⬜ | ⬜ | — | ⬜ |
 
 ## Security
