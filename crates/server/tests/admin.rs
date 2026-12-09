@@ -85,6 +85,12 @@ fn start(tag: &str, idle: Duration) -> T {
     let mut c = Config::new("test-host".into(), host.clone());
     c.admin = Some(ok(Account::load(&acct)));
     c.admin_api.idle = idle;
+    let certs = dir.with_extension("certs");
+    let _ = std::fs::remove_dir_all(&certs);
+    c.certs = Some(ok(basecraft_server::certs::Certs::open(
+        Some(certs),
+        vec!["self.local".into()],
+    )));
     let backups = dir.with_extension("backups");
     let s = Arc::new(Scheduler::new(host, Some(sched), Some(backups)));
     s.reload();
@@ -661,4 +667,267 @@ fn settings_messages_download_upload() {
     assert!(send(&body).contains(" 409 "), "never over an existing file");
     let _ = std::fs::remove_dir_all(&t.dir);
     let _ = std::fs::remove_file(t.dir.with_extension("schedules.json"));
+}
+
+/// `Basic <base64 of user:password>`.
+fn basic(user: &str, password: &str) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let b = format!("{user}:{password}").into_bytes();
+    let mut out = String::new();
+    for c in b.chunks(3) {
+        let n = c
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, x)| n | (u32::from(*x) << (16 - 8 * i)));
+        for i in 0..4 {
+            out.push(if i <= c.len() {
+                A[(n >> (18 - 6 * i) & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+    }
+    format!("Basic {out}")
+}
+
+/// SEC-05: repeated failed logins lock an administrator name out (214),
+/// even with the right password; other names still log in.
+#[test]
+fn admin_lockout() {
+    let t = start("sec05-lockout", Duration::from_secs(60));
+    for _ in 0..5 {
+        let (st, j) = call(t.addr, "POST", "/user/auth", WRONG, None);
+        assert_eq!((st, code(&j)), (401, "212"));
+    }
+    let (st, j) = call(t.addr, "POST", "/user/auth", GOOD, None);
+    assert_eq!((st, code(&j)), (401, "214"));
+    // Not the other names.
+    let (st, j) = call(t.addr, "POST", "/user/auth", &basic("ops", "x"), None);
+    assert_eq!((st, code(&j)), (401, "212"));
+    let _ = std::fs::remove_dir_all(&t.dir);
+}
+
+/// SEC-05: administrator roles: created, listed and changed by the root
+/// administrator, stored as hashes; a role logs in with its own name and
+/// password and may only do what its privileges and home folder allow;
+/// a deleted role's token lapses. The root administrator's name and
+/// password change with the current ones.
+#[test]
+fn administrator_roles() {
+    let t = start("sec05-roles", Duration::from_secs(60));
+    let root = login(&t);
+    let role = json!({"name": "ops", "password": "ops pass 1", "homeFolder": "",
+                      "db_pri": true, "sched_backup_pri": true});
+    let (st, j) = call(
+        t.addr,
+        "POST",
+        "/server/adminrole",
+        &root,
+        Some(role.clone()),
+    );
+    assert_eq!(st, 200, "{j}");
+    let r = &j["response"][0];
+    assert_eq!(r["name"], "ops");
+    assert_eq!(r["privileges"], json!(["DATABASE", "SCHEDULE_BACKUP"]));
+    assert!(r.get("password").is_none());
+    // Same name twice, short password: refused.
+    assert_eq!(
+        call(t.addr, "POST", "/server/adminrole", &root, Some(role)).0,
+        400
+    );
+    let short = json!({"name": "x", "password": "short", "homeFolder": ""});
+    assert_eq!(
+        call(t.addr, "POST", "/server/adminrole", &root, Some(short)).0,
+        400
+    );
+    let acct = t.dir.with_extension("admin.json");
+    assert!(!ok(std::fs::read_to_string(&acct)).contains("ops pass 1"));
+    let id = r["id"].clone();
+
+    let (st, j) = call(
+        t.addr,
+        "POST",
+        "/user/auth",
+        &basic("ops", "ops pass 1"),
+        None,
+    );
+    assert_eq!(st, 200);
+    let ops = format!(
+        "Bearer {}",
+        j["response"]["token"].as_str().unwrap_or_default()
+    );
+    assert_eq!(call(t.addr, "GET", "/databases", &ops, None).0, 200);
+    let (_, j) = call(t.addr, "GET", "/databases", &ops, None);
+    let db = j["response"]["databases"][0]["id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let close = json!({"status": "CLOSED"});
+    let url = format!("/databases/{db}");
+    assert_eq!(
+        call(t.addr, "PATCH", &url, &ops, Some(close.clone())).0,
+        200
+    );
+    let open = json!({"status": "OPENED"});
+    assert_eq!(call(t.addr, "PATCH", &url, &ops, Some(open.clone())).0, 200);
+    // Root only.
+    let stop = json!({"status": "STOPPED"});
+    assert_eq!(
+        call(t.addr, "PATCH", "/server/status", &ops, Some(stop)).0,
+        403
+    );
+    assert_eq!(call(t.addr, "GET", "/server/adminrole", &ops, None).0, 403);
+    // Schedules: backup ones only.
+    let script = json!({"name": "S", "filemakerScriptType": {"resource": "Test", "fmScriptName": "x", "fmScriptAccount": "Admin"}});
+    assert_eq!(
+        call(
+            t.addr,
+            "POST",
+            "/schedules/filemakerscript",
+            &ops,
+            Some(script)
+        )
+        .0,
+        403
+    );
+    let backup = json!({"name": "B", "startTimeStamp": "2026-12-09 03:00:00", "backupType": {"resourceType": "ALL_DB", "maxBackups": 1}});
+    let (st, j) = call(t.addr, "POST", "/schedules/backup", &ops, Some(backup));
+    assert_eq!(st, 200, "{j}");
+
+    // Privilege taken away; a home folder elsewhere hides the files.
+    let edit = json!({"id": id, "db_pri": false, "homeFolder": "filelinux:/elsewhere/"});
+    assert_eq!(
+        call(t.addr, "PATCH", "/server/adminrole", &root, Some(edit)).0,
+        200
+    );
+    assert_eq!(call(t.addr, "PATCH", &url, &ops, Some(close)).0, 403);
+    let (_, j) = call(t.addr, "GET", "/databases", &ops, None);
+    assert_eq!(j["response"]["databases"], json!([]));
+
+    // Roles survive a reload of the file; deleting one ends its tokens.
+    let again = ok(Account::load(&acct));
+    assert_eq!(again.roles().len(), 1);
+    let del = json!({"names": ["ops"]});
+    assert_eq!(
+        call(t.addr, "DELETE", "/server/adminrole", &root, Some(del)).0,
+        200
+    );
+    assert_eq!(call(t.addr, "GET", "/databases", &ops, None).0, 401);
+
+    // The root administrator's name and password.
+    let wrong = json!({"newUsername": "boss", "newPassword": "new horse 1",
+                       "currentUsername": "admin", "currentPassword": "nope"});
+    assert_eq!(
+        call(t.addr, "POST", "/server/rootadmin", &root, Some(wrong)).0,
+        401
+    );
+    let change = json!({"newUsername": "boss", "newPassword": "new horse 1",
+                        "currentUsername": "admin", "currentPassword": "correct horse"});
+    let (st, j) = call(t.addr, "POST", "/server/rootadmin", &root, Some(change));
+    assert_eq!(st, 200, "{j}");
+    assert!(!j.to_string().contains("new horse 1"));
+    assert_eq!(call(t.addr, "POST", "/user/auth", GOOD, None).0, 401);
+    assert_eq!(
+        call(
+            t.addr,
+            "POST",
+            "/user/auth",
+            &basic("boss", "new horse 1"),
+            None
+        )
+        .0,
+        200
+    );
+    let _ = std::fs::remove_dir_all(&t.dir);
+}
+
+/// SEC-02: the certificate through the Admin API: shown, a signing
+/// request, an import (without the key: the request's), a refused
+/// mismatched key, a removal; the root administrator's only.
+#[test]
+fn certificate_calls() {
+    let t = start("sec02-certs", Duration::from_secs(60));
+    let root = login(&t);
+    let (st, j) = call(t.addr, "GET", "/server/certificate/info", &root, None);
+    assert_eq!(st, 200);
+    assert_eq!(j["response"]["certificate"]["subjectName"], "CN=self.local");
+    // base64 of "/CN=host.example/O=Test Org"
+    let csr = json!({"subject": "L0NOPWhvc3QuZXhhbXBsZS9PPVRlc3QgT3Jn", "password": "unused1"});
+    let (st, j) = call(t.addr, "PATCH", "/server/certificate/csr", &root, Some(csr));
+    assert_eq!(st, 200, "{j}");
+    assert!(
+        j["response"]["csr"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("CERTIFICATE REQUEST")
+    );
+    let dir = t.dir.with_extension("certs");
+    let key = ok(rcgen::KeyPair::from_pem(&ok(std::fs::read_to_string(
+        dir.join("request.key"),
+    ))));
+    let mut p = ok(rcgen::CertificateParams::new(vec![
+        "host.example".to_string(),
+    ]));
+    p.distinguished_name = rcgen::DistinguishedName::new();
+    p.distinguished_name
+        .push(rcgen::DnType::CommonName, "host.example");
+    let pem = ok(p.self_signed(&key)).pem();
+    let other = ok(rcgen::KeyPair::generate()).serialize_pem();
+    let bad = json!({"certificate": pem, "privateKey": other});
+    assert_eq!(
+        call(
+            t.addr,
+            "PATCH",
+            "/server/certificate/import",
+            &root,
+            Some(bad)
+        )
+        .0,
+        400
+    );
+    let good = json!({"certificate": pem});
+    let (st, j) = call(
+        t.addr,
+        "PATCH",
+        "/server/certificate/import",
+        &root,
+        Some(good),
+    );
+    assert_eq!(st, 200, "{j}");
+    let (_, j) = call(t.addr, "GET", "/server/certificate/info", &root, None);
+    assert_eq!(
+        j["response"]["certificate"]["subjectName"],
+        "CN=host.example"
+    );
+    assert_eq!(
+        call(t.addr, "DELETE", "/server/certificate/delete", &root, None).0,
+        200
+    );
+    assert_eq!(
+        call(t.addr, "DELETE", "/server/certificate/delete", &root, None).0,
+        404
+    );
+    // Roles may not touch it.
+    let role = json!({"name": "ops", "password": "ops pass 1", "homeFolder": "", "db_pri": true});
+    assert_eq!(
+        call(t.addr, "POST", "/server/adminrole", &root, Some(role)).0,
+        200
+    );
+    let (_, j) = call(
+        t.addr,
+        "POST",
+        "/user/auth",
+        &basic("ops", "ops pass 1"),
+        None,
+    );
+    let ops = format!(
+        "Bearer {}",
+        j["response"]["token"].as_str().unwrap_or_default()
+    );
+    assert_eq!(
+        call(t.addr, "GET", "/server/certificate/info", &ops, None).0,
+        403
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&t.dir);
 }

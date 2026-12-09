@@ -100,6 +100,70 @@ pub struct Hosted {
     /// Removed from hosting by an administrator (API-03): moved out of the
     /// database folder, never opened again.
     pub removed: std::sync::atomic::AtomicBool,
+    /// Encrypted on disk (SEC-04).
+    pub ear: Option<Ear>,
+}
+
+/// An encrypted file (SEC-04): it opens only with its encryption
+/// password, given by an administrator or saved in the key file.
+pub struct Ear {
+    /// The password hint stored in the file.
+    pub hint: String,
+    /// The store holds the decrypted file; false: a [`Store::locked`]
+    /// stand-in.
+    pub loaded: std::sync::atomic::AtomicBool,
+}
+
+/// The key file (`--ear-keys`, SEC-04): a JSON object of file name →
+/// encryption password, written by an administrator or by the Admin API
+/// ("save the encryption password"). Missing: no saved password.
+pub mod keys {
+    use std::path::Path;
+
+    use serde_json::{Map, Value};
+
+    fn read(path: &Path) -> Map<String, Value> {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|t| serde_json::from_str::<Map<String, Value>>(&t).ok())
+            .unwrap_or_default()
+    }
+
+    /// The saved password of `name`, by file name ignoring case.
+    pub fn get(path: &Path, name: &str) -> Option<String> {
+        read(path)
+            .into_iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .and_then(|(_, v)| v.as_str().map(str::to_string))
+    }
+
+    /// Saves (`Some`) or clears (`None`) the password of `name`. The file
+    /// is replaced atomically and, on Unix, readable by its owner only.
+    pub fn set(path: &Path, name: &str, password: Option<&str>) -> std::io::Result<()> {
+        let mut m = read(path);
+        m.retain(|k, _| !k.eq_ignore_ascii_case(name));
+        if let Some(p) = password {
+            m.insert(name.to_string(), Value::from(p));
+        }
+        let text = serde_json::to_string_pretty(&m).map_err(std::io::Error::other)? + "\n";
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, text)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+        }
+        std::fs::rename(&tmp, path)
+    }
+}
+
+/// The first page of `path`, enough to tell an encrypted file and read
+/// its hint.
+fn head(path: &Path) -> io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut b = Vec::new();
+    std::fs::File::open(path)?.take(4096).read_to_end(&mut b)?;
+    Ok(b)
 }
 
 /// The hosted files.
@@ -119,17 +183,64 @@ pub struct Host {
     /// Most FileMaker Pro clients logged in at once (0: no limit, SEC-01);
     /// the Admin API changes it while the server runs (ADM-01).
     pub max_clients: std::sync::atomic::AtomicUsize,
+    /// Saved encryption passwords (`--ear-keys`, SEC-04).
+    pub ear_keys: Option<std::path::PathBuf>,
+    /// Failed logins on port 5003 and the Data API (NET-04).
+    pub lockout: crate::lockout::Lockout,
 }
 
 impl Host {
     /// Opens every `.fmp12` file of `dir` (B-9). A file that does not
     /// open is logged and skipped.
     pub fn open_dir(dir: &Path, seed: impl Fn() -> u64) -> io::Result<Host> {
+        Self::open_dir_keys(dir, seed, None)
+    }
+
+    /// [`Host::open_dir`] with a key file (SEC-04): an encrypted file
+    /// opens with its saved password; without one it stays closed until
+    /// an administrator opens it with its password.
+    pub fn open_dir_keys(
+        dir: &Path,
+        seed: impl Fn() -> u64,
+        keys: Option<&Path>,
+    ) -> io::Result<Host> {
         let mut files = Vec::new();
         // Uploads left by sessions of an earlier run (containers.md §6).
         crate::http::remove_uploads(dir, None);
-        for (name, state) in scan(dir)? {
-            match Store::open(&dir.join(&name)) {
+        for (name, mut state) in scan(dir)? {
+            let path = dir.join(&name);
+            let first = head(&path).unwrap_or_default();
+            let mut ear = None;
+            let opened = if fmp12::ear::is_encrypted(&first) {
+                let saved = keys.and_then(|k| keys::get(k, &name));
+                let st = match saved.as_deref().map(|p| Store::open_with(&path, Some(p))) {
+                    Some(Ok(st)) => Some(st),
+                    Some(Err(e)) => {
+                        eprintln!("database {name:?}: encrypted, saved password refused: {e}");
+                        None
+                    }
+                    None => {
+                        eprintln!(
+                            "database {name:?}: encrypted, closed until opened with its encryption password"
+                        );
+                        None
+                    }
+                };
+                ear = Some(Ear {
+                    hint: fmp12::ear::hint(&first).unwrap_or_default(),
+                    loaded: st.is_some().into(),
+                });
+                match st {
+                    Some(st) => Ok(st),
+                    None => {
+                        state = FileState::Closed;
+                        Store::locked(&path)
+                    }
+                }
+            } else {
+                Store::open(&path)
+            };
+            match opened {
                 Ok(store) => {
                     if !store.writable {
                         eprintln!("database {name:?}: read-only (unreached leaves)");
@@ -150,6 +261,7 @@ impl Host {
                         store: Mutex::new(store),
                         db: Mutex::new(None),
                         removed: Default::default(),
+                        ear,
                     })
                 }
                 Err(e) => eprintln!("database {name:?}: not hosted: {e}"),
@@ -158,6 +270,7 @@ impl Host {
         Ok(Host {
             dir: dir.to_path_buf(),
             files,
+            ear_keys: keys.map(Path::to_path_buf),
             ..Host::default()
         })
     }
@@ -190,9 +303,58 @@ impl Hosted {
         self.state.lock().map_or(FileState::Closed, |s| *s)
     }
 
+    /// Encrypted and not opened with its password yet (SEC-04).
+    pub fn needs_key(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        self.ear
+            .as_ref()
+            .is_some_and(|e| !e.loaded.load(Ordering::Relaxed))
+    }
+
+    /// Opens the encrypted file with `password` (SEC-04), read again from
+    /// disk. The password is never logged.
+    pub fn unlock(&self, password: &str) -> Result<(), String> {
+        use std::sync::atomic::Ordering;
+        let Some(ear) = &self.ear else {
+            return Ok(());
+        };
+        let mut st = self.store.lock().map_err(|_| "store lock poisoned")?;
+        let new = Store::open_with(&st.path, Some(password))?;
+        if !new.is_encrypted() {
+            return Err("the file is no longer encrypted".into());
+        }
+        *st = new;
+        if let Ok(mut db) = self.db.lock() {
+            *db = None;
+        }
+        ear.loaded.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Drops the decrypted file of a closed encrypted file (SEC-04): it
+    /// needs its password again to open.
+    pub fn forget_key(&self) {
+        use std::sync::atomic::Ordering;
+        let Some(ear) = &self.ear else { return };
+        let Ok(mut st) = self.store.lock() else {
+            return;
+        };
+        if let Ok(locked) = Store::locked(&st.path) {
+            *st = locked;
+            if let Ok(mut db) = self.db.lock() {
+                *db = None;
+            }
+            ear.loaded.store(false, Ordering::Relaxed);
+        }
+    }
+
     /// An administrator action (HOST-01): the new state, `None` when not
-    /// offered in the current one.
+    /// offered in the current one, or for an encrypted file not opened
+    /// with its password (SEC-04).
     pub fn act(&self, action: Action) -> Option<FileState> {
+        if action == Action::Open && self.needs_key() {
+            return None;
+        }
         let mut s = self.state.lock().ok()?;
         let (new, events) = s.apply(action)?;
         for id in events {

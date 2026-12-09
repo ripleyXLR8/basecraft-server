@@ -171,3 +171,27 @@ fn data_api_login_refusals() {
         serde_json::json!([{"name": "Test"}])
     );
 }
+
+/// NET-04: the Data API shares port 5003's lock-out: five wrong
+/// passwords, then even the right one gets 214.
+#[test]
+fn data_api_lockout() {
+    let (_, web) = start(host("net04-api"), Access::default());
+    let login = |basic: &str| {
+        let (status, j) = get(
+            web,
+            "POST",
+            "/fmi/data/vLatest/databases/Test/sessions",
+            &format!("Basic {basic}"),
+        );
+        (
+            status,
+            j["messages"][0]["code"].as_str().unwrap_or("?").to_string(),
+        )
+    };
+    // Admin:wrong
+    for _ in 0..5 {
+        assert_eq!(login("QWRtaW46d3Jvbmc="), (401, "212".into()));
+    }
+    assert_eq!(login("QWRtaW46dGVzdDEyMw=="), (401, "214".into()));
+}

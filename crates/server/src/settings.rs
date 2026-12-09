@@ -28,6 +28,8 @@ const SPEC: &[(&str, &str, Kind)] = &[
     ("server", "backups", Kind::Text),
     ("server", "schedules", Kind::Text),
     ("server", "scriptsDir", Kind::Text),
+    ("server", "earKeys", Kind::Text),
+    ("server", "certs", Kind::Text),
     ("server", "admin", Kind::Text),
     ("server", "logs", Kind::Text),
     ("server", "tlsCert", Kind::Text),
@@ -49,6 +51,8 @@ const SPEC: &[(&str, &str, Kind)] = &[
     ("security", "denyIP", Kind::List),
     ("security", "idleMinutes", Kind::Int(0, 100_000)),
     ("security", "listAllFiles", Kind::Bool),
+    ("security", "lockout", Kind::Int(0, 1000)),
+    ("security", "lockoutMinutes", Kind::Int(0, 100_000)),
     ("dataAPI", "enabled", Kind::Bool),
     ("logging", "sizeMB", Kind::Int(1, 1000)),
     ("logging", "statsSeconds", Kind::Int(1, 3600)),
@@ -59,7 +63,7 @@ fn defaults() -> Json {
     json!({
         "server": {
             "name": null, "bind": "0.0.0.0", "port": 5003, "httpsPort": 443,
-            "databases": null, "backups": null, "schedules": null, "scriptsDir": null,
+            "databases": null, "backups": null, "schedules": null, "scriptsDir": null, "earKeys": null, "certs": null,
             "admin": null,
             "logs": null, "tlsCert": null, "tlsKey": null, "tlsSelfSigned": false,
             "maxBodyMB": 256,
@@ -72,7 +76,7 @@ fn defaults() -> Json {
         },
         "security": {
             "requireSecureDB": false, "allowIP": [], "denyIP": [], "idleMinutes": 0,
-            "listAllFiles": false,
+            "listAllFiles": false, "lockout": 5, "lockoutMinutes": 15,
         },
         "dataAPI": {"enabled": true},
         "logging": {"sizeMB": 40, "statsSeconds": 30, "stats": true},

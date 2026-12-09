@@ -1,6 +1,6 @@
-# Network access (SEC-01)
+# Network access and security (SEC-01, NET-04, SEC-02, SEC-04)
 
-Who may reach the hosted files, from where, and how many at once. First what FileMaker Server 26 does, from the public Claris documentation; then what basecraft-server does and what FileMaker Pro 26 shows, from sessions between FileMaker Pro 26 and basecraft-server.
+Who may reach the hosted files, from where, and how many at once; failed logins; encrypted files; the server certificate. First what FileMaker Server 26 does, from the public Claris documentation; then what basecraft-server does and what FileMaker Pro 26 shows, from sessions between FileMaker Pro 26 and basecraft-server.
 
 ## 1. What FileMaker Server does
 
@@ -30,6 +30,14 @@ Admin Console › Configuration › FileMaker Clients › "Filter databases in C
 ### 1.4 Address filtering
 
 The public FileMaker Server 26 documentation describes no list of client addresses for port 5003; it relies on the operating system's firewall. FileMaker Cloud has one (Configuration › FileMaker Clients › IP Address Filtering: IPv4 addresses with an optional prefix length), and the Admin Console can be restricted to some addresses.
+
+### 1.5 Encrypted files
+
+A file encrypted with FileMaker Pro's Encrypt Database (encryption at rest) opens on FileMaker Server only with its encryption password. The administrator gives it when opening the file in the Admin Console, the `fmsadmin open` command or the Admin API (`key`), and may let the server save it ("Save the encryption password"), so the file opens by itself afterwards, at each start included. Clients then work on the file as on any other; their own accounts and passwords are unchanged.
+
+### 1.6 Server certificate
+
+FileMaker Server presents a default certificate that FileMaker Pro does not trust. The Admin Console (Configuration › SSL Certificate), `fmsadmin certificate` and the Admin API create a certificate signing request, import the certificate a certificate authority issued (with its intermediates), and delete it. Importing a new certificate is how it is renewed.
 
 ## 2. What basecraft-server does
 
@@ -86,8 +94,58 @@ A FileMaker Pro client counts from its first successful LOGIN until its session 
 - A session times out if one of its files is open with an account whose privilege set has "Disconnect user from server when idle" (not [Full Access]). The server sends a GIOP CloseConnection, closes the TCP connection and ends the session: its locks go and it no longer counts towards `--max-clients`.
 - FileMaker Pro 26 then reconnects by itself, reopens the file and logs in again with the account it used; the user sees nothing. How FileMaker Server tells a client it was disconnected for idleness was not captured (setting a timeout on the reference server needs administrator credentials).
 
-## 3. Not done
+### 2.7 Lock-out after failed logins (NET-04)
+
+| Option | Effect | Default |
+|---|---|---|
+| `--lockout N` | Failed logins that lock an account (0: never). | 5 |
+| `--lockout-minutes N` | How close together the failures must be, and how long the lock lasts. | 15 |
+
+- Counted per file and account name (names compare ignoring case), across port 5003 (LOGIN and the file list) and the Data API: an account guessed through one door is locked at the other. Only a wrong password (or an unknown name) counts; an inactive account or a missing privilege does not.
+- After N failures in a row, each within the window of the one before, the account gets 214 ("Too many login attempts") until the window has passed since its last failure, even with the right password: its password is not checked while it is locked. A successful login clears the count. Other accounts, and the same account in other files, are not affected.
+- The file list: a file whose account is locked is left out; if that leaves none, the reply is 214. The Data API answers 401 with code 214.
+- The log says when an account is locked, never the password.
+- The figures are ours: the public Claris documentation gives none, and FileMaker Server's own counters, timing and code were not captured. What FileMaker Pro 26 shows for 214 is not checked yet.
+- Administrators have the same lock-out on the Admin API ([admin-api.md](admin-api.md) §2.1).
+
+### 2.8 Encrypted files (SEC-04)
+
+| Option | Effect |
+|---|---|
+| `--ear-keys FILE` | The key file: a JSON object of file name → encryption password, e.g. `{"Contacts.fmp12": "…"}`. Written by hand or by the Admin API's `saveKey`. |
+
+- At start, an encrypted file of the database folder opens with its password from the key file. Without one (or with a wrong one) it is listed as closed and FileMaker Pro clients cannot open it, until an administrator opens it with `PATCH /databases/{id}` and `{"status": "OPENED", "key": "…"}` ([admin-api.md](admin-api.md) §2.4); `"saveKey": true` keeps the password in the key file, `false` removes it.
+- The file is decrypted in memory with BaseCraft's reader. Every save (a client's commit, a schema change, a server script, the Data API) writes it encrypted again, with the same password, hint and keys, atomically as for any file. Nothing decrypted is written to disk.
+- Closing an encrypted file whose password is not saved drops the decrypted copy: it needs the password again to open.
+- Backups copy the encrypted file as it is on disk; verify and clone decrypt it in memory, and the clone is encrypted again. A backup made by `basecraft-server backup` (offline) cannot verify or clone an encrypted file: it is reported as failed, the copy is kept.
+- The password never goes to the log. The key file holds passwords in clear: keep it outside the database folder, readable by the server's account only (on Unix basecraft-server writes it with mode 600).
+- FileMaker Pro clients log in with the file's own accounts, as for any file (checked over the protocol in the tests; to check with FileMaker Pro 26).
+
+## 3. Server certificate (SEC-02)
+
+| Option | Effect |
+|---|---|
+| `--tls-cert PEM --tls-key PEM` | A fixed certificate and key. |
+| `--tls-self-signed` | A new self-signed certificate at each start. |
+| `--certs DIR` | The certificate folder: TLS with the folder's certificate, or a self-signed one until a certificate is imported. Replaces the two options above. |
+
+The folder holds `server.pem` (the certificate, then its intermediates), `server.key` (its key, PKCS #8 PEM, unencrypted), and after a request `request.csr` and `request.key`. On Unix, keys are written with mode 600.
+
+```
+basecraft-server certificate request --certs DIR --subject "/CN=fms.example.com/O=Example/C=FR"
+    (prints the request; send it to a certificate authority)
+basecraft-server certificate import --certs DIR --cert issued.pem [--chain intermediates.pem] [--key key.pem]
+```
+
+- A request makes a new elliptic-curve key (`--curve prime256v1`, the default, or `secp384r1`); the host name of `CN` is also the request's subject alternative name. FileMaker Server's requests use RSA keys, which rcgen with the ring provider cannot make.
+- An import checks that the key fits the certificate (the request's key when `--key` is not given) and that the certificate has not expired (`--allow-expired` to force), then writes the folder.
+- The running server presents the new certificate on port 5003 and the HTTPS port without a restart: at once when it comes through the Admin API ([admin-api.md](admin-api.md) §2.7), within a minute when `server.pem` changes on disk (the command line, or a renewal tool writing there). Connections already open keep the old one.
+- FileMaker Pro stays in TLS only with a certificate Windows trusts for the host name it was given (NET-14, [tls.md](../protocol/tls.md)).
+- Not done: keys protected by a password (PKCS #8 encryption needs a crate we do not use), RSA keys, the multipart import, Let's Encrypt.
+
+## 4. Not done
 
 - FileMaker Server's own message to a client disconnected for idleness (§2.6).
-- `DenyGuestAndAutoLogin`, Admin Console address restrictions (no Admin Console yet), lock-out after repeated failed logins.
+- `DenyGuestAndAutoLogin`, Admin Console address restrictions (no Admin Console yet).
 - The other doors (`fmodata`, `fmxml`, `fmwebdirect`): not served.
+- Opening an encrypted file from the server console (the Admin API does it).

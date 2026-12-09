@@ -25,7 +25,8 @@ One JSON file, named with `--config FILE`, read at start. Every key is optional;
   "server": {
     "name": null, "bind": "0.0.0.0", "port": 5003, "httpsPort": 443,
     "databases": "D:/Databases", "backups": "D:/Backups", "schedules": "D:/schedules.json",
-    "admin": "D:/admin.json", "logs": "D:/Logs",
+    "scriptsDir": null, "admin": "D:/admin.json", "logs": "D:/Logs",
+    "earKeys": null, "certs": null,
     "tlsCert": null, "tlsKey": null, "tlsSelfSigned": false, "maxBodyMB": 256
   },
   "general": {
@@ -34,7 +35,8 @@ One JSON file, named with `--config FILE`, read at start. Every key is optional;
     "useSchedules": true, "autostartDBS": true, "autostartWPE": false, "autostartAIServer": false
   },
   "security": {
-    "requireSecureDB": false, "allowIP": [], "denyIP": [], "idleMinutes": 0, "listAllFiles": false
+    "requireSecureDB": false, "allowIP": [], "denyIP": [], "idleMinutes": 0, "listAllFiles": false,
+    "lockout": 5, "lockoutMinutes": 15
   },
   "dataAPI": { "enabled": true },
   "logging": { "sizeMB": 40, "statsSeconds": 30, "stats": true }
@@ -43,14 +45,15 @@ One JSON file, named with `--config FILE`, read at start. Every key is optional;
 
 | Setting | Command line | Effect |
 |---|---|---|
-| `server.*` | `--name`, `--bind`, `--port`, `--https-port`, `--databases`, `--backups`, `--schedules`, `--scripts-dir` (`scriptsDir`), `--admin`, `--logs`, `--tls-cert`, `--tls-key`, `--tls-self-signed`, `--max-body-mb` | as the options |
+| `server.*` | `--name`, `--bind`, `--port`, `--https-port`, `--databases`, `--backups`, `--schedules`, `--scripts-dir` (`scriptsDir`), `--ear-keys` (`earKeys`), `--certs`, `--admin`, `--logs`, `--tls-cert`, `--tls-key`, `--tls-self-signed`, `--max-body-mb` | as the options |
 | `general.maxFiles` | — | files past this number (in name order) are not hosted |
 | `general.maxProConnections` | `--max-clients` | FileMaker Pro clients logged in at once (0: no limit); a change applies at once |
 | `general.openDatabasesOnStart` | — | off: every file starts closed (open it with the Admin API or `fmsadmin open`) |
-| `general.useSchedules` | — | off: the schedule file is not read |
+| `general.useSchedules` | — | off: schedules do not run at their times (Run Now still works); a change applies at once |
 | `general.cacheSize`, `maxPSOS`, `onlyOpenLastOpenedDatabases`, `autostart*` | — | kept and shown; no effect |
 | `security.allowIP`, `denyIP` | `--allow-ip`, `--deny-ip` (added to the file's lists) | [security.md](security.md) |
 | `security.idleMinutes`, `listAllFiles` | `--idle-minutes`, `--list-all-files` | [security.md](security.md) |
+| `security.lockout`, `lockoutMinutes` | `--lockout`, `--lockout-minutes` | [security.md](security.md) §2.7 |
 | `security.requireSecureDB` | — | kept and shown; no effect |
 | `dataAPI.enabled` | — | the Data API switch of `PATCH /fmdapi/config`; a change applies at once |
 | `logging.*` | — | log size limit, `Stats.log` interval and switch ([logs.md](logs.md)) |

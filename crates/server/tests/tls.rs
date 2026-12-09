@@ -126,3 +126,66 @@ fn connect_over_tls_and_in_clear_on_one_port() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// SEC-02: with a certificate folder, a certificate imported while the
+/// server runs is presented to the next TLS client on port 5003, with
+/// no restart (a renewal).
+#[test]
+fn certificate_replaced_while_running() {
+    use basecraft_server::certs::{self, Certs};
+    let dir = std::env::temp_dir().join(format!("bcsrv-tls-swap-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = ok(Certs::open(Some(dir.clone()), vec!["self.local".into()]));
+    let l = ok(TcpListener::bind("127.0.0.1:0"));
+    let addr: SocketAddr = ok(l.local_addr());
+    let mut c = Config::new("tls-host".into(), Arc::new(Host::default()));
+    c.tls = Some(Arc::new(ok(certs::server_config(store.clone()))));
+    let c = Arc::new(c);
+    std::thread::spawn(move || serve(l, c));
+
+    // A TLS client that trusts only `pem`; true if the handshake and a
+    // request go through.
+    let trusts = |pem: &str| {
+        let mut roots = rustls::RootCertStore::empty();
+        ok(roots.add(ok(CertificateDer::from_pem_slice(pem.as_bytes()))));
+        let client = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .map(|b| b.with_root_certificates(roots).with_no_client_auth());
+        let sock = ok(TcpStream::connect(addr));
+        ok(sock.set_read_timeout(Some(Duration::from_secs(5))));
+        let conn = ok(rustls::ClientConnection::new(
+            Arc::new(ok(client)),
+            ok(ServerName::try_from("localhost")),
+        ));
+        let mut s = rustls::StreamOwned::new(conn, sock);
+        let mut e = Encoder::new(true);
+        e.string(fm::REPO_ID);
+        let h = RequestHeader {
+            request_id: 2,
+            response_expected: true,
+            object_key: fm::OBJECT_KEY.to_vec(),
+            operation: "_is_a".into(),
+            service_contexts: vec![],
+        };
+        s.write_all(&giop::encode_request(2, true, &h, &e.into_bytes()))
+            .is_ok()
+            && matches!(giop::read_message(&mut s, 1 << 20), Ok(Some(_)))
+    };
+    let make = |cn: &str| {
+        let ck = ok(rcgen::generate_simple_self_signed(vec![
+            "localhost".into(),
+            cn.into(),
+        ]));
+        (ck.cert.pem(), ck.signing_key.serialize_pem())
+    };
+    let (a, a_key) = make("a.example");
+    let (b, b_key) = make("b.example");
+    assert!(!trusts(&a), "the self-signed certificate first");
+    ok(store.import(&a, Some(&a_key), None, false));
+    assert!(trusts(&a));
+    ok(store.import(&b, Some(&b_key), None, false));
+    assert!(trusts(&b) && !trusts(&a));
+    let _ = std::fs::remove_dir_all(&dir);
+}

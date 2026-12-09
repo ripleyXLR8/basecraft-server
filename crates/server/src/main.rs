@@ -14,8 +14,12 @@ const USAGE: &str = "usage: basecraft-server [--port N] [--bind IP] [--name NAME
                        [--idle-minutes N] [--list-all-files] [--admin FILE]
                        [--config FILE] [--logs DIR]
        basecraft-server fmsadmin COMMAND ...   (basecraft-server fmsadmin help)
+                       [--ear-keys FILE] [--lockout N] [--lockout-minutes N]
+                       [--certs DIR]
        basecraft-server admin-password --user NAME --file FILE   (password read from standard input)
-       basecraft-server backup --databases DIR --to DIR [--name NAME] [--keep N] [--verify] [--clone]";
+       basecraft-server backup --databases DIR --to DIR [--name NAME] [--keep N] [--verify] [--clone]
+       basecraft-server certificate request --certs DIR --subject /CN=HOST[/O=..] [--curve prime256v1|secp384r1]
+       basecraft-server certificate import --certs DIR --cert PEM [--key PEM] [--chain PEM] [--allow-expired]";
 
 /// `backup`: the files of a database folder as they are on disk.
 fn backup_cmd(args: impl Iterator<Item = String>) -> ExitCode {
@@ -80,6 +84,81 @@ fn backup_cmd(args: impl Iterator<Item = String>) -> ExitCode {
             } else {
                 ExitCode::FAILURE
             }
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `certificate`: a signing request, or an import (or renewal) into the
+/// certificate folder (SEC-02); a running server picks it up within a
+/// minute.
+fn certificate_cmd(args: impl Iterator<Item = String>) -> ExitCode {
+    let mut args = args;
+    let what = args.next().unwrap_or_default();
+    let (mut dir, mut subject, mut curve) = (None, None, None);
+    let (mut cert, mut key, mut chain, mut expired) = (None, None, None, false);
+    while let Some(a) = args.next() {
+        if a == "--allow-expired" {
+            expired = true;
+            continue;
+        }
+        let v = args.next();
+        match (a.as_str(), v) {
+            ("--certs", Some(v)) => dir = Some(PathBuf::from(v)),
+            ("--subject", Some(v)) => subject = Some(v),
+            ("--curve", Some(v)) => curve = Some(v),
+            ("--cert", Some(v)) => cert = Some(PathBuf::from(v)),
+            ("--key", Some(v)) => key = Some(PathBuf::from(v)),
+            ("--chain", Some(v)) => chain = Some(PathBuf::from(v)),
+            _ => {
+                eprintln!("{USAGE}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    let read = |p: Option<PathBuf>| -> Result<Option<String>, String> {
+        p.map(|p| std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display())))
+            .transpose()
+    };
+    let r = match (what.as_str(), dir) {
+        ("request", Some(d)) => match subject {
+            Some(s) => basecraft_server::certs::request(&d, &s, curve.as_deref()).map(|csr| {
+                println!("{csr}");
+                format!(
+                    "request written to {}; its key to {}",
+                    d.join(basecraft_server::certs::REQUEST).display(),
+                    d.join(basecraft_server::certs::REQUEST_KEY).display()
+                )
+            }),
+            None => Err("--subject is needed".into()),
+        },
+        ("import", Some(d)) => (|| {
+            let cert = read(cert)?.ok_or("--cert is needed")?;
+            let (key, chain) = (read(key)?, read(chain)?);
+            let i = basecraft_server::certs::import_files(
+                &d,
+                &cert,
+                key.as_deref(),
+                chain.as_deref(),
+                expired,
+            )?;
+            Ok(format!(
+                "imported {} (issuer {}), valid until {} UTC",
+                i.subject, i.issuer, i.not_after
+            ))
+        })(),
+        _ => {
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    match r {
+        Ok(m) => {
+            eprintln!("{m}");
+            ExitCode::SUCCESS
         }
         Err(e) => {
             eprintln!("{e}");
@@ -172,6 +251,10 @@ fn apply_args(st: &mut Settings, mut args: impl Iterator<Item = String>) -> Resu
             "--tls-key" => ("server", "tlsKey", json!(v)),
             "--max-clients" => ("general", "maxProConnections", num(&v)?),
             "--idle-minutes" => ("security", "idleMinutes", num(&v)?),
+            "--lockout" => ("security", "lockout", num(&v)?),
+            "--lockout-minutes" => ("security", "lockoutMinutes", num(&v)?),
+            "--certs" => ("server", "certs", json!(v)),
+            "--ear-keys" => ("server", "earKeys", json!(v)),
             "--allow-ip" | "--deny-ip" => {
                 basecraft_server::access::parse_list(&v).map_err(|e| format!("{a}: {e}"))?;
                 let key = if a == "--allow-ip" {
@@ -199,6 +282,7 @@ fn main() -> ExitCode {
     match args.first().map(String::as_str) {
         Some("backup") => return backup_cmd(args.into_iter().skip(1)),
         Some("admin-password") => return admin_password_cmd(args.into_iter().skip(1)),
+        Some("certificate") => return certificate_cmd(args.into_iter().skip(1)),
         Some("fmsadmin") => return basecraft_server::fmsadmin::main(&args[1..]),
         _ => {}
     }
@@ -249,6 +333,10 @@ fn main() -> ExitCode {
     let backups = path("backups");
     let scripts_dir = path("scriptsDir");
     let schedules = path("schedules");
+    let ear_keys = path("earKeys");
+    let certs_dir = path("certs");
+    let lockout = st.int("security", "lockout") as u32;
+    let lockout_minutes = st.int("security", "lockoutMinutes");
     let mut access = basecraft_server::access::Access::default();
     for (key, to) in [("allowIP", &mut access.allow), ("denyIP", &mut access.deny)] {
         for x in st.list("security", key) {
@@ -277,7 +365,7 @@ fn main() -> ExitCode {
     startup_events(&st, &name);
 
     let mut host = match &databases {
-        Some(dir) => match hosting::Host::open_dir(dir, random_u64) {
+        Some(dir) => match hosting::Host::open_dir_keys(dir, random_u64, ear_keys.as_deref()) {
             Ok(h) => h,
             Err(e) => {
                 eprintln!("database folder {}: {e}", dir.display());
@@ -309,6 +397,8 @@ fn main() -> ExitCode {
             }
         }
     }
+    let lockout_window = std::time::Duration::from_secs(lockout_minutes * 60);
+    host.lockout = basecraft_server::lockout::Lockout::new(lockout, lockout_window);
     let host = Arc::new(host);
     if let Some(f) = &schedules
         && let Err(e) = basecraft_server::schedule::load(f)
@@ -320,7 +410,40 @@ fn main() -> ExitCode {
         eprintln!("database {:?}: {:?}, file id {}", f.name, f.state(), f.id);
     }
 
+    // The certificate folder (SEC-02): its certificate, else a
+    // self-signed one, replaced while running.
+    let mut certs = None;
+    if let Some(dir) = certs_dir {
+        if cert.is_some() || key.is_some() {
+            eprintln!(
+                "--certs replaces --tls-cert and --tls-key
+{USAGE}"
+            );
+            return ExitCode::from(2);
+        }
+        let mut names = vec![name.clone(), "localhost".into()];
+        if !bind.is_unspecified() {
+            names.push(bind.to_string());
+        }
+        match basecraft_server::certs::Certs::open(Some(dir), names) {
+            Ok(c) => {
+                c.watch();
+                certs = Some(c);
+            }
+            Err(e) => {
+                eprintln!("certificates: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     let tls = match (cert, key, self_signed) {
+        _ if certs.is_some() => match certs.clone().map(basecraft_server::certs::server_config) {
+            Some(Ok(t)) => Some(t),
+            _ => {
+                eprintln!("TLS: no configuration");
+                return ExitCode::FAILURE;
+            }
+        },
         (None, None, false) => None,
         (Some(c), Some(k), false) => match tls::from_pem(&c, &k) {
             Ok(t) => Some(t),
@@ -394,9 +517,11 @@ fn main() -> ExitCode {
     let mut config = Config::new(name, host);
     config.scheduler = scheduler;
     if let Some(a) = &admin {
-        eprintln!("Admin API: administrator {:?}", a.user);
+        eprintln!("Admin API: administrator {:?}", a.user());
     }
     config.admin = admin;
+    config.certs = certs;
+    config.admin_api.lockout = basecraft_server::lockout::Lockout::new(lockout, lockout_window);
     config.tls = tls;
     config.https_port = https_port;
     config.max_body = max_body;

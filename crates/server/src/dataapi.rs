@@ -50,6 +50,7 @@ pub fn message(code: u32) -> &'static str {
         RECORD_DENIED => "Record access is denied",
         201 => "Field cannot be modified",
         BAD_LOGIN => "Invalid user account and/or password; please try again",
+        214 => "Too many login attempts",
         300 => "File is locked or in use",
         301 => "Record is in use by another user",
         MOD_ID => "Record modification ID does not match",
@@ -216,7 +217,7 @@ pub(crate) fn percent_decode(s: &str, plus: bool) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-fn base64_decode(s: &str) -> Option<Vec<u8>> {
+pub(crate) fn base64_decode(s: &str) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     let (mut acc, mut bits) = (0u32, 0);
     for c in s.trim().bytes().take_while(|&c| c != b'=') {
@@ -411,10 +412,23 @@ pub(crate) fn login_with(
         return Err(NO_FILE);
     }
     let st = f.store.lock().map_err(|_| UNSUPPORTED)?;
-    let sess = st
-        .security
-        .login(account, password)
-        .map_err(|_| BAD_LOGIN)?;
+    // The lock-out of port 5003 (NET-04), shared: same file, same account.
+    let lk = crate::lockout::Lockout::key(&f.name, account);
+    if cfg.host.lockout.locked(&lk) {
+        return Err(crate::lockout::LOCKED.into());
+    }
+    let sess = match st.security.login(account, password) {
+        Ok(s) => {
+            cfg.host.lockout.succeeded(&lk);
+            s
+        }
+        Err(e) => {
+            if e == fmp12::security::LoginError::Invalid {
+                cfg.host.lockout.failed(&lk);
+            }
+            return Err(BAD_LOGIN);
+        }
+    };
     if has_extended(&st, &sess, kw) {
         return Ok(f.name.clone());
     }

@@ -6,6 +6,7 @@ pub mod admin;
 pub mod auth;
 pub mod backup;
 pub mod calc;
+pub mod certs;
 pub mod containers;
 pub mod dataapi;
 pub mod find;
@@ -14,6 +15,7 @@ pub mod fmsadmin;
 pub mod hosting;
 pub mod http;
 pub mod logs;
+pub mod lockout;
 pub mod notify;
 pub mod odata;
 pub mod perform;
@@ -87,6 +89,8 @@ pub struct Config {
     /// is saved to (`--config`).
     pub settings: Mutex<settings::Settings>,
     pub settings_file: Option<std::path::PathBuf>,
+    /// The server certificate (SEC-02), replaced through the Admin API.
+    pub certs: Option<Arc<certs::Certs>>,
 }
 
 impl Config {
@@ -111,6 +115,7 @@ impl Config {
             scheduler: None,
             settings: Mutex::default(),
             settings_file: None,
+            certs: None,
         }
     }
 

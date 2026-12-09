@@ -146,7 +146,7 @@ The 30-octet pepper is the constant already used by BaseCraft's file reader:
 3. Compute `password_hash(password, stored salt)` and compare it with the stored hash. On a mismatch, answer 212. (confirmed)
 4. Check that the account's privilege set has the `fmapp` extended privilege. Before this was fixed in the test file, listing files with that account answered 9. (confirmed for `0x4D`; to verify for `0x50`)
 5. "Must change password", or a password past its privilege set's expiry: 211 after a correct password; FileMaker Pro 26 then asks for a new password. (checked with FileMaker Pro 26 on basecraft-server)
-6. Apply the lock-out after repeated failures. (to verify: counters and timing)
+6. Apply the lock-out after repeated failures. basecraft-server refuses a locked account with 214 ("Too many login attempts") before checking its password ([security.md](../admin/security.md) §2.7). (FileMaker Server's counters, timing and code not captured)
 
 **Guest.** FileMaker Pro offers "Sign in as Guest" when the file's [Guest] account is active (it reads that from `[23].[1].[1]` before logging in). It then sends a normal LOGIN, or a file list request, whose account name is the guest account's stored name, `[` U+E002 `]`; the password is not checked. The guest account needs `fmapp` like any other. (seen with FileMaker Pro 26 on basecraft-server)
 

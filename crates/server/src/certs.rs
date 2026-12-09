@@ -1,0 +1,630 @@
+//! Server certificates (SEC-02, docs/admin/security.md §3): the
+//! certificate port 5003 and the HTTPS port present, kept in a
+//! certificate folder (`--certs DIR`), replaced while the server runs.
+//!
+//! - `server.pem`: the certificate, then its intermediates; `server.key`:
+//!   its private key (PKCS #8 PEM).
+//! - `request.csr`, `request.key`: the last certificate signing request
+//!   and its key; a certificate imported without a key uses that one.
+//!
+//! Without a certificate in the folder the server presents a self-signed
+//! one, as FileMaker Server presents its default certificate. Importing a
+//! certificate (Admin API or `basecraft-server certificate import`)
+//! replaces the files; the server notices a new `server.pem` within a
+//! minute, so a renewal needs no restart.
+
+use std::fmt;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::SystemTime;
+
+use rustls::ServerConfig;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::server::{ClientHello, ResolvesServerCert};
+use rustls::sign::CertifiedKey;
+
+pub const CERT: &str = "server.pem";
+pub const KEY: &str = "server.key";
+pub const REQUEST: &str = "request.csr";
+pub const REQUEST_KEY: &str = "request.key";
+
+/// The certificate presented now, and where it is kept.
+pub struct Certs {
+    dir: Option<PathBuf>,
+    /// Names of the self-signed certificate.
+    names: Vec<String>,
+    current: RwLock<Arc<CertifiedKey>>,
+    /// `server.pem`'s modification time when last read (`None`: absent).
+    seen: Mutex<Option<SystemTime>>,
+}
+
+impl fmt::Debug for Certs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Certs")
+    }
+}
+
+impl ResolvesServerCert for Certs {
+    fn resolve(&self, _: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        self.current.read().ok().map(|c| c.clone())
+    }
+}
+
+/// What the Admin API shows of a certificate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Info {
+    pub subject: String,
+    pub issuer: String,
+    /// `YYYY-MM-DD HH:MM:SS`, UTC.
+    pub not_after: String,
+    pub expired: bool,
+}
+
+fn provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
+fn certified(
+    chain: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+) -> Result<CertifiedKey, String> {
+    if chain.is_empty() {
+        return Err("no certificate".into());
+    }
+    CertifiedKey::from_der(chain, key, &provider())
+        .map_err(|e| format!("the private key does not fit the certificate: {e}"))
+}
+
+fn self_signed(names: &[String]) -> io::Result<CertifiedKey> {
+    let cn = names.first().cloned().unwrap_or_default();
+    let mut params = rcgen::CertificateParams::new(names.to_vec()).map_err(io::Error::other)?;
+    params.distinguished_name = rcgen::DistinguishedName::new();
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, cn);
+    let key = rcgen::KeyPair::generate().map_err(io::Error::other)?;
+    let cert = params.self_signed(&key).map_err(io::Error::other)?;
+    let der = PrivateKeyDer::Pkcs8(key.serialize_der().into());
+    certified(vec![cert.der().clone()], der).map_err(io::Error::other)
+}
+
+/// The certificates of a PEM text, in order.
+fn pem_chain(pem: &str) -> Result<Vec<CertificateDer<'static>>, String> {
+    CertificateDer::pem_slice_iter(pem.as_bytes())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("certificate: {e}"))
+}
+
+fn pem_key(pem: &str) -> Result<PrivateKeyDer<'static>, String> {
+    if pem.contains("ENCRYPTED PRIVATE KEY") {
+        return Err("encrypted private keys are not supported: give the key unencrypted".into());
+    }
+    PrivateKeyDer::from_pem_slice(pem.as_bytes()).map_err(|e| format!("private key: {e}"))
+}
+
+/// Writes `text` to `path`, readable by its owner only on Unix.
+fn write_private(path: &Path, text: &str) -> io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, text)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+    }
+    std::fs::rename(&tmp, path)
+}
+
+impl Certs {
+    /// The certificate of `dir` if it holds one, else a new self-signed
+    /// one for `names`.
+    pub fn open(dir: Option<PathBuf>, names: Vec<String>) -> io::Result<Arc<Certs>> {
+        let c = Certs {
+            current: RwLock::new(Arc::new(self_signed(&names)?)),
+            dir,
+            names,
+            seen: Mutex::default(),
+        };
+        c.reload()?;
+        Ok(Arc::new(c))
+    }
+
+    /// A certificate chain and key given as files (`--tls-cert`,
+    /// `--tls-key`), without a folder.
+    pub fn from_files(cert: &Path, key: &Path) -> io::Result<Arc<Certs>> {
+        let read = |p: &Path| {
+            std::fs::read_to_string(p)
+                .map_err(|e| io::Error::other(format!("{}: {e}", p.display())))
+        };
+        let ck = certified(pem_chain(&read(cert)?).map_err(io::Error::other)?, {
+            pem_key(&read(key)?).map_err(io::Error::other)?
+        })
+        .map_err(io::Error::other)?;
+        Ok(Arc::new(Certs {
+            dir: None,
+            names: Vec::new(),
+            current: RwLock::new(Arc::new(ck)),
+            seen: Mutex::default(),
+        }))
+    }
+
+    pub fn dir(&self) -> Option<&Path> {
+        self.dir.as_deref()
+    }
+
+    fn set(&self, ck: CertifiedKey) {
+        if let Ok(mut c) = self.current.write() {
+            *c = Arc::new(ck);
+        }
+    }
+
+    /// Reads `server.pem` and `server.key` of the folder again if
+    /// `server.pem` changed; a self-signed certificate when they are gone.
+    pub fn reload(&self) -> io::Result<()> {
+        let Some(dir) = &self.dir else { return Ok(()) };
+        let cert = dir.join(CERT);
+        let stamp = std::fs::metadata(&cert).and_then(|m| m.modified()).ok();
+        let Ok(mut seen) = self.seen.lock() else {
+            return Ok(());
+        };
+        if *seen == stamp {
+            return Ok(());
+        }
+        *seen = stamp;
+        if stamp.is_none() {
+            // Removed: self-signed again.
+            self.set(self_signed(&self.names)?);
+            return Ok(());
+        }
+        let text = |n| std::fs::read_to_string(dir.join(n)).map_err(|e| e.to_string());
+        let ck = text(CERT)
+            .and_then(|t| pem_chain(&t))
+            .and_then(|c| certified(c, pem_key(&text(KEY)?)?))
+            .map_err(|e| io::Error::other(format!("{}: {e}", cert.display())))?;
+        if let Some(i) = ck.cert.first().and_then(|c| info(c)) {
+            eprintln!(
+                "certificate: {} (issuer {}), valid until {} UTC{}",
+                i.subject,
+                i.issuer,
+                i.not_after,
+                if i.expired { ", EXPIRED" } else { "" }
+            );
+        }
+        self.set(ck);
+        Ok(())
+    }
+
+    /// Looks for a new `server.pem` every minute (a renewal written by
+    /// `basecraft-server certificate import` or by hand).
+    pub fn watch(self: &Arc<Self>) {
+        if self.dir.is_none() {
+            return;
+        }
+        let me = self.clone();
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(60));
+                if let Err(e) = me.reload() {
+                    eprintln!("certificate: {e}");
+                }
+            }
+        });
+    }
+
+    /// The certificate presented now.
+    pub fn info(&self) -> Option<Info> {
+        let c = self.current.read().ok()?.clone();
+        info(c.cert.first()?)
+    }
+
+    /// Imports a certificate (and its intermediates) with its key, or
+    /// with the key of the last signing request: checked, written to the
+    /// folder, presented at once. An expired certificate is refused
+    /// unless `allow_expired`.
+    pub fn import(
+        &self,
+        cert: &str,
+        key: Option<&str>,
+        intermediates: Option<&str>,
+        allow_expired: bool,
+    ) -> Result<Info, String> {
+        let dir = self
+            .dir
+            .as_ref()
+            .ok_or("no certificate folder: start with --certs DIR")?;
+        let (ck, chain, key_pem) = check(dir, cert, key, intermediates, allow_expired)?;
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let i = ck
+            .cert
+            .first()
+            .and_then(|c| info(c))
+            .ok_or("unreadable certificate")?;
+        write_private(&dir.join(KEY), &key_pem).map_err(|e| e.to_string())?;
+        std::fs::write(dir.join(CERT), chain).map_err(|e| e.to_string())?;
+        if let Ok(mut s) = self.seen.lock() {
+            *s = std::fs::metadata(dir.join(CERT))
+                .and_then(|m| m.modified())
+                .ok();
+        }
+        self.set(ck);
+        Ok(i)
+    }
+
+    /// Removes the imported certificate: a self-signed one is presented.
+    pub fn delete(&self) -> Result<(), String> {
+        let dir = self.dir.as_ref().ok_or("no certificate folder")?;
+        if !dir.join(CERT).exists() {
+            return Err("no imported certificate".into());
+        }
+        for n in [CERT, KEY] {
+            std::fs::remove_file(dir.join(n)).map_err(|e| e.to_string())?;
+        }
+        self.set(self_signed(&self.names).map_err(|e| e.to_string())?);
+        Ok(())
+    }
+}
+
+/// The certificate, the PEM to write and the key, checked (`import`).
+fn check(
+    dir: &Path,
+    cert: &str,
+    key: Option<&str>,
+    intermediates: Option<&str>,
+    allow_expired: bool,
+) -> Result<(CertifiedKey, String, String), String> {
+    let key_pem = match key.filter(|k| !k.trim().is_empty()) {
+        Some(k) => k.to_string(),
+        None => std::fs::read_to_string(dir.join(REQUEST_KEY))
+            .map_err(|_| "no private key, and no signing request made here")?,
+    };
+    let mut chain_pem = cert.trim().to_string() + "\n";
+    if let Some(i) = intermediates.filter(|i| !i.trim().is_empty()) {
+        chain_pem += i.trim();
+        chain_pem += "\n";
+    }
+    let ck = certified(pem_chain(&chain_pem)?, pem_key(&key_pem)?)?;
+    let i = ck
+        .cert
+        .first()
+        .and_then(|c| info(c))
+        .ok_or("unreadable certificate")?;
+    if i.expired && !allow_expired {
+        return Err(format!("the certificate expired on {} UTC", i.not_after));
+    }
+    Ok((ck, chain_pem, key_pem))
+}
+
+/// A certificate signing request for `subject` (`/CN=host/O=…/C=…`,
+/// FileMaker Server's form), with a new elliptic-curve key
+/// (`prime256v1`, the default, or `secp384r1`). The key and the request
+/// go to `dir`; returns the request as PEM.
+pub fn request(dir: &Path, subject: &str, curve: Option<&str>) -> Result<String, String> {
+    let alg = match curve.unwrap_or("prime256v1") {
+        "prime256v1" => &rcgen::PKCS_ECDSA_P256_SHA256,
+        "secp384r1" => &rcgen::PKCS_ECDSA_P384_SHA384,
+        c => {
+            return Err(format!(
+                "curve {c} is not supported (prime256v1, secp384r1)"
+            ));
+        }
+    };
+    let mut dn = rcgen::DistinguishedName::new();
+    let mut cn = None;
+    for part in subject.split('/').filter(|p| !p.trim().is_empty()) {
+        let (k, v) = part
+            .split_once('=')
+            .ok_or_else(|| format!("{part:?} is not NAME=value"))?;
+        let t = match k.trim().to_ascii_uppercase().as_str() {
+            "CN" => rcgen::DnType::CommonName,
+            "O" => rcgen::DnType::OrganizationName,
+            "OU" => rcgen::DnType::OrganizationalUnitName,
+            "C" => rcgen::DnType::CountryName,
+            "ST" => rcgen::DnType::StateOrProvinceName,
+            "L" => rcgen::DnType::LocalityName,
+            k => {
+                return Err(format!(
+                    "{k} is not supported in a subject (CN, O, OU, C, ST, L)"
+                ));
+            }
+        };
+        if t == rcgen::DnType::CommonName {
+            cn = Some(v.trim().to_string());
+        }
+        dn.push(t, v.trim());
+    }
+    let cn = cn.ok_or("the subject needs a CN (the server's host name)")?;
+    // The host name also as a subject alternative name: browsers and
+    // FileMaker Pro check that one.
+    let mut params = rcgen::CertificateParams::new(vec![cn]).map_err(|e| e.to_string())?;
+    params.distinguished_name = dn;
+    let key = rcgen::KeyPair::generate_for(alg).map_err(|e| e.to_string())?;
+    let csr = params
+        .serialize_request(&key)
+        .and_then(|c| c.pem())
+        .map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    write_private(&dir.join(REQUEST_KEY), &key.serialize_pem()).map_err(|e| e.to_string())?;
+    std::fs::write(dir.join(REQUEST), &csr).map_err(|e| e.to_string())?;
+    Ok(csr)
+}
+
+/// [`Certs::import`] for a folder, the server not running or picking it
+/// up within a minute (`basecraft-server certificate import`).
+pub fn import_files(
+    dir: &Path,
+    cert: &str,
+    key: Option<&str>,
+    intermediates: Option<&str>,
+    allow_expired: bool,
+) -> Result<Info, String> {
+    let c = Certs {
+        dir: Some(dir.to_path_buf()),
+        names: Vec::new(),
+        current: RwLock::new(Arc::new(
+            self_signed(&["localhost".into()]).map_err(|e| e.to_string())?,
+        )),
+        seen: Mutex::default(),
+    };
+    c.import(cert, key, intermediates, allow_expired)
+}
+
+/// A TLS configuration presenting `certs`' certificate, which may change.
+pub fn server_config(certs: Arc<Certs>) -> io::Result<ServerConfig> {
+    ServerConfig::builder_with_provider(Arc::new(provider()))
+        .with_safe_default_protocol_versions()
+        .map(|b| b.with_no_client_auth().with_cert_resolver(certs))
+        .map_err(io::Error::other)
+}
+
+// A few fields of an X.509 certificate (RFC 5280 §4.1), read from DER.
+
+/// Tag, contents, rest.
+fn tlv(b: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let tag = *b.first()?;
+    let l0 = usize::from(*b.get(1)?);
+    let (len, head) = if l0 < 0x80 {
+        (l0, 2)
+    } else {
+        let n = l0 & 0x7f;
+        if n == 0 || n > 4 {
+            return None;
+        }
+        let len = b
+            .get(2..2 + n)?
+            .iter()
+            .fold(0, |l, &x| l << 8 | usize::from(x));
+        (len, 2 + n)
+    };
+    let end = head.checked_add(len)?;
+    Some((tag, b.get(head..end)?, &b[end..]))
+}
+
+/// `CN=…, O=…` of a Name.
+fn name(mut n: &[u8]) -> String {
+    let mut out = Vec::new();
+    while let Some((_, set, rest)) = tlv(n) {
+        n = rest;
+        let mut atvs = set;
+        while let Some((_, atv, more)) = tlv(atvs) {
+            atvs = more;
+            let Some((_, oid, after)) = tlv(atv) else {
+                continue;
+            };
+            let Some((_, val, _)) = tlv(after) else {
+                continue;
+            };
+            let label = match oid {
+                [0x55, 0x04, 0x03] => "CN",
+                [0x55, 0x04, 0x06] => "C",
+                [0x55, 0x04, 0x07] => "L",
+                [0x55, 0x04, 0x08] => "ST",
+                [0x55, 0x04, 0x0A] => "O",
+                [0x55, 0x04, 0x0B] => "OU",
+                _ => continue,
+            };
+            out.push(format!("{label}={}", String::from_utf8_lossy(val)));
+        }
+    }
+    out.join(", ")
+}
+
+/// `YYYYMMDDHHMMSS` of a UTCTime or GeneralizedTime.
+fn time(tag: u8, t: &[u8]) -> Option<String> {
+    let s = std::str::from_utf8(t).ok()?.trim_end_matches('Z');
+    let full = match tag {
+        0x17 if s.len() >= 12 => {
+            let yy: u32 = s[..2].parse().ok()?;
+            format!("{}{s}", if yy < 50 { "20" } else { "19" })
+        }
+        0x18 if s.len() >= 14 => s.to_string(),
+        _ => return None,
+    };
+    let full = full.get(..14)?;
+    full.bytes()
+        .all(|b| b.is_ascii_digit())
+        .then(|| full.to_string())
+}
+
+/// Now, UTC, as `YYYYMMDDHHMMSS`.
+fn now() -> String {
+    let secs = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs()) as i64;
+    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    // Days to a civil date (H. Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}{m:02}{d:02}{:02}{:02}{:02}",
+        rem / 3600,
+        rem / 60 % 60,
+        rem % 60
+    )
+}
+
+/// Subject, issuer and end of validity of a DER certificate.
+pub fn info(der: &[u8]) -> Option<Info> {
+    let (_, cert, _) = tlv(der)?;
+    let (_, tbs, _) = tlv(cert)?;
+    let (tag, _, rest) = tlv(tbs)?;
+    // The version is optional ([0]).
+    let r = if tag == 0xA0 { rest } else { tbs };
+    let (_, _, r) = tlv(r)?; // serial number
+    let (_, _, r) = tlv(r)?; // signature algorithm
+    let (_, issuer, r) = tlv(r)?;
+    let (_, validity, r) = tlv(r)?;
+    let (_, subject, _) = tlv(r)?;
+    let (_, _, v) = tlv(validity)?;
+    let (tag, t, _) = tlv(v)?;
+    let t = time(tag, t)?;
+    let shown = format!(
+        "{}-{}-{} {}:{}:{}",
+        &t[..4],
+        &t[4..6],
+        &t[6..8],
+        &t[8..10],
+        &t[10..12],
+        &t[12..14]
+    );
+    Some(Info {
+        subject: name(subject),
+        issuer: name(issuer),
+        expired: t < now(),
+        not_after: shown,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ok<T, E: fmt::Display>(r: Result<T, E>) -> T {
+        r.unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    fn dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("bcsrv-certs-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    /// A certificate for `key`, issued by itself.
+    fn cert_for(key: &rcgen::KeyPair, cn: &str, expired: bool) -> String {
+        let mut p = ok(rcgen::CertificateParams::new(vec![cn.to_string()]));
+        p.distinguished_name = rcgen::DistinguishedName::new();
+        p.distinguished_name.push(rcgen::DnType::CommonName, cn);
+        p.distinguished_name
+            .push(rcgen::DnType::OrganizationName, "Test Org");
+        if expired {
+            p.not_before = rcgen::date_time_ymd(2000, 1, 1);
+            p.not_after = rcgen::date_time_ymd(2001, 1, 1);
+        }
+        ok(p.self_signed(key)).pem()
+    }
+
+    fn current_subject(c: &Certs) -> String {
+        c.info().map(|i| i.subject).unwrap_or_default()
+    }
+
+    #[test]
+    fn dates_and_names() {
+        assert_eq!(
+            time(0x17, b"491231235959Z").as_deref(),
+            Some("20491231235959")
+        );
+        assert_eq!(
+            time(0x17, b"500101000000Z").as_deref(),
+            Some("19500101000000")
+        );
+        assert_eq!(
+            time(0x18, b"40960101000000Z").as_deref(),
+            Some("40960101000000")
+        );
+        let n = now();
+        assert_eq!(n.len(), 14);
+        assert!(n.as_str() > "20260101000000" && n.as_str() < "21000101000000");
+        let key = ok(rcgen::KeyPair::generate());
+        let pem = cert_for(&key, "host.example", false);
+        let der = ok(pem_chain(&pem)).remove(0);
+        let i = info(&der).unwrap_or_else(|| panic!("no info"));
+        assert_eq!(i.subject, "CN=host.example, O=Test Org");
+        assert_eq!(i.issuer, i.subject);
+        assert!(!i.expired && i.not_after.starts_with("4096-01-01"));
+        let old = ok(pem_chain(&cert_for(&key, "old", true))).remove(0);
+        let i = info(&old).unwrap_or_else(|| panic!("no info"));
+        assert!(i.expired);
+        assert_eq!(i.not_after, "2001-01-01 00:00:00");
+    }
+
+    /// A signing request, then its certificate imported without a key;
+    /// a mismatched key and an expired certificate refused; the folder's
+    /// certificate presented at the next start; deleted: self-signed.
+    #[test]
+    fn request_import_renew_delete() {
+        let d = dir("flow");
+        let certs = ok(Certs::open(Some(d.clone()), vec!["self.local".into()]));
+        assert_eq!(current_subject(&certs), "CN=self.local");
+        assert!(request(&d, "/O=No Name", None).is_err());
+        assert!(request(&d, "/CN=host.example", Some("secp521r1")).is_err());
+        let csr = ok(request(&d, "/CN=host.example/O=Test Org/C=FR", None));
+        assert!(csr.starts_with("-----BEGIN CERTIFICATE REQUEST-----"));
+        // The certificate authority signs it: here, the request's key.
+        let key = ok(rcgen::KeyPair::from_pem(&ok(std::fs::read_to_string(
+            d.join(REQUEST_KEY),
+        ))));
+        let other = ok(rcgen::KeyPair::generate());
+        let mismatched = certs.import(
+            &cert_for(&key, "host.example", false),
+            Some(&other.serialize_pem()),
+            None,
+            false,
+        );
+        assert!(mismatched.is_err());
+        let expired = cert_for(&key, "host.example", true);
+        assert!(certs.import(&expired, None, None, false).is_err());
+        let i = ok(certs.import(&cert_for(&key, "host.example", false), None, None, false));
+        assert_eq!(i.subject, "CN=host.example, O=Test Org");
+        assert_eq!(current_subject(&certs), "CN=host.example, O=Test Org");
+        assert!(d.join(CERT).exists() && d.join(KEY).exists());
+        // Renewal: a new certificate for the same key, with an intermediate.
+        let ca = ok(rcgen::KeyPair::generate());
+        let chain = cert_for(&ca, "Test CA", false);
+        ok(certs.import(
+            &cert_for(&key, "host2.example", false),
+            None,
+            Some(&chain),
+            false,
+        ));
+        assert_eq!(current_subject(&certs), "CN=host2.example, O=Test Org");
+        assert_eq!(
+            ok(pem_chain(&ok(std::fs::read_to_string(d.join(CERT))))).len(),
+            2
+        );
+        // Next start: the folder's certificate.
+        let again = ok(Certs::open(Some(d.clone()), vec!["self.local".into()]));
+        assert_eq!(current_subject(&again), "CN=host2.example, O=Test Org");
+        // Written by the command line while running: picked up on reload.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        ok(import_files(
+            &d,
+            &cert_for(&key, "host3.example", false),
+            None,
+            None,
+            false,
+        ));
+        ok(again.reload());
+        assert_eq!(current_subject(&again), "CN=host3.example, O=Test Org");
+        ok(again.delete());
+        assert_eq!(current_subject(&again), "CN=self.local");
+        assert!(again.delete().is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
