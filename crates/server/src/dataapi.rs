@@ -77,17 +77,17 @@ pub fn message(code: u32) -> &'static str {
 }
 
 #[derive(Clone)]
-struct Session {
+pub(crate) struct Session {
     /// The hosted file's name.
-    file: String,
-    account: String,
-    password: String,
+    pub(crate) file: String,
+    pub(crate) account: String,
+    pub(crate) password: String,
     /// Lock owner and notification sender, as a FileMaker Pro session.
-    owner: u64,
-    last: Instant,
+    pub(crate) owner: u64,
+    pub(crate) last: Instant,
     /// `PATCH /globals`: (table, value key, stored text), for this
     /// session only.
-    globals: Vec<(u32, u32, String)>,
+    pub(crate) globals: Vec<(u32, u32, String)>,
 }
 
 /// A container URL handed out in a record: the value it shows, read
@@ -256,7 +256,7 @@ pub(crate) fn bearer<'a>(req: &'a Req) -> Option<&'a str> {
 }
 
 /// The text of a JSON value as FileMaker takes it.
-fn text(j: &Json) -> String {
+pub(crate) fn text(j: &Json) -> String {
     match j {
         Json::String(s) => s.clone(),
         Json::Null => String::new(),
@@ -266,7 +266,7 @@ fn text(j: &Json) -> String {
 
 /// A database name as the Data API gives it: the file name without
 /// `.fmp12`.
-fn stem(name: &str) -> &str {
+pub(crate) fn stem(name: &str) -> &str {
     let l = name.len();
     if l > 6 && name[l - 6..].eq_ignore_ascii_case(".fmp12") {
         &name[..l - 6]
@@ -394,6 +394,18 @@ fn has_extended(st: &crate::store::Store, sess: &fmp12::security::Session, kw: &
 /// Logs `account` in to the hosted file `db` with `fmrest`; the file's
 /// name or the error.
 fn check_login(cfg: &Config, db: &str, account: &str, password: &str) -> R<String> {
+    login_with(cfg, db, account, password, "fmrest")
+}
+
+/// Logs `account` in to the hosted file `db` with extended privilege
+/// `kw`; the file's name or the error.
+pub(crate) fn login_with(
+    cfg: &Config,
+    db: &str,
+    account: &str,
+    password: &str,
+    kw: &str,
+) -> R<String> {
     let f = cfg.host.by_name(db).ok_or(NO_FILE)?;
     if f.state() != FileState::Open {
         return Err(NO_FILE);
@@ -403,14 +415,14 @@ fn check_login(cfg: &Config, db: &str, account: &str, password: &str) -> R<Strin
         .security
         .login(account, password)
         .map_err(|_| BAD_LOGIN)?;
-    if has_extended(&st, &sess, "fmrest") {
+    if has_extended(&st, &sess, kw) {
         return Ok(f.name.clone());
     }
     let any = st
         .security
         .extended
         .iter()
-        .any(|e| e.keyword.eq_ignore_ascii_case("fmrest") && !e.sets.is_empty());
+        .any(|e| e.keyword.eq_ignore_ascii_case(kw) && !e.sets.is_empty());
     Err(if any { NO_PRIVILEGE } else { NO_FILE })
 }
 
@@ -519,7 +531,11 @@ fn session(cfg: &Config, req: &Req, db: Option<&str>) -> Result<(String, Session
 
 /// Runs `f` on the session's file as its account, with the
 /// session's global values; saves and announces the records it changed.
-fn run<T>(cfg: &Config, s: &Session, f: impl FnOnce(&mut Database, &fmp12::File) -> R<T>) -> R<T> {
+pub(crate) fn run<T>(
+    cfg: &Config,
+    s: &Session,
+    f: impl FnOnce(&mut Database, &fmp12::File) -> R<T>,
+) -> R<T> {
     let hosted = cfg.host.by_name(&s.file).ok_or(NO_FILE)?;
     if hosted.state() != FileState::Open {
         return Err(NO_FILE);
@@ -1087,7 +1103,7 @@ fn requests(db: &Database, sh: &Shape, p: &Json) -> R<Vec<engine::Request>> {
 
 /// A request value as the field stores it: dates and times in US
 /// formats, numbers as typed.
-fn stored(db: &mut Database, table: u32, field: u32, v: &Json) -> String {
+pub(crate) fn stored(db: &mut Database, table: u32, field: u32, v: &Json) -> String {
     let t = text(v);
     let dt = db
         .table(table)
@@ -1293,7 +1309,7 @@ fn upload_part<'b>(content_type: &str, body: &'b [u8]) -> Option<(String, &'b [u
 
 /// A client's file name as a container keeps it: no folders, nothing
 /// that could leave the external storage folder.
-fn safe_name(name: &str) -> String {
+pub(crate) fn safe_name(name: &str) -> String {
     let base = name.rsplit(['/', '\\']).next().unwrap_or_default();
     let clean: String = base
         .chars()
@@ -1307,7 +1323,7 @@ fn safe_name(name: &str) -> String {
     }
 }
 
-fn base_url(req: &Req) -> String {
+pub(crate) fn base_url(req: &Req) -> String {
     let host = req
         .header("Host")
         .filter(|h| {
@@ -1529,7 +1545,7 @@ fn call(cfg: &Config, req: &Req, token: &str, s: &Session, rest: &[&str], p: &Js
     }
 }
 
-fn content_type(name: &str) -> &'static str {
+pub(crate) fn content_type(name: &str) -> &'static str {
     match name
         .rsplit('.')
         .next()

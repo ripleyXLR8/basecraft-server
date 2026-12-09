@@ -2,7 +2,8 @@
 //! than about 1 MB there (docs/protocol/containers.md §6), then names the
 //! uploaded file in `UPLOAD_BINARY`: the list of database folders, the
 //! upload folders of a file, and the upload itself. The FileMaker Data API
-//! (`/fmi/data/…`, dataapi.rs) and the container URLs it hands out
+//! (`/fmi/data/…`, dataapi.rs), the OData API (`/fmi/odata/…`,
+//! odata.rs) and the container URLs it hands out
 //! (`/Streaming_SSL/…`) are served here too. Request bodies above
 //! `Config::max_body` are refused with 413.
 
@@ -106,9 +107,11 @@ fn respond(w: &mut impl Write, status: &str, result: i32, body: &str) -> io::Res
     )
 }
 
-fn status_text(status: u16) -> &'static str {
+pub(crate) fn status_text(status: u16) -> &'static str {
     match status {
         200 => "OK",
+        201 => "Created",
+        204 => "No Content",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
@@ -184,33 +187,23 @@ fn connection(link: &Link, config: &Config) -> io::Result<()> {
             let mut body = Vec::new();
             (&mut r).take(len).read_to_end(&mut body)?;
             eprintln!("https {} {}", req.method, dataapi::loggable(&req.path));
-            let reply = if req.path.starts_with("/fmi/admin/") {
+            let dreq = dataapi::Req {
+                method: &req.method,
+                target: &req.path,
+                headers: &req.headers,
+                body: &body,
+                tls: link.is_tls(),
+            };
+            let reply = if req.path.starts_with("/fmi/odata/") {
+                crate::odata::handle(config, &dreq)
+            } else if req.path.starts_with("/fmi/admin/") {
                 let local = link
                     .socket()
                     .peer_addr()
                     .is_ok_and(|a| a.ip().is_loopback());
-                crate::admin::handle(
-                    config,
-                    &dataapi::Req {
-                        method: &req.method,
-                        target: &req.path,
-                        headers: &req.headers,
-                        body: &body,
-                        tls: link.is_tls(),
-                    },
-                    local,
-                )
+                crate::admin::handle(config, &dreq, local)
             } else if req.path.starts_with("/fmi/") {
-                dataapi::handle(
-                    config,
-                    &dataapi::Req {
-                        method: &req.method,
-                        target: &req.path,
-                        headers: &req.headers,
-                        body: &body,
-                        tls: link.is_tls(),
-                    },
-                )
+                dataapi::handle(config, &dreq)
             } else {
                 dataapi::stream(config, &req.path)
             };
