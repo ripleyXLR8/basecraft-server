@@ -41,6 +41,26 @@ impl FileState {
     }
 }
 
+/// The `Event.log` message of a file event (HOST-01, ADM-03), in our
+/// words; the administrator is the actor of 737 to 741.
+pub fn event_text(id: u16, file: &str) -> String {
+    match id {
+        737 => format!("Database \"{file}\" opened by \"administrator\"..."),
+        738 => format!("Database \"{file}\" closed by \"administrator\"..."),
+        739 => format!("Database \"{file}\" paused by \"administrator\"..."),
+        740 => format!("Database \"{file}\" resumed by \"administrator\"..."),
+        741 => format!("Database \"{file}\" closed for verification by \"administrator\"..."),
+        168 => format!("Database \"{file}\" closed."),
+        184 => format!("Database \"{file}\" opened."),
+        422 => format!("Database \"{file}\" paused."),
+        426 => format!("Database \"{file}\" resumed."),
+        633 => format!("Consistency check of database \"{file}\" passed."),
+        687 => format!("Consistency check of database \"{file}\" started..."),
+        694 => format!("Opening database \"{file}\" with a consistency check..."),
+        _ => format!("Database \"{file}\": event {id}."),
+    }
+}
+
 /// Lists the `.fmp12` files of a database folder. Per B-9 ("automatically open
 /// databases that are in the database folders") they all start open.
 // ponytail: top level only; HOST-01 B-8 allows one level of subfolders.
@@ -96,8 +116,9 @@ pub struct Host {
     /// "Filter databases" off (SEC-01): the file list shows every hosted
     /// file, with or without credentials.
     pub list_all_files: bool,
-    /// Most FileMaker Pro clients logged in at once (0: no limit, SEC-01).
-    pub max_clients: usize,
+    /// Most FileMaker Pro clients logged in at once (0: no limit, SEC-01);
+    /// the Admin API changes it while the server runs (ADM-01).
+    pub max_clients: std::sync::atomic::AtomicUsize,
 }
 
 impl Host {
@@ -113,9 +134,12 @@ impl Host {
                     if !store.writable {
                         eprintln!("database {name:?}: read-only (unreached leaves)");
                     }
-                    for id in [737, 184] {
-                        eprintln!("database {name:?}: event {id}");
-                    }
+                    crate::logs::event(
+                        crate::logs::INFO,
+                        418,
+                        &format!("Opening database \"{name}\"..."),
+                    );
+                    crate::logs::event(crate::logs::INFO, 184, &event_text(184, &name));
                     files.push(Hosted {
                         name,
                         // Ids from 2, as a host's own files come first.
@@ -172,7 +196,11 @@ impl Hosted {
         let mut s = self.state.lock().ok()?;
         let (new, events) = s.apply(action)?;
         for id in events {
-            eprintln!("database {:?}: event {id}", self.name);
+            crate::logs::event(
+                crate::logs::INFO,
+                u32::from(*id),
+                &event_text(*id, &self.name),
+            );
         }
         *s = new;
         Some(new)

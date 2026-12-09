@@ -134,6 +134,19 @@ impl Session {
         // Uploads the session never named in `UPLOAD_BINARY` (containers.md §6).
         if let Some(id) = self.conn.take() {
             crate::http::remove_uploads(&host.dir, Some(id));
+            let who = crate::logs::client(&self.user, &self.machine, &self.peer);
+            for (fid, acct) in self.files() {
+                if let (Some(f), Some((account, _))) = (host.by_id(fid), acct) {
+                    crate::logs::access(
+                        98,
+                        &format!(
+                            "Client \"{who}\" closing database \"{}\" as \"{account}\".",
+                            f.name
+                        ),
+                    );
+                }
+            }
+            crate::logs::access(22, &format!("Client \"{who}\" closing a connection."));
         }
         self.open.clear();
     }
@@ -420,10 +433,11 @@ fn login(host: &Host, f: &Hosted, s: &mut Session, p: &mut Pop) -> Option<Vec<u8
     if !s.open.contains_key(&f.id) {
         return refuse(err::INVALID_LOGIN);
     }
-    if host.max_clients > 0
+    let max = host.max_clients.load(Ordering::Relaxed);
+    if max > 0
         && let Ok(u) = host.users.lock()
         && !u.contains_key(&s.owner)
-        && u.len() >= host.max_clients
+        && u.len() >= max
     {
         eprintln!(
             "  login to {:?} refused: {} clients connected",
@@ -466,6 +480,14 @@ fn login(host: &Host, f: &Hosted, s: &mut Session, p: &mut Pop) -> Option<Vec<u8
                 u.insert(s.owner, format!("{user} ({account})"));
             }
             s.user = user.clone();
+            crate::logs::access(
+                94,
+                &format!(
+                    "Client \"{}\" opening database \"{}\" as \"{account}\".",
+                    crate::logs::client(&s.user, &s.machine, &s.peer),
+                    f.name
+                ),
+            );
             // Observed: 2 for set 1 ([Full Access]), 3 for set 2.
             let tag = set.wrapping_add(1) as u8;
             Some(Push::default().u16(9).u8(1).u8(tag).u8(2).u16(0).done())
@@ -1395,7 +1417,7 @@ mod tests {
         let Some(h) = Arc::get_mut(&mut t.host) else {
             panic!("shared host")
         };
-        h.max_clients = 1;
+        h.max_clients = 1.into();
         let mut a = Session::new(SALT);
         t.open(&mut a);
         assert_eq!(t.login(&mut a, "Admin", "test123")[..3], [0, 9, 1]);

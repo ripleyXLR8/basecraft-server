@@ -208,30 +208,7 @@ pub fn parse(text: &str) -> Result<Vec<Schedule>, String> {
     Ok(out)
 }
 
-/// A line in the layout of FileMaker Server's `Event.log`: local time
-/// with its offset, level, event id, host name, message. Ids other than
-/// those quoted in docs/admin/backups.md §4 are 0.
-pub fn event(level: &str, id: u32, message: &str) {
-    let off = ::calc::functions::utc_offset_secs();
-    let t = LocalTime::now();
-    let secs = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() % 60);
-    let host = std::env::var("COMPUTERNAME")
-        .or_else(|_| std::env::var("HOSTNAME"))
-        .unwrap_or_default();
-    eprintln!(
-        "{:04}-{:02}-{:02} {:02}:{:02}:{secs:02} {}{:02}{:02}\t{level}\t{id}\t{host}\t{message}",
-        t.year,
-        t.month,
-        t.day,
-        t.minute / 60,
-        t.minute % 60,
-        if off < 0 { '-' } else { '+' },
-        off.abs() / 3600,
-        off.abs() % 3600 / 60,
-    );
-}
+pub use crate::logs::event;
 
 /// "Command is unavailable".
 const UNAVAILABLE: u32 = 3;
@@ -375,13 +352,23 @@ impl Scheduler {
 
     /// An on-demand backup of every hosted file, kept (FileMaker Server's
     /// Back Up Now).
-    pub fn backup_now(&self) -> Result<backup::Report, String> {
+    pub fn backup_now(
+        &self,
+        only: &[String],
+        opts: backup::Options,
+    ) -> Result<backup::Report, String> {
         let root = self
             .backups
             .as_deref()
             .ok_or("no backup folder: start with --backups DIR")?;
         let _one = self.running.lock();
-        backup::hosted(&self.host, root, "Backup", &[], backup::Options::default())
+        let r = backup::hosted(&self.host, root, "Backup", only, opts)?;
+        event(
+            crate::logs::INFO,
+            0,
+            &format!("Backup: {} file(s) to {}.", r.files.len(), r.dir.display()),
+        );
+        Ok(r)
     }
 
     /// Runs one schedule and logs how it went; true when it succeeded.
@@ -545,14 +532,11 @@ impl Scheduler {
                     .split_once(' ')
                     .map_or((line, ""), |(a, b)| (a, b.trim()))
                 {
-                    ("backup", "") => match me.backup_now() {
-                        Ok(r) => event(
-                            "Information",
-                            0,
-                            &format!("Backup: {} file(s) to {}.", r.files.len(), r.dir.display()),
-                        ),
-                        Err(e) => event("Error", 0, &format!("Backup: {e}")),
-                    },
+                    ("backup", "") => {
+                        if let Err(e) = me.backup_now(&[], backup::Options::default()) {
+                            event("Error", 0, &format!("Backup: {e}"));
+                        }
+                    }
                     ("run", name) if !name.is_empty() => {
                         if !me.run_named(name) {
                             eprintln!("no schedule {name:?}");

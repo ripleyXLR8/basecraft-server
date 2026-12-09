@@ -676,6 +676,9 @@ fn closed_by_host(c: &mut Client) {
 #[test]
 fn admin_api_disconnects_clients() {
     let (dir, _) = common::build("api03-clients");
+    // ADM-03: Access.log for this binary's sessions.
+    let logs_dir = dir.with_extension("logs");
+    ok(basecraft_server::logs::init(&logs_dir, 1 << 20));
     let host = ok(Host::open_dir(&dir, basecraft_server::random_u64));
     let acct = dir.with_extension("admin.json");
     ok(basecraft_server::admin::Account::save(
@@ -741,6 +744,28 @@ fn admin_api_disconnects_clients() {
     closed_by_host(&mut a);
     let (_, j) = admin_call(http, "GET", "/clients", &tok, "");
     assert_eq!(j["response"]["fmproCount"], 1);
+    // ADM-03: alice's connection, file open, file close and disconnection.
+    let access = logs_dir.join("Access.log");
+    let alice_closed = |t: &str| t.contains("	22	") && t.contains("alice");
+    for _ in 0..40 {
+        if std::fs::read_to_string(&access).is_ok_and(|t| alice_closed(&t)) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let log = std::fs::read_to_string(&access).unwrap_or_default();
+    for id in ["638", "94", "98", "22"] {
+        assert!(
+            log.contains(&format!("	{id}	")),
+            "{id} missing:
+{log}"
+        );
+    }
+    assert!(
+        log.contains("as \"Admin\"") && log.contains("[127.0.0.1]"),
+        "{log}"
+    );
+    assert!(log.lines().all(|l| l.split('\t').count() == 5));
     assert_eq!(
         admin_call(http, "DELETE", &format!("/clients/{}", a.conn), &tok, "").0,
         404
