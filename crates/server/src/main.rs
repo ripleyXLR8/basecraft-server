@@ -10,7 +10,8 @@ const USAGE: &str = "usage: basecraft-server [--port N] [--bind IP] [--name NAME
                        [--allow-ip CIDR,...] [--deny-ip CIDR,...] [--max-clients N]
                        [--idle-minutes N] [--list-all-files] [--admin FILE]
        basecraft-server admin-password --user NAME --file FILE   (password read from standard input)
-       basecraft-server backup --databases DIR --to DIR [--name NAME] [--keep N] [--verify] [--clone]";
+       basecraft-server backup --databases DIR --to DIR [--name NAME] [--keep N] [--verify] [--clone]
+       basecraft-server tool --<command> ...   (file tools: basecraft-server tool --help)";
 
 /// `backup`: the files of a database folder as they are on disk.
 fn backup_cmd(args: impl Iterator<Item = String>) -> ExitCode {
@@ -153,6 +154,10 @@ fn main() -> ExitCode {
     if args.peek().map(String::as_str) == Some("backup") {
         args.next();
         return backup_cmd(args);
+    }
+    if args.peek().map(String::as_str) == Some("tool") {
+        args.next();
+        return basecraft_server::tools::cli(args);
     }
     if args.peek().map(String::as_str) == Some("admin-password") {
         args.next();

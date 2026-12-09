@@ -19,6 +19,7 @@ pub mod scripts;
 pub mod stack;
 pub mod store;
 pub mod tls;
+pub mod tools;
 
 use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};

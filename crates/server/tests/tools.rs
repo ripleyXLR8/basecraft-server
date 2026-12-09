@@ -1,0 +1,358 @@
+//! File tools (ADM-04) on copies of the test file.
+
+mod common;
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use basecraft_server::tools::{self, Login};
+use fmstore::copies::CopyKind;
+
+fn admin() -> Login {
+    Login {
+        user: "Admin".into(),
+        password: "test123".into(),
+    }
+}
+
+fn ok<T, E: std::fmt::Debug>(r: Result<T, E>) -> T {
+    r.unwrap_or_else(|e| panic!("{e:?}"))
+}
+
+fn table_data(path: &Path, key: Option<&str>) -> u64 {
+    let f = ok(tools::open(path, key));
+    ok(tools::sizes(&f)).iter().map(|t| t.data(false)).sum()
+}
+
+fn run(args: &str) -> Result<String, String> {
+    tools::run(&tools::Args::parse(args.split('|').map(String::from))?)
+}
+
+#[test]
+fn copies() {
+    let (dir, _) = common::build("tool-copies");
+    let src = dir.join("Test.fmp12");
+    for (kind, name) in [
+        (CopyKind::Copy, "c.fmp12"),
+        (CopyKind::Compacted, "z.fmp12"),
+        (CopyKind::Clone, "k.fmp12"),
+        (CopyKind::SelfContained, "s.fmp12"),
+    ] {
+        let to = dir.join(name);
+        ok(tools::copy(&src, &admin(), None, kind, &to, false));
+        assert!(basecraft_server::backup::verify(&ok(std::fs::read(&to))));
+        let data = table_data(&to, None);
+        assert_eq!(data == 0, kind == CopyKind::Clone, "{kind:?}");
+        // The copy keeps the accounts.
+        ok(tools::full_access(&ok(tools::open(&to, None)), &admin()));
+    }
+    // An existing target only with -force; never the source.
+    let to = dir.join("c.fmp12");
+    assert!(tools::copy(&src, &admin(), None, CopyKind::Copy, &to, false).is_err());
+    ok(tools::copy(&src, &admin(), None, CopyKind::Copy, &to, true));
+    assert!(tools::copy(&src, &admin(), None, CopyKind::Copy, &src, true).is_err());
+    // Default target name.
+    assert_eq!(
+        ok(run(&format!("--copy|{}|Admin|test123", src.display()))),
+        dir.join("Test Copy.fmp12").display().to_string()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn needs_full_access() {
+    let (dir, _) = common::build("tool-access");
+    let src = dir.join("Test.fmp12");
+    let to = dir.join("out.fmp12");
+    let bad = [
+        ("Admin", "wrong"),
+        ("user", "test123"),
+        ("nobody", "test123"),
+    ];
+    for (u, p) in bad {
+        let l = Login {
+            user: u.into(),
+            password: p.into(),
+        };
+        assert!(tools::copy(&src, &l, None, CopyKind::Copy, &to, false).is_err());
+        assert!(tools::change_account_password(&src, &l, None, "user", "x").is_err());
+        let new = tools::NewKey {
+            passcode: "k".into(),
+            shared_id: "id".into(),
+            hint: String::new(),
+        };
+        assert!(tools::enable_encryption(&src, &l, None, &new, &to, false).is_err());
+    }
+    assert!(!to.exists());
+    // No account given: refused before anything is read.
+    assert!(run(&format!("--clone|{}", src.display())).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn encryption() {
+    let (dir, _) = common::build("tool-ear");
+    let src = dir.join("Test.fmp12");
+    let enc = dir.join("enc.fmp12");
+    let new = tools::NewKey {
+        passcode: "first key".into(),
+        shared_id: "shared".into(),
+        hint: "the first".into(),
+    };
+    ok(tools::enable_encryption(
+        &src,
+        &admin(),
+        None,
+        &new,
+        &enc,
+        false,
+    ));
+    let bytes = ok(std::fs::read(&enc));
+    assert!(fmstore::ear::is_encrypted(&bytes));
+    assert_eq!(fmstore::ear::hint(&bytes).as_deref(), Some("the first"));
+    assert!(tools::open(&enc, None).is_err());
+    assert!(tools::open(&enc, Some("wrong")).is_err());
+    assert_eq!(table_data(&enc, Some("first key")), table_data(&src, None));
+    // A copy of an encrypted file stays encrypted.
+    let c = dir.join("enc copy.fmp12");
+    ok(tools::copy(&src, &admin(), None, CopyKind::Copy, &c, false));
+    ok(tools::copy(
+        &enc,
+        &admin(),
+        Some("first key"),
+        CopyKind::Compacted,
+        &c,
+        true,
+    ));
+    assert!(fmstore::ear::is_encrypted(&ok(std::fs::read(&c))));
+    ok(tools::open(&c, Some("first key")));
+    // Change: the new key opens it, the old one no longer does.
+    let re = dir.join("re.fmp12");
+    let second = tools::NewKey {
+        passcode: "second key".into(),
+        shared_id: "shared".into(),
+        hint: String::new(),
+    };
+    assert!(tools::enable_encryption(&enc, &admin(), None, &second, &re, false).is_err());
+    ok(tools::enable_encryption(
+        &enc,
+        &admin(),
+        Some("first key"),
+        &second,
+        &re,
+        false,
+    ));
+    assert!(tools::open(&re, Some("first key")).is_err());
+    ok(tools::open(&re, Some("second key")));
+    // Remove.
+    let plain = dir.join("plain.fmp12");
+    assert!(tools::remove_encryption(&re, &admin(), Some("first key"), &plain, false).is_err());
+    ok(tools::remove_encryption(
+        &re,
+        &admin(),
+        Some("second key"),
+        &plain,
+        false,
+    ));
+    let bytes = ok(std::fs::read(&plain));
+    assert!(!fmstore::ear::is_encrypted(&bytes));
+    assert!(basecraft_server::backup::verify(&bytes));
+    assert!(tools::remove_encryption(&plain, &admin(), None, &dir.join("x.fmp12"), false).is_err());
+    // Consistency check and recovery of an encrypted file.
+    assert!(ok(tools::check(&re, Some("second key"))).ok());
+    let rec = dir.join("rec.fmp12");
+    ok(tools::recover(
+        &re,
+        Some("second key"),
+        &fmstore::recover::Options::default(),
+        &rec,
+        false,
+    ));
+    assert!(fmstore::ear::is_encrypted(&ok(std::fs::read(&rec))));
+    ok(tools::full_access(
+        &ok(tools::open(&rec, Some("second key"))),
+        &admin(),
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn account_password() {
+    let (dir, _) = common::build("tool-pw");
+    let src = dir.join("Test.fmp12");
+    ok(tools::change_account_password(
+        &src,
+        &admin(),
+        None,
+        "USER",
+        "new pass",
+    ));
+    let f = ok(tools::open(&src, None));
+    let sec = ok(fmp12::security::Security::load(&f));
+    assert!(sec.login("user", "test123").is_err());
+    ok(sec.login("user", "new pass"));
+    assert!(tools::change_account_password(&src, &admin(), None, "ghost", "x").is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn recover_and_check() {
+    let (dir, _) = common::build("tool-recover");
+    let src = dir.join("Test.fmp12");
+    assert!(ok(tools::check(&src, None)).ok());
+    let out = ok(run(&format!(
+        "--recover|{}|-g|rebuild|-i|later",
+        src.display()
+    )));
+    let rec = dir.join("Test Recovered.fmp12");
+    assert!(out.starts_with(&rec.display().to_string()));
+    assert_eq!(table_data(&rec, None), table_data(&src, None));
+    assert!(run(&format!("--recover|{}|-g|bad|-f", src.display())).is_err());
+    // A damaged page fails the check.
+    let mut bytes = ok(std::fs::read(&src));
+    let n = bytes.len();
+    bytes[n - 4096..n - 2048].fill(0xAA);
+    let bad = dir.join("Bad.fmp12");
+    ok(std::fs::write(&bad, bytes));
+    assert!(!ok(tools::check(&bad, None)).ok());
+    assert!(run(&format!("--checkConsistency|{}", bad.display())).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn xml_and_sizes() {
+    let (dir, _) = common::build("tool-xml");
+    let src = dir.join("Test.fmp12");
+    let xml = dir.join("Test.xml");
+    ok(tools::save_as_xml(&src, &admin(), None, false, &xml, false));
+    let text = ok(std::fs::read_to_string(&xml));
+    assert!(text.contains("FMSaveAsXML") && text.contains("Contacts"));
+
+    let f = ok(tools::open(&src, None));
+    let t = ok(tools::sizes(&f));
+    let c = t.iter().find(|t| t.name == "Contacts");
+    let c = c.unwrap_or_else(|| panic!("no Contacts"));
+    let field = |n: &str| {
+        c.fields
+            .iter()
+            .find(|f| f.name == n)
+            .cloned()
+            .unwrap_or_default()
+    };
+    // "Ada", "Grace", "Alan": at least one byte per character.
+    assert!(field("Name").data >= 12);
+    assert!(field("City").index > 0);
+    let s = src.display();
+    let name = ok(run(&format!(
+        "--querySize|{s}|Admin|test123|-tt|Contacts|-tf|Name"
+    )));
+    assert_eq!(name, field("Name").data.to_string());
+    let all = ok(run(&format!("--querySize|{s}|Admin|test123|-su|kb")));
+    assert!(all.contains('.'));
+    let rows = ok(run(&format!(
+        "--sortBySize|{s}|Admin|test123|-tt|Contacts|-cf|-qu|2"
+    )));
+    let lines: Vec<&str> = rows.lines().collect();
+    assert_eq!(lines.len(), 3, "{rows}");
+    assert_eq!(lines[0], "Field,Size (bytes)");
+    assert!(run(&format!("--sortBySize|{s}|Admin|test123|-tt|Nope")).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rename_files() {
+    use fmstore::occurrences::{SourcePath, add_source, read_sources};
+    let (dir, _) = common::build("tool-rename");
+    let src = dir.join("Test.fmp12");
+    let mut bytes = ok(std::fs::read(&src));
+    let who = fmstore::tables::Author {
+        user: "Admin",
+        account: "Admin",
+    };
+    ok(add_source(
+        &mut bytes,
+        "Self",
+        &[
+            SourcePath::parse("file:Test"),
+            SourcePath::parse("file:Other.fmp12"),
+        ],
+        who,
+        fmstore::update::Layout::default(),
+    ));
+    ok(std::fs::write(&src, bytes));
+    let other = dir.join("Other Test.fmp12");
+    ok(std::fs::copy(&src, &other));
+    let out = dir.join("out");
+    let done = ok(tools::rename_files(
+        &[src.clone(), other],
+        &admin(),
+        None,
+        "Test",
+        "Prod",
+        &out,
+        false,
+    ));
+    assert_eq!(done[0], ("Test.fmp12".into(), "Prod.fmp12".into()));
+    assert_eq!(done[1].1, "Other Prod.fmp12");
+    let renamed = ok(std::fs::read(out.join("Prod.fmp12")));
+    let names: Vec<String> = ok(read_sources(&renamed))
+        .into_values()
+        .flat_map(|s| s.paths)
+        .map(|p| p.display())
+        .collect();
+    assert_eq!(names, ["file:Prod", "file:Other.fmp12"]);
+    assert!(basecraft_server::backup::verify(&renamed));
+    ok(tools::full_access(
+        &ok(tools::open(&out.join("Prod.fmp12"), None)),
+        &admin(),
+    ));
+    // Two files may not get the same name.
+    assert!(
+        tools::rename_files(
+            &[src.clone(), dir.join("Other Test.fmp12")],
+            &admin(),
+            None,
+            "Test",
+            "",
+            &out,
+            true
+        )
+        .is_err()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The command line: password from standard input, exit codes.
+#[test]
+fn command_line() {
+    let (dir, _) = common::build("tool-cli");
+    let src = dir.join("Test.fmp12");
+    let exe = PathBuf::from(env!("CARGO_BIN_EXE_basecraft-server"));
+    let tool = |args: &[&str], stdin: &str| {
+        let mut c = ok(Command::new(&exe)
+            .arg("tool")
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn());
+        if let Some(mut i) = c.stdin.take() {
+            ok(i.write_all(stdin.as_bytes()));
+        }
+        ok(c.wait_with_output())
+    };
+    let s = src.to_string_lossy();
+    let cl = dir.join("cl.fmp12");
+    let cl = cl.to_string_lossy();
+    let out = tool(&["--clone", &s, "Admin", "-", "-t", &cl], "test123\n");
+    assert!(out.status.success(), "{out:?}");
+    let out = tool(&["--clone", &s, "Admin", "-", "-t", &cl, "-f"], "nope\n");
+    assert_eq!(out.status.code(), Some(1));
+    // The password is never printed.
+    let all = [out.stdout, out.stderr].concat();
+    assert!(!String::from_utf8_lossy(&all).contains("nope"));
+    assert_eq!(tool(&["--bogus"], "").status.code(), Some(2));
+    assert!(tool(&["--help"], "").status.success());
+    let _ = std::fs::remove_dir_all(&dir);
+}
