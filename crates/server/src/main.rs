@@ -21,7 +21,8 @@ const USAGE: &str = "usage: basecraft-server [--port N] [--bind IP] [--name NAME
        basecraft-server admin-password --user NAME --file FILE   (password read from standard input)
        basecraft-server backup --databases DIR --to DIR [--name NAME] [--keep N] [--verify] [--clone]
        basecraft-server certificate request --certs DIR --subject /CN=HOST[/O=..] [--curve prime256v1|secp384r1]
-       basecraft-server certificate import --certs DIR --cert PEM [--key PEM] [--chain PEM] [--allow-expired]";
+       basecraft-server certificate import --certs DIR --cert PEM [--key PEM] [--chain PEM] [--allow-expired]
+       basecraft-server tool --<command> ...   (file tools: basecraft-server tool --help)";
 
 /// `backup`: the files of a database folder as they are on disk.
 fn backup_cmd(args: impl Iterator<Item = String>) -> ExitCode {
@@ -299,6 +300,7 @@ fn main() -> ExitCode {
         Some("backup") => return backup_cmd(args.into_iter().skip(1)),
         Some("admin-password") => return admin_password_cmd(args.into_iter().skip(1)),
         Some("certificate") => return certificate_cmd(args.into_iter().skip(1)),
+        Some("tool") => return basecraft_server::tools::cli(args.into_iter().skip(1)),
         Some("fmsadmin") => return basecraft_server::fmsadmin::main(&args[1..]),
         _ => {}
     }
