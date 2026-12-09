@@ -6,14 +6,14 @@ Last updated: 2026-12-09.
 
 | Measure | Count |
 |---|---|
-| Documented | 30 of 35 milestones |
-| Implemented | 31 of 35 |
-| Verified with FileMaker Pro 26 | 24 of 35 |
+| Documented | 31 of 34 milestones |
+| Implemented | 32 of 34 |
+| Verified with FileMaker Pro 26 | 23 of 34 |
 
 ```
-Documented   ▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓░░░  30/35
-Implemented  ▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓░░  31/35
-Verified     ▓▓▓▓▓▓▓▓▓▓▓▓▓▓░░░░░░  24/35
+Documented   ▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓░░  31/34
+Implemented  ▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓░  32/34
+Verified     ▓▓▓▓▓▓▓▓▓▓▓▓▓▓░░░░░░  23/34
 ```
 
 ## What each column means
