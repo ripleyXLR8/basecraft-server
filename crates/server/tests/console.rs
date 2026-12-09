@@ -92,8 +92,16 @@ fn console_page_and_one_action() {
         "\"/clients/\"",
         "\"/schedules/backup\"",
         "\"/fmdapi/config\"",
+        "\"/schedules/filemakerscript\"",
+        "\"DELETE\", \"/databases/\"",
+        "\"PATCH\", \"/schedules/\"",
     ] {
         assert!(js.contains(used), "script uses {used}");
+    }
+    // The script's helpers are declared once (a second `function files`
+    // once hid the first).
+    for f in ["files", "scope", "schedules", "fill"] {
+        assert_eq!(js.matches(&format!("function {f}(")).count(), 1, "{f}");
     }
     assert_eq!(call(addr, "GET", "/admin-console/nothing", "", "").0, 404);
     assert_eq!(call(addr, "POST", "/admin-console", "", "{}").0, 404);
