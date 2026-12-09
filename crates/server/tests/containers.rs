@@ -414,12 +414,12 @@ fn open_and_secure_storage() {
             fewer_folders: true
         }
     );
-    let files = fmp12::containers::secure_files(&base.join("Secure"));
-    let path = files
-        .get(&x.md5)
-        .unwrap_or_else(|| panic!("no secure file"));
+    let path = base.join(
+        sec.secure_path()
+            .unwrap_or_else(|| panic!("no secure path")),
+    );
     assert_eq!(
-        sec.decrypt_secure(&ok(std::fs::read(path))),
+        sec.decrypt_secure(&ok(std::fs::read(&path))),
         Some(doc.clone())
     );
 

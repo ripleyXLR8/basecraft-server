@@ -53,7 +53,7 @@ struct Ids {
 fn fixture(records: usize, tag: &str) -> (PathBuf, Ids) {
     let (dir, fx) = common::build(tag);
     let path = dir.join("Test.fmp12");
-    let cache = std::env::temp_dir().join(format!("bcsrv_perf_{records}_v4.fmp12"));
+    let cache = std::env::temp_dir().join(format!("bcsrv_perf_{records}_v5.fmp12"));
     let ids = Ids {
         table: fx.table,
         id: fx.id,
@@ -202,6 +202,10 @@ fn fixture(records: usize, tag: &str) -> (PathBuf, Ids) {
         v.insert(fx.city, towns[i % 5].into());
         v.insert(age, (i % 90).to_string());
         v.insert(notes, format!("Some notes about record {i}"));
+    }
+    // Ids given by hand: the serial number moves on past them.
+    if let Some(f) = tb.fields.iter_mut().find(|f| f.id == fx.id) {
+        f.def.serial_next = (records + 1).to_string();
     }
     let file = ok(fmp12::File::from_bytes(ok(db.save(&file))));
 

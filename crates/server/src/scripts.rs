@@ -511,6 +511,7 @@ fn reread(
                     id: r,
                     values,
                     modifications,
+                    calc_basis: Some(engine::FROM_FILE),
                 };
                 match at {
                     Some(i) => tb.records[i] = new,

@@ -258,7 +258,7 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 [[package]]
 name = "cal01"
 version = "0.1.0"
-source = "git+https://github.com/ripleyXLR8/basecraft?rev=2fc94d35422379ba7e1dec38ff825f660f5c4e9e#2fc94d35422379ba7e1dec38ff825f660f5c4e9e"
+source = "git+https://github.com/ripleyXLR8/basecraft?rev=b466e8aabfd85cc974a5815f2ebb6d60fdc5e37c#b466e8aabfd85cc974a5815f2ebb6d60fdc5e37c"
 dependencies = [
  "cal02",
  "cal15",
@@ -269,12 +269,12 @@ dependencies = [
 [[package]]
 name = "cal02"
 version = "0.1.0"
-source = "git+https://github.com/ripleyXLR8/basecraft?rev=2fc94d35422379ba7e1dec38ff825f660f5c4e9e#2fc94d35422379ba7e1dec38ff825f660f5c4e9e"
+source = "git+https://github.com/ripleyXLR8/basecraft?rev=b466e8aabfd85cc974a5815f2ebb6d60fdc5e37c#b466e8aabfd85cc974a5815f2ebb6d60fdc5e37c"
 
 [[package]]
 name = "cal15"
 version = "0.1.0"
-source = "git+https://github.com/ripleyXLR8/basecraft?rev=2fc94d35422379ba7e1dec38ff825f660f5c4e9e#2fc94d35422379ba7e1dec38ff825f660f5c4e9e"
+source = "git+https://github.com/ripleyXLR8/basecraft?rev=b466e8aabfd85cc974a5815f2ebb6d60fdc5e37c#b466e8aabfd85cc974a5815f2ebb6d60fdc5e37c"
 dependencies = [
  "fmlocale",
 ]
@@ -282,7 +282,7 @@ dependencies = [
 [[package]]
 name = "calc"
 version = "0.1.0"
-source = "git+https://github.com/ripleyXLR8/basecraft?rev=2fc94d35422379ba7e1dec38ff825f660f5c4e9e#2fc94d35422379ba7e1dec38ff825f660f5c4e9e"
+source = "git+https://github.com/ripleyXLR8/basecraft?rev=b466e8aabfd85cc974a5815f2ebb6d60fdc5e37c#b466e8aabfd85cc974a5815f2ebb6d60fdc5e37c"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -293,6 +293,7 @@ dependencies = [
  "des",
  "fmcollate",
  "fmlocale",
+ "fs4",
  "getrandom 0.4.3",
  "image",
  "js-sys",
@@ -540,7 +541,7 @@ dependencies = [
 [[package]]
 name = "engine"
 version = "0.1.0"
-source = "git+https://github.com/ripleyXLR8/basecraft?rev=2fc94d35422379ba7e1dec38ff825f660f5c4e9e#2fc94d35422379ba7e1dec38ff825f660f5c4e9e"
+source = "git+https://github.com/ripleyXLR8/basecraft?rev=b466e8aabfd85cc974a5815f2ebb6d60fdc5e37c#b466e8aabfd85cc974a5815f2ebb6d60fdc5e37c"
 dependencies = [
  "cal01",
  "cal15",
@@ -571,6 +572,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
+name = "errno"
+version = "0.3.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
+dependencies = [
+ "libc",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "fdeflate"
 version = "0.3.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -599,12 +610,12 @@ dependencies = [
 [[package]]
 name = "fmcollate"
 version = "0.1.0"
-source = "git+https://github.com/ripleyXLR8/basecraft?rev=2fc94d35422379ba7e1dec38ff825f660f5c4e9e#2fc94d35422379ba7e1dec38ff825f660f5c4e9e"
+source = "git+https://github.com/ripleyXLR8/basecraft?rev=b466e8aabfd85cc974a5815f2ebb6d60fdc5e37c#b466e8aabfd85cc974a5815f2ebb6d60fdc5e37c"
 
 [[package]]
 name = "fmfind"
 version = "0.1.0"
-source = "git+https://github.com/ripleyXLR8/basecraft?rev=2fc94d35422379ba7e1dec38ff825f660f5c4e9e#2fc94d35422379ba7e1dec38ff825f660f5c4e9e"
+source = "git+https://github.com/ripleyXLR8/basecraft?rev=b466e8aabfd85cc974a5815f2ebb6d60fdc5e37c#b466e8aabfd85cc974a5815f2ebb6d60fdc5e37c"
 dependencies = [
  "cal02",
  "cal15",
@@ -615,7 +626,7 @@ dependencies = [
 [[package]]
 name = "fmformula"
 version = "0.1.0"
-source = "git+https://github.com/ripleyXLR8/basecraft?rev=2fc94d35422379ba7e1dec38ff825f660f5c4e9e#2fc94d35422379ba7e1dec38ff825f660f5c4e9e"
+source = "git+https://github.com/ripleyXLR8/basecraft?rev=b466e8aabfd85cc974a5815f2ebb6d60fdc5e37c#b466e8aabfd85cc974a5815f2ebb6d60fdc5e37c"
 dependencies = [
  "cal01",
  "cal02",
@@ -627,38 +638,40 @@ dependencies = [
 [[package]]
 name = "fmlocale"
 version = "0.1.0"
-source = "git+https://github.com/ripleyXLR8/basecraft?rev=2fc94d35422379ba7e1dec38ff825f660f5c4e9e#2fc94d35422379ba7e1dec38ff825f660f5c4e9e"
+source = "git+https://github.com/ripleyXLR8/basecraft?rev=b466e8aabfd85cc974a5815f2ebb6d60fdc5e37c#b466e8aabfd85cc974a5815f2ebb6d60fdc5e37c"
 
 [[package]]
 name = "fmp12"
 version = "0.1.0"
-source = "git+https://github.com/ripleyXLR8/basecraft?rev=2fc94d35422379ba7e1dec38ff825f660f5c4e9e#2fc94d35422379ba7e1dec38ff825f660f5c4e9e"
+source = "git+https://github.com/ripleyXLR8/basecraft?rev=b466e8aabfd85cc974a5815f2ebb6d60fdc5e37c#b466e8aabfd85cc974a5815f2ebb6d60fdc5e37c"
 dependencies = [
- "aes",
- "cbc",
+ "cal01",
  "fmcollate",
+ "fmformula",
+ "fmlocale",
  "fmstore",
- "getrandom 0.4.3",
- "hmac",
  "icu_normalizer",
- "md-5",
- "pbkdf2",
- "sha1",
- "sha2",
  "web-time",
 ]
 
 [[package]]
 name = "fmstore"
 version = "0.1.0"
-source = "git+https://github.com/ripleyXLR8/basecraft?rev=2fc94d35422379ba7e1dec38ff825f660f5c4e9e#2fc94d35422379ba7e1dec38ff825f660f5c4e9e"
+source = "git+https://github.com/ripleyXLR8/basecraft?rev=b466e8aabfd85cc974a5815f2ebb6d60fdc5e37c#b466e8aabfd85cc974a5815f2ebb6d60fdc5e37c"
 dependencies = [
+ "aes",
  "cal01",
  "cal02",
  "cal15",
+ "cbc",
  "fmcollate",
  "fmfind",
  "fmlocale",
+ "getrandom 0.4.3",
+ "hmac",
+ "pbkdf2",
+ "sha1",
+ "sha2",
 ]
 
 [[package]]
@@ -712,6 +725,16 @@ name = "formato"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "61f6f3299260c1f4180ce881f8bb2bfc1195ceeafd54eea899af5859a6f882ad"
+
+[[package]]
+name = "fs4"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d30c8899ca6ce4566c407ee75aa6331c666bddaca6ed846e7712d2db0ecdcd46"
+dependencies = [
+ "rustix",
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "futures-core"
@@ -1059,6 +1082,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d4a5ff6bcca6c4867b1c4fd4ef63e4db7436ef363e0ad7531d1558856bae64f4"
 
 [[package]]
+name = "linux-raw-sys"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
+
+[[package]]
 name = "litemap"
 version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1377,7 +1406,7 @@ dependencies = [
 [[package]]
 name = "print"
 version = "0.1.0"
-source = "git+https://github.com/ripleyXLR8/basecraft?rev=2fc94d35422379ba7e1dec38ff825f660f5c4e9e#2fc94d35422379ba7e1dec38ff825f660f5c4e9e"
+source = "git+https://github.com/ripleyXLR8/basecraft?rev=b466e8aabfd85cc974a5815f2ebb6d60fdc5e37c#b466e8aabfd85cc974a5815f2ebb6d60fdc5e37c"
 dependencies = [
  "calc",
  "engine",
@@ -1576,7 +1605,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 [[package]]
 name = "remote"
 version = "0.1.0"
-source = "git+https://github.com/ripleyXLR8/basecraft?rev=2fc94d35422379ba7e1dec38ff825f660f5c4e9e#2fc94d35422379ba7e1dec38ff825f660f5c4e9e"
+source = "git+https://github.com/ripleyXLR8/basecraft?rev=b466e8aabfd85cc974a5815f2ebb6d60fdc5e37c#b466e8aabfd85cc974a5815f2ebb6d60fdc5e37c"
 dependencies = [
  "calc",
  "engine",
@@ -1666,6 +1695,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustix"
+version = "1.1.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
+dependencies = [
+ "bitflags",
+ "errno",
+ "libc",
+ "linux-raw-sys",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "rustls"
 version = "0.23.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1709,7 +1751,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 [[package]]
 name = "script"
 version = "0.1.0"
-source = "git+https://github.com/ripleyXLR8/basecraft?rev=2fc94d35422379ba7e1dec38ff825f660f5c4e9e#2fc94d35422379ba7e1dec38ff825f660f5c4e9e"
+source = "git+https://github.com/ripleyXLR8/basecraft?rev=b466e8aabfd85cc974a5815f2ebb6d60fdc5e37c#b466e8aabfd85cc974a5815f2ebb6d60fdc5e37c"
 dependencies = [
  "cal01",
  "calc",

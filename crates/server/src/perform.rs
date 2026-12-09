@@ -1684,7 +1684,14 @@ mod tests {
                 .iter()
                 .filter_map(|e| fmp12::chunk::parse(&e.item).ok())
                 .flatten()
-                .flat_map(|c| fmp12::save::read_id_set(&c))
+                // A 1-byte single id, or a bitmap under key 0.
+                .flat_map(|c| match c {
+                    fmp12::Chunk::Data([id]) => vec![*id as u32],
+                    fmp12::Chunk::Kv { key: 0, data } => {
+                        fmstore::index::bitmap_ids(0, data).unwrap_or_default()
+                    }
+                    _ => Vec::new(),
+                })
                 .collect::<Vec<u32>>()
         };
         let path = |p: &[u8]| p.iter().flat_map(|c| [1, *c]).collect::<Vec<u8>>();
@@ -2164,7 +2171,11 @@ mod tests {
             [0, 0]
         );
         let r = t.run(&mut s, 0x52, &[]);
-        assert_eq!((r[0], r.len(), r[9]), (8, 10, 9));
+        // The key's length follows the time (shortest form): its length,
+        // the key, then the length plus one.
+        let n = r[0] as usize;
+        assert!((1..=8).contains(&n), "{r:02x?}");
+        assert_eq!((r.len(), r[n + 1] as usize), (n + 2, n + 1));
         t.login(&mut s, "Admin", "test123");
         assert_eq!(
             t.run(&mut s, 0x67, &hex("00000006 00000001 00000003")),

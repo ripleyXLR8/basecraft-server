@@ -138,8 +138,8 @@ impl Store {
     }
 
     /// The folder of external data: the hosting folder and the file's
-    /// first base directory (`[38].[5].[id]` key 16), `<file name>/` by
-    /// default.
+    /// base directory (`fmstore::containers::base_folder`), `<file name>/`
+    /// by default.
     // ponytail: every field uses the first base directory; fields with
     // another one (File › Manage › Containers) to do.
     pub fn base_dir(&self) -> PathBuf {
@@ -148,10 +148,10 @@ impl Store {
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let rel = fmp12::containers::base_directories(&self.file)
+        let rel = fmstore::containers::base_folder(self.file.bytes())
             .ok()
-            .and_then(|b| b.into_iter().next())
-            .map_or(format!("{stem}/"), |(_, p)| p);
+            .filter(|p| !p.is_empty())
+            .unwrap_or(format!("{stem}/"));
         let host = hosting_dir(&self.path);
         safe_join(&host, &rel).unwrap_or(host)
     }
@@ -357,18 +357,26 @@ impl Store {
                 item: e.item.clone(),
             })
             .collect();
+        // Key 4 names a secure file's folders.
+        let uid = es
+            .iter()
+            .filter(|e| e.path.is_empty())
+            .filter_map(|e| fmp12::chunk::parse(&e.item).ok())
+            .flatten()
+            .find_map(|c| match c {
+                Chunk::Kv { key: 4, data } => <[u8; 16]>::try_from(data).ok(),
+                _ => None,
+            });
         let s = Stored {
             streams: streams(&es).0,
+            uid,
             ..Stored::default()
         };
         let Some(x) = s.external() else { return };
         let base = self.base_dir();
         let secure = x.storage != Storage::Open;
         let path = if secure {
-            // Found by the MD5 of the encrypted file the item records.
-            // ponytail: scans `Secure/`; index it if stores grow large.
-            let files = fmp12::containers::secure_files(&base.join("Secure"));
-            files.get(&x.md5).filter(|p| p.starts_with(&base)).cloned()
+            s.secure_path().and_then(|r| safe_join(&base, &r))
         } else {
             x.path().and_then(|r| safe_join(&base, &r))
         };
