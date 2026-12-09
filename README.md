@@ -33,7 +33,7 @@ curl -k -X POST https://host/fmi/data/vLatest/databases/Contacts/sessions -u api
 curl -k https://host/fmi/data/vLatest/databases/Contacts/layouts/Contacts/records -H "Authorization: Bearer <token>"
 ```
 
-The OData v4 API is served at `/fmi/odata/v4/` on the same port ([docs/protocol/odata.md](docs/protocol/odata.md)): accounts whose privilege set has `fmodata` send Basic credentials with each request. Each table occurrence is an entity set, with `$filter`, `$select`, `$orderby`, `$top`, `$skip`, `$count` and `$expand`; records are created, edited and deleted, scripts run with `Script.{name}`, and `$batch` groups requests. For example:
+The OData v4 API is served at `/fmi/odata/v4/` on the same port ([docs/protocol/odata.md](docs/protocol/odata.md)): accounts whose privilege set has `fmodata` send Basic credentials with each request. Each table occurrence is an entity set, with `$filter`, `$select`, `$orderby`, `$top`, `$skip`, `$count` and `$expand`; records are created, edited and deleted (one by one or by `$filter`, containers included), scripts run with `Script.{name}`, `$batch` groups requests (change sets all or nothing), and accounts with full access create and change tables, fields and indexes. For example:
 
 ```
 curl -k -u odata "https://host/fmi/odata/v4/Contacts/Contacts?\$filter=City%20eq%20'London'&\$select=Name"

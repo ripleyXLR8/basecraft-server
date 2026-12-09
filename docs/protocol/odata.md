@@ -21,8 +21,10 @@ Sources: the public Claris documentation (Claris FileMaker OData API Guide) and 
 |---|---|---|
 | GET | (none) | files the credentials can open, as `{name, kind, url}` (kind (to verify)) |
 | GET | `/{db}` | service document: one `EntitySet` per table occurrence |
-| GET | `/{db}/$metadata` | CSDL (XML) of every entity set |
+| GET | `/{db}/$metadata` | CSDL of every entity set: XML, or JSON with `$format=json` (§3.1) |
 | GET | `/{db}/{set}` | records, with the query options of §4 |
+| PATCH | `/{db}/{set}?$filter=…` | edit every record the filter keeps; 204 (§4.1) |
+| DELETE | `/{db}/{set}?$filter=…` | delete every record the filter keeps; 204 (§4.1) |
 | GET | `/{db}/{set}/$count` | the number of records (after `$filter`), as plain text |
 | POST | `/{db}/{set}` | create a record; 201, the record, and `Location` |
 | GET | `/{db}/{set}({key})` | one record |
@@ -30,9 +32,16 @@ Sources: the public Claris documentation (Claris FileMaker OData API Guide) and 
 | DELETE | `/{db}/{set}({key})` | delete a record; 204 |
 | GET | `/{db}/{set}({key})/{field}` | one value, as `{"value": …}` |
 | GET | `/{db}/{set}({key})/{field}/$value` | the raw value: text, or a container's file |
+| PATCH | `/{db}/{set}({key})/{field}` | a container's file as the body (§3.2); 204. `PUT` and `…/$value` are taken too |
 | GET | `/{db}/{set}({key})/{nav}` | the related records of a navigation property |
 | POST | `/{db}/Script.{name}` | run a script (§6) |
 | POST | `/{db}/$batch` | several requests in one (§7) |
+| POST | `/{db}/FileMaker_Tables` | create a table (§10) |
+| PATCH | `/{db}/FileMaker_Tables/{table}` | add fields (§10) |
+| DELETE | `/{db}/FileMaker_Tables/{table}` | delete a table (§10) |
+| DELETE | `/{db}/FileMaker_Tables/{table}/{field}` | delete a field (§10) |
+| POST | `/{db}/FileMaker_Indexes/{table}` | index a field (§10) |
+| DELETE | `/{db}/FileMaker_Indexes/{table}/{field}` | remove a field's index (§10) |
 
 ## 3. The model
 
@@ -57,6 +66,18 @@ Calculation and summary fields have the type of their result. An empty value is 
 
 **Navigation properties.** One per relationship touching the occurrence, named after the occurrence at the other end, always a collection.
 
+### 3.1 `$metadata` in JSON
+
+`$metadata?$format=json` (or a request whose `Accept` asks for JSON and not XML) answers the same model in the CSDL JSON form of OData 4.01: `$Version` `"4.01"`, `$EntityContainer` `"{db}.{db}"`, and under the namespace `{db}` one member per entity type (`$Kind` `EntityType`, `$Key`, one member per property with `$Type`, `$Nullable` false on the key, navigation properties with `$Kind` `NavigationProperty`, `$Type` and `$Collection`) and the container (`$Kind` `EntityContainer`, one member per entity set with `$Collection`, `$Type` and `$NavigationPropertyBinding`). The FileMaker annotations the public Claris documentation lists for `$metadata` (`FieldID`, `Index`, `Global`…) are not written, in XML or JSON (to verify against FileMaker Server's replies).
+
+### 3.2 Writing containers
+
+Public Claris documentation:
+- **In a JSON body** (create or edit): the container's value is its file in base64, with `{field}@com.filemaker.odata.Filename` for its name and `{field}@com.filemaker.odata.ContentType` for its type. Without a name, the file is named after the field with an extension from the content type, or else from the file's first octets (PNG, JPEG, GIF, PDF, TIFF, BMP; `.bin` otherwise). `null` empties the container. Data that is not base64 gets 400, error 960.
+- **As the body**: `PATCH /{db}/{set}({key})/{field}` with the file's octets, its type in `Content-Type` and its name in `Content-Disposition` (`inline; filename=photo.png`).
+- A repetition of a container cannot be written (400); `Field[2]` writes repetition 2 of other fields.
+- A field set to external storage gets its file next to the hosted file, as Data API uploads do ([containers.md](containers.md)).
+
 ## 4. Query options
 
 | Option | Form | Notes |
@@ -68,7 +89,11 @@ Calculation and summary fields have the type of their result. An empty value is 
 | `$count` | `true` | adds `@odata.count`, the count before `$top` and `$skip` |
 | `$expand` | `Orders($select=Item;$filter=…;$top=2)` | embeds related records; the options in parentheses, separated by `;`, apply to them, `$expand` included |
 
-Unknown options and `$format` are ignored; JSON is always returned, except for `$metadata` (XML).
+Unknown options are ignored; `$format` only chooses between XML and JSON for `$metadata` (§3.1). JSON is returned otherwise.
+
+### 4.1 Updates and deletions by filter
+
+`PATCH /{db}/{set}?$filter=…` writes the request body into every record the filter keeps, one after the other, each validated as a single update is; `DELETE /{db}/{set}?$filter=…` deletes them (public Claris documentation: "by specifying `$filter` criteria"). Both answer 204 without a body. Without `$filter` the request gets 400, error 960, so that a mistake never changes a whole table. A refused record (privileges, validation, a record a FileMaker Pro client is editing) stops the request and nothing it changed is saved. The status and body FileMaker Server gives are to verify.
 
 ## 5. `$filter`
 
@@ -78,6 +103,7 @@ Unknown options and `$format` are ignored; JSON is always returned, except for `
 - Field names are bare words, or in double quotes when they hold spaces.
 - Numbers compare as numbers; text compares character by character and is case-sensitive, as in the OData standard (to verify: FileMaker Server's own comparisons may ignore case). Dates, times and timestamps compare through their ISO text.
 - `x eq null` is true for an empty value; any other comparison with `null` is false.
+- Lambda operators over a navigation property (OData v4): `Orders/any(o: o/Item eq 'Pen')` is true when a related record satisfies the condition, `Orders/all(o: startswith(o/Code,'A'))` when every one does (true when there is none); `Orders/any()` when there is at least one related record. Inside the condition, fields are written `variable/Field`; the entity's own fields cannot be used there, and lambdas do not nest (400, error 960).
 - An unknown field gives 400, error 102; a malformed expression 400, error 960.
 
 ## 6. Scripts
@@ -94,9 +120,10 @@ Unknown options and `$format` are ignored; JSON is always returned, except for `
 
 The request is `multipart/mixed`. Each part is `application/http` holding one request: a request line whose URL is relative to the service root (`Contacts(1)`), an absolute path or a full URL, its headers, a blank line and its body. A part may itself be a `multipart/mixed` change set.
 
-- Each request is answered in turn with the batch's credentials, as if sent alone; a `$batch` inside a batch is refused.
-- The reply is `multipart/mixed`; each part holds `HTTP/1.1 {status}`, the headers and the body of one answer, with the request's `Content-ID` echoed. Change sets are answered as change sets.
-- Change sets are not atomic here: each request commits on its own (to verify: the OData standard asks for all or nothing).
+- Each request outside a change set is answered in turn with the batch's credentials, as if sent alone; a `$batch` inside a batch is refused.
+- The reply is `multipart/mixed`; each part holds `HTTP/1.1 {status}`, the headers and the body of one answer, with the request's `Content-ID` echoed.
+- **Change sets are atomic** (OData v4, all or nothing; the public Claris documentation calls them "atomic operations"). Their requests must change entities of one file (`POST`, `PATCH`, `PUT`, `DELETE` on an entity set or an entity; not scripts nor schema changes: 400). They run one after the other in a single transaction on the file's shared database, and are saved together at the end. When one of them fails, nothing any of them did is kept, and the batch holds that request's error in place of the change set. When they all succeed, the answers come as a change set (`multipart/mixed` inside the batch). A record that a FileMaker Pro client is editing makes the whole change set fail with 409, error 301.
+- A request in a change set cannot refer to a record created earlier in it with `$<Content-ID>` (public Claris documentation).
 
 ## 8. Errors
 
@@ -119,8 +146,37 @@ The codes are FileMaker's; the HTTP statuses are chosen here (to verify).
 
 ## 9. Not yet
 
-- Schema changes through OData (creating tables and fields).
-- Writing containers (base64 in the body) and updates or deletions by `$filter`.
-- Arithmetic operators and the date functions of `$filter`; `any`/`all` over navigation properties.
-- The JSON form of `$metadata`; `$search`; ETags.
+- Arithmetic operators and the date functions of `$filter`; nested lambdas.
+- The FileMaker annotations of `$metadata`; `$search`; ETags.
+- External secure storage for a new container field (`externalSecurePath` is ignored: the field stores its files in the database).
 - Turning OData on and off through the Admin API (`/fmodata/config`).
+
+## 10. Schema changes
+
+From the public Claris documentation ("Modify schema"). The account needs full access (403, error 9 otherwise). Each call edits the hosted file with BaseCraft's schema editor, rewrites it at once and loads it again for the APIs; FileMaker Pro clients of the file are then told the structure changed, as after a schema edit of their own ([schema.md](schema.md) §1): the catalogues `[3].[16]`, `[3].[17]` and the table's `[T].[3]` announced, then the schema lock `[8]` (whether FileMaker Pro reads these again as it does after another client's edit is to verify). While a FileMaker Pro client holds the schema lock (Manage Database open), the call gets 409, error 301.
+
+| Call | Body | basecraft-server |
+|---|---|---|
+| `POST FileMaker_Tables` | `{"tableName": "Company", "fields": [field, …]}` | a table, its occurrence and layout (named like it), then the fields; 200 with the body's `tableName` and `fields`. A name already used: 400 |
+| `PATCH FileMaker_Tables/{table}` | `{"fields": [field, …]}` | adds the fields; 200 with `tableName` and `fields`. All or nothing here, where the documentation says FileMaker Server adds the fields it can |
+| `DELETE FileMaker_Tables/{table}` | — | deletes the table, its records and its occurrences; 204 |
+| `DELETE FileMaker_Tables/{table}/{field}` | — | deletes the field and its values; 204 |
+| `POST FileMaker_Indexes/{table}` | `{"indexName": "State"}` (a field name) | indexing "All" for the field, its index built at once; 200 with `indexName` |
+| `DELETE FileMaker_Indexes/{table}/{field}` | — | indexing "None", and "create indexes as needed" off so a find does not build it again; 204 |
+
+`{table}` is a table name or a table id; `{field}` a field name or a field id. An unknown table gets 404, error 106; an unknown field 400, error 102. The HTTP statuses and bodies FileMaker Server answers are to verify.
+
+A field definition:
+
+| Member | Meaning |
+|---|---|
+| `name` | required |
+| `type` | `NUMERIC`, `DECIMAL`, `INT` (number); `DATE`; `TIME`; `TIMESTAMP`; `VARCHAR`, `CHARACTER VARYING` (text); `BLOB`, `VARBINARY`, `LONGVARBINARY`, `BINARY VARYING` (container). Case is ignored. `(n)` after a text type sets the validation "maximum number of characters" to n; `[n]` after any type gives n repetitions |
+| `primary` | validation "unique" and "not empty" |
+| `unique` | validation "unique" |
+| `nullable` | `false`: validation "not empty" |
+| `global` | global storage |
+| `default` | auto-enter on creation: `USER`, `USERNAME`, `CURRENT_USER` (account name), `CURRENT_DATE`, `CURDATE`, `CURRENT_TIME`, `CURTIME`, `CURRENT_TIMESTAMP`, `CURTIMESTAMP` (`NULL`: timestamp, as the documentation says). Any other value: 400 |
+| `externalSecurePath` | ignored (§9) |
+
+A field that is not valid makes the whole call fail with 400, error 960, and the file is left as it was.

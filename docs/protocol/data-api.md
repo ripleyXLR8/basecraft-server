@@ -112,10 +112,11 @@ Parameters, as query parameters with a leading `_` on GET (`_offset`, `_limit`, 
 - Duplicate: an empty body; the reply has the new `recordId` and `modId`.
 - Delete: no body; the reply is `{}`.
 
-Field names may carry a repetition, `Field(2)`. Values are taken as text, dates in the order `dateformats` asks for (§4.1). Validation options apply unless `options.entrymode` is `"script"`: a failing field gets its validation code (500 to 509). Privileges apply as in FileMaker Pro: a refused action gets the privilege error (200, 201…). An unknown field gets 102, an unknown layout 105, an unknown record 101.
+Field names may carry a repetition, `Field(2)`. Values are taken as text, dates in the order `dateformats` asks for (§4.1). Validation options apply unless `options.entrymode` is `"script"`: a failing field gets its validation code (500 to 511). A field with "Prohibit modification of value during data entry" refuses a value with 201 unless `options.prohibitmode` is `"script"` (`"user"`, the default, behaves as data entry does), in `fieldData` and in portal rows alike (public Claris documentation). Privileges apply as in FileMaker Pro: a refused action gets the privilege error (200, 201…). An unknown field gets 102, an unknown layout 105, an unknown record 101.
 
 **Related records** (public Claris documentation; FileMaker Server's error codes for the failure cases to verify):
 - `fieldData` may hold a related field, `Occurrence::Field`: the value goes to the first related record (the relationship's sort order). With none, one is made when the relationship allows creating records on that side, as FileMaker Pro does when data is typed in a portal's last row; otherwise 101. The older form `Occurrence::Field.<recordId>` writes that related record.
+- **Through more than one relationship.** When the occurrence is several relationships away (Contacts → Orders → Lines), the shortest path is followed, as for reading: at each step the first related record is taken, or one is made when there is none and that relationship allows creation; the last step makes the new record (portal row) or takes the first one (`fieldData`). A step whose match field is empty, or whose relationship does not allow creation, gets 101 and nothing is saved. The records made on the way are validated and saved with the request.
 - `portalData`: `{"<portal>": [row, …]}`, the portal by its object name, its occurrence's name or the related table occurrence's name; the portal must be on the layout (102 otherwise). A row with `recordId` (also written `Occurrence::recordId`) edits that related record, with an optional `modId` checked as for the record (306); a row without `recordId` creates a related record, its match fields taken from the record. Row fields are `Occurrence::Field`, or a bare name for a field of the portal's table.
 - `"deleteRelated": "Orders.7"`, or a list of these, inside `fieldData`: deletes related record 7 seen through the occurrence or portal `Orders`. A record that is not related to the edited one gets 101.
 - Creating a record takes `portalData` too: its rows become records related to the new one.
@@ -170,8 +171,6 @@ A Data API call runs as its account on the file's shared database and saves what
 
 ## 10. Not done yet
 
-- `options.prohibitmode` (the field's "Prohibit modification" applies as for a user).
-- Related records through more than one relationship are read, but only created through a direct one.
 - Repetitions past the first on a layout.
 - Portal sorting and filtering from the layout.
 - Display values of two-field value lists.
