@@ -550,6 +550,9 @@ pub struct Scheduler {
     pub schedules: Mutex<Vec<Schedule>>,
     /// `--scripts-dir`: the programs system-script schedules may run.
     pub scripts_dir: Option<PathBuf>,
+    /// "Use schedules" off (Admin API): nothing runs at its time; Run
+    /// Now still runs.
+    pub paused: std::sync::atomic::AtomicBool,
     /// One task at a time.
     running: Mutex<()>,
 }
@@ -562,6 +565,7 @@ impl Scheduler {
             backups,
             schedules: Mutex::new(Vec::new()),
             scripts_dir: None,
+            paused: Default::default(),
             running: Mutex::new(()),
         }
     }
@@ -801,8 +805,10 @@ impl Scheduler {
                             .collect()
                     })
                     .unwrap_or_default();
-                for s in due {
-                    me.run(&s);
+                if !me.paused.load(std::sync::atomic::Ordering::Relaxed) {
+                    for s in due {
+                        me.run(&s);
+                    }
                 }
                 last = last.max(now.serial);
                 std::thread::sleep(Duration::from_secs(5));

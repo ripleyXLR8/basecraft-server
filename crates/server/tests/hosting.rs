@@ -728,6 +728,18 @@ fn admin_api_disconnects_clients() {
     assert_eq!(alice["guestFiles"][0]["filename"], "Test.fmp12");
     let (_, j) = admin_call(http, "GET", "/databases", &tok, "");
     assert_eq!(j["response"]["databases"][0]["clients"], 2);
+    // A message to bob: accepted (logged only).
+    let (st, j) = admin_call(
+        http,
+        "POST",
+        &format!("/clients/{}/message", b.conn),
+        &tok,
+        r#"{"messageText": "Closing at six"}"#,
+    );
+    assert_eq!(
+        (st, j["response"]["client"]["id"].as_str()),
+        (200, Some(b.conn.to_string().as_str()))
+    );
 
     // Disconnect alice: CloseConnection, socket closed, session gone.
     let (st, _) = admin_call(

@@ -97,7 +97,8 @@ pub struct Host {
     /// file, with or without credentials.
     pub list_all_files: bool,
     /// Most FileMaker Pro clients logged in at once (0: no limit, SEC-01).
-    pub max_clients: usize,
+    /// Changed by the Admin API (`maxProConnections`).
+    pub max_clients: std::sync::atomic::AtomicUsize,
 }
 
 impl Host {

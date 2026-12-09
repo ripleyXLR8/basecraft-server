@@ -420,10 +420,11 @@ fn login(host: &Host, f: &Hosted, s: &mut Session, p: &mut Pop) -> Option<Vec<u8
     if !s.open.contains_key(&f.id) {
         return refuse(err::INVALID_LOGIN);
     }
-    if host.max_clients > 0
+    let max = host.max_clients.load(std::sync::atomic::Ordering::Relaxed);
+    if max > 0
         && let Ok(u) = host.users.lock()
         && !u.contains_key(&s.owner)
-        && u.len() >= host.max_clients
+        && u.len() >= max
     {
         eprintln!(
             "  login to {:?} refused: {} clients connected",
@@ -1395,7 +1396,7 @@ mod tests {
         let Some(h) = Arc::get_mut(&mut t.host) else {
             panic!("shared host")
         };
-        h.max_clients = 1;
+        h.max_clients = 1.into();
         let mut a = Session::new(SALT);
         t.open(&mut a);
         assert_eq!(t.login(&mut a, "Admin", "test123")[..3], [0, 9, 1]);

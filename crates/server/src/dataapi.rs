@@ -1594,6 +1594,16 @@ fn metadata(db: &Database, sh: &Shape) -> Json {
 
 /// The upload part of a multipart body: its file name and content.
 fn upload_part<'b>(content_type: &str, body: &'b [u8]) -> Option<(String, &'b [u8])> {
+    form_part(content_type, body, "upload")
+}
+
+/// Part `want` of a `multipart/form-data` body: its file name (empty
+/// if none) and content.
+pub(crate) fn form_part<'b>(
+    content_type: &str,
+    body: &'b [u8],
+    want: &str,
+) -> Option<(String, &'b [u8])> {
     let boundary = content_type
         .split(';')
         .find_map(|p| p.trim().strip_prefix("boundary="))?
@@ -1619,7 +1629,7 @@ fn upload_part<'b>(content_type: &str, body: &'b [u8]) -> Option<(String, &'b [u
                 (k.eq_ignore_ascii_case(n)).then(|| v.trim_matches('"').to_string())
             })
         };
-        if attr("name").as_deref() == Some("upload") {
+        if attr("name").as_deref() == Some(want) {
             return Some((attr("filename").unwrap_or_default(), data));
         }
     }
@@ -1628,7 +1638,7 @@ fn upload_part<'b>(content_type: &str, body: &'b [u8]) -> Option<(String, &'b [u
 
 /// A client's file name as a container keeps it: no folders, nothing
 /// that could leave the external storage folder.
-fn safe_name(name: &str) -> String {
+pub(crate) fn safe_name(name: &str) -> String {
     let base = name.rsplit(['/', '\\']).next().unwrap_or_default();
     let clean: String = base
         .chars()

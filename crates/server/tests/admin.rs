@@ -321,8 +321,8 @@ fn schedules_round_trip_through_the_file() {
     assert_eq!(st, 200);
     let hand = &j["response"]["schedules"][0];
     assert_eq!(
-        (hand["name"].as_str(), hand["id"].as_u64()),
-        (Some("Hand"), Some(1))
+        (hand["name"].as_str(), hand["id"].as_str()),
+        (Some("Hand"), Some("1"))
     );
     assert_eq!(hand["backupType"]["maxBackups"], 2);
 
@@ -333,14 +333,18 @@ fn schedules_round_trip_through_the_file() {
         "/schedules/filemakerscript",
         &tok,
         Some(json!({
-            "name": "Clean", "enabled": false, "startTimeStamp": "2026-12-04 02:30:00",
-            "weekly": {"daysOfTheWeek": ["MON", "WED"]},
+            "name": "Clean", "enabled": false,
+            "weeklyType": {"daysOfTheWeek": ["MON", "WED"], "startTimeStamp": "2026-12-04T02:30:00"},
             "filemakerScriptType": {"resource": "Test", "fmScriptName": "Clean",
-                "fmScriptAccount": "Admin", "fmScriptPassword": "test123", "timeLimit": 5, "autoAbort": true},
+                "fmScriptAccount": "Admin", "fmScriptPassword": "test123", "timeout": 5, "autoAbort": true},
         })),
     );
     assert_eq!(st, 200, "{j}");
-    assert_eq!(j["response"]["schedule"]["id"], 2);
+    assert_eq!(j["response"]["schedule"]["id"], "2");
+    assert_eq!(
+        j["response"]["schedule"]["filemakerScriptType"]["timeout"],
+        5
+    );
     assert!(!j.to_string().contains("test123"));
     let on_disk: Json = ok(serde_json::from_str(&ok(std::fs::read_to_string(&file))));
     let s = &on_disk["schedules"][1];
@@ -374,8 +378,8 @@ fn schedules_round_trip_through_the_file() {
         "/schedules/backup",
         &tok,
         Some(
-            json!({"name": "Nightly", "startTimeStamp": "2026-12-04 23:00:00", "daily": {"dailyDays": 1},
-            "backupType": {"resourceType": "ALL_DB", "maxBackups": 3}}),
+            json!({"name": "Nightly", "everyndaysType": {"startTimeStamp": "2026-12-04T23:00:00", "dailyDays": 1},
+            "backupType": {"resourceType": "ALL_DB", "maxBackups": 3, "backupTarget": ""}}),
         ),
     );
     assert_eq!(st, 200, "{j}");
@@ -422,12 +426,239 @@ fn schedules_round_trip_through_the_file() {
     assert_eq!(st, 400);
     assert_eq!(ok(std::fs::read_to_string(&file)), before);
 
+    // The other kinds: verify, message, a system script; a duplicate.
+    for (kind, body) in [
+        (
+            "verify",
+            json!({"name": "Check", "onceType": {"startTimeStamp": "2027-01-02T03:04:00"},
+            "verifyType": {"resourceType": "SINGLE_DB", "resource": "Test"}}),
+        ),
+        (
+            "message",
+            json!({"name": "Notice", "messageType": {"resourceType": "ALL_DB", "messageText": "Closing"}}),
+        ),
+        (
+            "systemscript",
+            json!({"name": "Tidy", "systemScriptType": {"osScript": "tidy.sh", "osScriptParam": "-q"}}),
+        ),
+    ] {
+        let (st, j) = call(
+            t.addr,
+            "POST",
+            &format!("/schedules/{kind}"),
+            &tok,
+            Some(body),
+        );
+        assert_eq!(st, 200, "{kind}: {j}");
+    }
+    let (_, j) = call(t.addr, "GET", "/schedules", &tok, None);
+    let list = j["response"]["schedules"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let check = list
+        .iter()
+        .find(|s| s["name"] == "Check")
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(check["onceType"]["startTimeStamp"], "2027-01-02T03:04:00");
+    assert_eq!(check["verifyType"]["resourceType"], "SINGLE_DB");
+    let id = check["id"].as_str().unwrap_or_default().to_string();
+    let (st, _) = call(
+        t.addr,
+        "PATCH",
+        &format!("/schedules/{id}"),
+        &tok,
+        Some(json!({"status": "RUNNING"})),
+    );
+    assert_eq!(st, 200, "verify ran");
+    let (st, j) = call(
+        t.addr,
+        "POST",
+        &format!("/schedules?source={id}"),
+        &tok,
+        None,
+    );
+    assert_eq!(
+        (st, j["response"]["schedule"]["name"].as_str()),
+        (200, Some("Check copy")),
+        "{j}"
+    );
+    assert_eq!(
+        call(
+            t.addr,
+            "POST",
+            "/schedules/scriptsequence",
+            &tok,
+            Some(json!({}))
+        )
+        .0,
+        501
+    );
+    assert_eq!(
+        call(t.addr, "POST", "/schedules/nope", &tok, Some(json!({}))).0,
+        404
+    );
+
     // Deleted from the file.
     assert_eq!(call(t.addr, "DELETE", "/schedules/2", &tok, None).0, 200);
     assert_eq!(call(t.addr, "GET", "/schedules/2", &tok, None).0, 404);
     assert!(!ok(std::fs::read_to_string(&file)).contains("Clean"));
-    assert_eq!(loaded(&t).len(), 2);
+    assert_eq!(loaded(&t).len(), 6);
     let _ = std::fs::remove_dir_all(&t.dir);
     let _ = std::fs::remove_dir_all(&backups);
     let _ = std::fs::remove_file(&file);
+}
+
+/// Settings, a message to a client, download and upload.
+#[test]
+fn settings_messages_download_upload() {
+    let t = start("api03-more", Duration::from_secs(60));
+    let tok = login(&t);
+    let (st, j) = call(
+        t.addr,
+        "PATCH",
+        "/server/config/general",
+        &tok,
+        Some(json!({"maxProConnections": 3, "useSchedules": false, "cacheSize": 1024})),
+    );
+    assert_eq!(st, 200, "{j}");
+    let g = &j["response"];
+    assert_eq!(
+        (&g["maxProConnections"], &g["useSchedules"], &g["cacheSize"]),
+        (&json!(3), &json!(false), &json!(1024))
+    );
+    let paused = |t: &T| {
+        t.config
+            .scheduler
+            .as_ref()
+            .is_some_and(|s| s.paused.load(std::sync::atomic::Ordering::Relaxed))
+    };
+    assert!(paused(&t));
+    assert_eq!(
+        t.config
+            .host
+            .max_clients
+            .load(std::sync::atomic::Ordering::Relaxed),
+        3
+    );
+    for bad in [
+        json!({"maxFiles": 0}),
+        json!({"maxProConnections": 2001}),
+        json!({"useSchedules": "yes"}),
+        json!({"nope": 1}),
+    ] {
+        let (st, _) = call(
+            t.addr,
+            "PATCH",
+            "/server/config/general",
+            &tok,
+            Some(bad.clone()),
+        );
+        assert_eq!(st, 400, "{bad}");
+    }
+    call(
+        t.addr,
+        "PATCH",
+        "/server/config/general",
+        &tok,
+        Some(json!({"useSchedules": true})),
+    );
+    assert!(!paused(&t));
+    let (st, j) = call(
+        t.addr,
+        "PATCH",
+        "/server/config/security",
+        &tok,
+        Some(json!({"requireSecureDB": true})),
+    );
+    assert_eq!((st, &j["response"]["requireSecureDB"]), (200, &json!(true)));
+    assert_eq!(
+        call(t.addr, "GET", "/server/config/security", &tok, None).1["response"]["requireSecureDB"],
+        true
+    );
+
+    // A message to a client that is not connected; an empty message.
+    let (st, _) = call(
+        t.addr,
+        "POST",
+        "/clients/77/message",
+        &tok,
+        Some(json!({"messageText": "hi"})),
+    );
+    assert_eq!(st, 404);
+    let (st, _) = call(
+        t.addr,
+        "POST",
+        "/clients/77/message",
+        &tok,
+        Some(json!({"messageText": ""})),
+    );
+    assert_eq!(st, 400);
+
+    // Download: the file in a zip.
+    let id = t.config.host.files[0].id;
+    let mut s = ok(TcpStream::connect(t.addr));
+    ok(s.write_all(
+        format!("GET {BASE}/databases/{id} HTTP/1.1\r\nHost: x\r\nAuthorization: {tok}\r\n\r\n")
+            .as_bytes(),
+    ));
+    let mut r = BufReader::new(s);
+    let mut line = String::new();
+    ok(r.read_line(&mut line));
+    assert!(line.contains(" 200 "), "{line}");
+    let mut len = 0usize;
+    loop {
+        let mut h = String::new();
+        ok(r.read_line(&mut h));
+        if h.trim().is_empty() {
+            break;
+        }
+        if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+            len = v.trim().parse().unwrap_or(0);
+        }
+    }
+    let mut zip = vec![0; len];
+    ok(std::io::Read::read_exact(&mut r, &mut zip));
+    let bytes = ok(std::fs::read(t.dir.join("Test.fmp12")));
+    assert_eq!(&zip[..4], b"PK\x03\x04");
+    assert_eq!(&zip[30 + "Test.fmp12".len()..][..bytes.len()], &bytes[..]);
+
+    // Upload: a copy under a new name goes into the database folder.
+    let boundary = "XbcsX";
+    let mut body = Vec::new();
+    for (name, file, data) in [
+        ("uploadDest", None, &b""[..]),
+        ("uploadFile", Some("Copy.fmp12"), &bytes[..]),
+    ] {
+        body.extend(
+            format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"").as_bytes(),
+        );
+        if let Some(f) = file {
+            body.extend(format!("; filename=\"{f}\"").as_bytes());
+        }
+        body.extend(b"\r\n\r\n");
+        body.extend(data);
+        body.extend(b"\r\n");
+    }
+    body.extend(format!("--{boundary}--\r\n").as_bytes());
+    let send = |body: &[u8]| {
+        let mut s = ok(TcpStream::connect(t.addr));
+        ok(s.write_all(
+            format!(
+                "POST {BASE}/databases/upload HTTP/1.1\r\nHost: x\r\nAuthorization: {tok}\r\nContent-Type: multipart/form-data; boundary={boundary}\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            )
+            .as_bytes(),
+        ));
+        ok(s.write_all(body));
+        let mut line = String::new();
+        ok(BufReader::new(s).read_line(&mut line));
+        line
+    };
+    assert!(send(&body).contains(" 200 "));
+    assert_eq!(ok(std::fs::read(t.dir.join("Copy.fmp12"))), bytes);
+    assert!(send(&body).contains(" 409 "), "never over an existing file");
+    let _ = std::fs::remove_dir_all(&t.dir);
+    let _ = std::fs::remove_file(t.dir.with_extension("schedules.json"));
 }

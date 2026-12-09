@@ -250,7 +250,7 @@ fn main() -> ExitCode {
         None => hosting::Host::default(),
     };
     host.list_all_files = list_all;
-    host.max_clients = max_clients;
+    host.max_clients = max_clients.into();
     let host = Arc::new(host);
     if let Some(f) = &schedules
         && let Err(e) = basecraft_server::schedule::load(f)
