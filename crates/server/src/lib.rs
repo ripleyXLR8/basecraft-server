@@ -6,6 +6,7 @@ pub mod admin;
 pub mod auth;
 pub mod backup;
 pub mod calc;
+pub mod certs;
 pub mod containers;
 pub mod dataapi;
 pub mod find;
@@ -79,6 +80,8 @@ pub struct Config {
     pub admin_api: admin::State,
     /// Schedules and backups (HOST-03), for the Admin API.
     pub scheduler: Option<Arc<schedule::Scheduler>>,
+    /// The server certificate (SEC-02), replaced through the Admin API.
+    pub certs: Option<Arc<certs::Certs>>,
 }
 
 impl Config {
@@ -101,6 +104,7 @@ impl Config {
             admin: None,
             admin_api: admin::State::default(),
             scheduler: None,
+            certs: None,
         }
     }
 

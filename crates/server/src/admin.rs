@@ -516,6 +516,7 @@ pub fn handle(cfg: &Config, req: &Req, local: bool) -> Reply {
         },
         ("DELETE", ["server", "adminrole"]) => delete_roles(cfg, &body),
         ("POST", ["server", "rootadmin"]) => root_admin(cfg, &body),
+        (_, ["server", "certificate", op]) => certificate(cfg, req.method, op, &body),
         ("GET", ["schedules"]) => schedules(cfg, None),
         ("GET", ["schedules", id]) => schedules(cfg, Some(id)),
         ("POST", ["schedules", kind @ ("backup" | "filemakerscript")]) => {
@@ -1427,6 +1428,77 @@ fn edit_schedules(cfg: &Config, id: Option<&str>, kind: &str, b: &Json) -> Reply
     match shown {
         Some(s) => ok(json!({"schedule": s})),
         None => ok(json!({"schedule": {"id": new_id}})),
+    }
+}
+
+/// `/server/certificate/…` (SEC-02): the certificate presented, a signing
+/// request, an import (or renewal), a removal. Keys never go to the log.
+fn certificate(cfg: &Config, method: &str, op: &str, b: &Json) -> Reply {
+    let Some(certs) = cfg.certs.as_ref() else {
+        return conflict("No certificate folder: start with --certs DIR");
+    };
+    let shown = |i: &crate::certs::Info| {
+        json!({"subjectName": i.subject, "issuerName": i.issuer,
+               "expirationDate": i.not_after, "expired": i.expired})
+    };
+    match (method, op) {
+        ("GET", "info") => match certs.info() {
+            Some(i) => ok(json!({"certificate": shown(&i)})),
+            None => reply(500, UNAVAILABLE, json!({})),
+        },
+        ("PATCH", "csr") => {
+            let subject = b["subject"]
+                .as_str()
+                .and_then(dataapi::base64_decode)
+                .and_then(|s| String::from_utf8(s).ok());
+            let (Some(subject), Some(dir)) = (subject, certs.dir()) else {
+                return bad("subject must be the base64 of /CN=…/O=…");
+            };
+            match crate::certs::request(dir, &subject, b["ecparam"].as_str()) {
+                Ok(csr) => {
+                    // ponytail: the key is not encrypted with `password`
+                    // (PKCS #8 encryption needs a crate we do not have);
+                    // the folder's permissions protect it.
+                    eprintln!("admin api: certificate signing request for {subject:?}");
+                    ok(json!({"csr": csr}))
+                }
+                Err(e) => bad(&e),
+            }
+        }
+        ("PATCH", "import") => {
+            let Some(cert) = b["certificate"].as_str() else {
+                return bad("certificate is missing");
+            };
+            let r = certs.import(
+                cert,
+                b["privateKey"].as_str(),
+                b["intermediateCertificates"].as_str(),
+                b["expiredCertificate"].as_bool().unwrap_or(false),
+            );
+            match r {
+                Ok(i) => {
+                    eprintln!(
+                        "admin api: certificate imported: {} (issuer {})",
+                        i.subject, i.issuer
+                    );
+                    ok(json!({"certificate": shown(&i)}))
+                }
+                Err(e) => bad(&e),
+            }
+        }
+        ("DELETE", "delete") => match certs.delete() {
+            Ok(()) => {
+                eprintln!("admin api: certificate deleted, self-signed one presented");
+                ok(json!({}))
+            }
+            Err(e) => reply_text(404, UNAVAILABLE, &e, json!({})),
+        },
+        _ => reply_text(
+            501,
+            UNAVAILABLE,
+            "Not supported by basecraft-server",
+            json!({}),
+        ),
     }
 }
 

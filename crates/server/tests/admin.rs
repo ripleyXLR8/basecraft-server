@@ -85,6 +85,12 @@ fn start(tag: &str, idle: Duration) -> T {
     let mut c = Config::new("test-host".into(), host.clone());
     c.admin = Some(ok(Account::load(&acct)));
     c.admin_api.idle = idle;
+    let certs = dir.with_extension("certs");
+    let _ = std::fs::remove_dir_all(&certs);
+    c.certs = Some(ok(basecraft_server::certs::Certs::open(
+        Some(certs),
+        vec!["self.local".into()],
+    )));
     let backups = dir.with_extension("backups");
     let s = Arc::new(Scheduler::new(host, Some(sched), Some(backups)));
     s.reload();
@@ -601,5 +607,96 @@ fn administrator_roles() {
         .0,
         200
     );
+    let _ = std::fs::remove_dir_all(&t.dir);
+}
+
+/// SEC-02: the certificate through the Admin API: shown, a signing
+/// request, an import (without the key: the request's), a refused
+/// mismatched key, a removal; the root administrator's only.
+#[test]
+fn certificate_calls() {
+    let t = start("sec02-certs", Duration::from_secs(60));
+    let root = login(&t);
+    let (st, j) = call(t.addr, "GET", "/server/certificate/info", &root, None);
+    assert_eq!(st, 200);
+    assert_eq!(j["response"]["certificate"]["subjectName"], "CN=self.local");
+    // base64 of "/CN=host.example/O=Test Org"
+    let csr = json!({"subject": "L0NOPWhvc3QuZXhhbXBsZS9PPVRlc3QgT3Jn", "password": "unused1"});
+    let (st, j) = call(t.addr, "PATCH", "/server/certificate/csr", &root, Some(csr));
+    assert_eq!(st, 200, "{j}");
+    assert!(
+        j["response"]["csr"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("CERTIFICATE REQUEST")
+    );
+    let dir = t.dir.with_extension("certs");
+    let key = ok(rcgen::KeyPair::from_pem(&ok(std::fs::read_to_string(
+        dir.join("request.key"),
+    ))));
+    let mut p = ok(rcgen::CertificateParams::new(vec![
+        "host.example".to_string(),
+    ]));
+    p.distinguished_name = rcgen::DistinguishedName::new();
+    p.distinguished_name
+        .push(rcgen::DnType::CommonName, "host.example");
+    let pem = ok(p.self_signed(&key)).pem();
+    let other = ok(rcgen::KeyPair::generate()).serialize_pem();
+    let bad = json!({"certificate": pem, "privateKey": other});
+    assert_eq!(
+        call(
+            t.addr,
+            "PATCH",
+            "/server/certificate/import",
+            &root,
+            Some(bad)
+        )
+        .0,
+        400
+    );
+    let good = json!({"certificate": pem});
+    let (st, j) = call(
+        t.addr,
+        "PATCH",
+        "/server/certificate/import",
+        &root,
+        Some(good),
+    );
+    assert_eq!(st, 200, "{j}");
+    let (_, j) = call(t.addr, "GET", "/server/certificate/info", &root, None);
+    assert_eq!(
+        j["response"]["certificate"]["subjectName"],
+        "CN=host.example"
+    );
+    assert_eq!(
+        call(t.addr, "DELETE", "/server/certificate/delete", &root, None).0,
+        200
+    );
+    assert_eq!(
+        call(t.addr, "DELETE", "/server/certificate/delete", &root, None).0,
+        404
+    );
+    // Roles may not touch it.
+    let role = json!({"name": "ops", "password": "ops pass 1", "homeFolder": "", "db_pri": true});
+    assert_eq!(
+        call(t.addr, "POST", "/server/adminrole", &root, Some(role)).0,
+        200
+    );
+    let (_, j) = call(
+        t.addr,
+        "POST",
+        "/user/auth",
+        &basic("ops", "ops pass 1"),
+        None,
+    );
+    let ops = format!(
+        "Bearer {}",
+        j["response"]["token"].as_str().unwrap_or_default()
+    );
+    assert_eq!(
+        call(t.addr, "GET", "/server/certificate/info", &ops, None).0,
+        403
+    );
+    let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&t.dir);
 }
