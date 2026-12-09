@@ -70,6 +70,7 @@ pub fn message(code: u32) -> &'static str {
         }
         507 => "Value in field failed calculation test of validation entry option",
         509 => "Field requires a valid value",
+        511 => "Value in field exceeds maximum field size",
         NO_FILE => "Unable to open file",
         BAD_TOKEN => "Invalid FileMaker Data API token (*)",
         BAD_PARAMETER => "Parameter is invalid",

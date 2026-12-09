@@ -262,6 +262,58 @@ pub fn transact<T>(
     Ok((out, saved))
 }
 
+/// "Insufficient privileges".
+const NO_PRIVILEGE: u32 = 9;
+
+/// Changes the structure of a hosted file as `account`, which needs full
+/// access: `f` edits the file and names the tables whose indexes are to
+/// be built again. The file is rewritten at once and the shared database
+/// loaded again; the caller announces the change. 301 while a FileMaker
+/// Pro client holds the schema lock `[8]` (Manage Database open), 9
+/// without full access, 3 when the file cannot be edited or written.
+pub fn edit_schema<T>(
+    hosted: &Hosted,
+    account: &str,
+    password: &str,
+    f: impl FnOnce(&mut fmp12::schema_edit::Editor) -> Result<(T, Vec<u32>), u32>,
+) -> Result<T, u32> {
+    let mut shared = hosted.db.lock().map_err(|_| UNAVAILABLE)?;
+    let mut st = hosted.store.lock().map_err(|_| UNAVAILABLE)?;
+    let session = st
+        .security
+        .login(account, password)
+        .map_err(|_| UNAVAILABLE)?;
+    if !session.privileges().full_access() {
+        return Err(NO_PRIVILEGE);
+    }
+    if st.locks.contains_key(&vec![vec![8u8]]) {
+        return Err(RECORD_IN_USE);
+    }
+    let mut ed = fmp12::schema_edit::Editor::open(&st.file).map_err(|e| {
+        eprintln!("  schema not edited: {e}");
+        UNAVAILABLE
+    })?;
+    let (out, tables) = f(&mut ed)?;
+    let mut bytes = ed.finish().map_err(|e| {
+        eprintln!("  schema not edited: {e}");
+        UNAVAILABLE
+    })?;
+    for t in tables {
+        fmstore::index::rebuild_indexes(&mut bytes, t, fmstore::update::Layout::default())
+            .map_err(|e| {
+                eprintln!("  index of table {t} not built: {e:?}");
+                UNAVAILABLE
+            })?;
+    }
+    st.replace(bytes).map_err(|e| {
+        eprintln!("  schema not saved: {e}");
+        UNAVAILABLE
+    })?;
+    // Loaded again, with the new structure, by the next run.
+    *shared = None;
+    Ok(out)
+}
+
 /// Container stores by table: id and use count.
 fn containers(db: &Database) -> Vec<Vec<(u32, u32)>> {
     db.tables
