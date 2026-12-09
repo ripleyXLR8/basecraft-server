@@ -9,7 +9,9 @@ use serde_json::json;
 
 const USAGE: &str = "usage: basecraft-server [--port N] [--bind IP] [--name NAME] [--databases DIR]
                        [--tls-cert PEM --tls-key PEM | --tls-self-signed] [--https-port N] [--max-body-mb N]
-                       [--backups DIR] [--schedules FILE] [--scripts-dir DIR]
+                       [--giop-fragment OCTETS]
+                       [--backups DIR] [--progressive DIR [--progressive-minutes N]]
+                       [--schedules FILE] [--scripts-dir DIR]
                        [--allow-ip CIDR,...] [--deny-ip CIDR,...] [--max-clients N]
                        [--idle-minutes N] [--list-all-files] [--admin FILE]
                        [--config FILE] [--logs DIR]
@@ -215,6 +217,9 @@ fn admin_password_cmd(args: impl Iterator<Item = String>) -> ExitCode {
 
 /// Applies the command-line options onto the settings (ADM-01).
 fn apply_args(st: &mut Settings, mut args: impl Iterator<Item = String>) -> Result<(), String> {
+    // The first `--databases` replaces the file's folder; further ones
+    // are additional database folders (HOST-01).
+    let mut seen_databases = false;
     while let Some(a) = args.next() {
         let flag = match a.as_str() {
             "--tls-self-signed" => Some(("server", "tlsSelfSigned")),
@@ -241,7 +246,18 @@ fn apply_args(st: &mut Settings, mut args: impl Iterator<Item = String>) -> Resu
                 ("server", "bind", json!(v))
             }
             "--name" => ("server", "name", json!(v)),
-            "--databases" => ("server", "databases", json!(v)),
+            "--databases" if !seen_databases => {
+                seen_databases = true;
+                ("server", "databases", json!(v))
+            }
+            "--databases" => {
+                let mut l = st.list("server", "additionalDatabases");
+                l.push(v);
+                ("server", "additionalDatabases", json!(l))
+            }
+            "--giop-fragment" => ("server", "giopFragment", num(&v)?),
+            "--progressive" => ("server", "progressive", json!(v)),
+            "--progressive-minutes" => ("server", "progressiveMinutes", num(&v)?),
             "--backups" => ("server", "backups", json!(v)),
             "--schedules" => ("server", "schedules", json!(v)),
             "--scripts-dir" => ("server", "scriptsDir", json!(v)),
@@ -327,6 +343,15 @@ fn main() -> ExitCode {
             .unwrap_or_else(|_| "basecraft".into())
     });
     let databases = path("databases");
+    // Further `--databases`: additional database folders (HOST-01).
+    let more_databases: Vec<PathBuf> = st
+        .list("server", "additionalDatabases")
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+    let progressive = path("progressive");
+    let progressive_minutes = st.int("server", "progressiveMinutes").max(1);
+    let giop_fragment = st.int("server", "giopFragment") as usize;
     let (cert, key) = (path("tlsCert"), path("tlsKey"));
     let self_signed = st.flag("server", "tlsSelfSigned");
     let max_body = st.int("server", "maxBodyMB") << 20;
@@ -374,11 +399,17 @@ fn main() -> ExitCode {
         },
         None => hosting::Host::default(),
     };
+    for dir in &more_databases {
+        if let Err(e) = host.add_dir(dir, random_u64) {
+            eprintln!("database folder {}: {e}", dir.display());
+            return ExitCode::FAILURE;
+        }
+    }
     host.list_all_files = list_all;
     host.max_clients = max_clients.into();
     let max_files = st.int("general", "maxFiles") as usize;
     if host.files.len() > max_files {
-        for f in &host.files[max_files..] {
+        for f in host.files.iter().skip(max_files) {
             log::event(
                 log::WARNING,
                 0,
@@ -511,8 +542,42 @@ fn main() -> ExitCode {
         s.paused = (!st.flag("general", "useSchedules")).into();
         let s = Arc::new(s);
         s.spawn();
-        s.console();
         scheduler = Some(s);
+    }
+    match &progressive {
+        Some(dir) => {
+            eprintln!(
+                "progressive backup every {progressive_minutes} minute(s) to {}",
+                dir.display()
+            );
+            let (host, dir) = (host.clone(), dir.clone());
+            let every = std::time::Duration::from_secs(progressive_minutes * 60);
+            std::thread::spawn(move || {
+                loop {
+                    if let Err(e) = basecraft_server::backup::progressive(&host, &dir) {
+                        basecraft_server::schedule::event(
+                            "Error",
+                            0,
+                            &format!("Progressive backup: {e}"),
+                        );
+                    }
+                    std::thread::sleep(every);
+                }
+            });
+        }
+        None => {
+            basecraft_server::schedule::event("Information", 779, "Progressive backup is disabled.")
+        }
+    }
+    // Files dropped into a database folder are listed, closed (HOST-01).
+    if databases.is_some() {
+        let host = host.clone();
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(10));
+                host.rescan();
+            }
+        });
     }
     let mut config = Config::new(name, host);
     config.scheduler = scheduler;
@@ -525,6 +590,7 @@ fn main() -> ExitCode {
     config.tls = tls;
     config.https_port = https_port;
     config.max_body = max_body;
+    config.giop_fragment = giop_fragment;
     let show = |l: &[basecraft_server::access::Net]| {
         l.iter()
             .map(|n| n.to_string())
@@ -551,6 +617,7 @@ fn main() -> ExitCode {
         log::spawn_stats(config.clone(), every);
     }
     log::event(log::INFO, 486, "Database Server started.");
+    basecraft_server::console::spawn(config.clone());
     if let Some(cert) = https {
         let addr = SocketAddr::new(bind, https_port);
         match TcpListener::bind(addr) {

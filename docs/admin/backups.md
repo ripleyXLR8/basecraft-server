@@ -174,9 +174,19 @@ Schedule events go to the server's standard error and, with a logs folder, to `E
 
 ## 5. Not done
 
-- Progressive backups (§1.2).
-- Cancel a running backup; keep cancelled runs.
+- Progressive backups copy whole changed files, not the changed blocks (§6).
+- Keep cancelled runs (a cancelled run's folder is removed).
 - Script sequences (a FileMaker script between a pre- and a post-system script); system scripts run as another user; e-mail notifications.
 - Messages shown in FileMaker Pro (§3.3).
 - Hard links for container files (they are copied on every run).
 - The `fmsadmin` commands for backups and schedules (ADM-02). The Admin API calls are in [admin-api.md](admin-api.md) §2.6.
+
+## 6. Progressive backups and cancel in basecraft-server
+
+From the public Claris documentation (§1.2); not checked against FileMaker Server's own progressive folder.
+
+- `--progressive DIR` turns progressive backup on; without it the server logs event 779 `Progressive backup is disabled.` at start, as FileMaker Server does.
+- Every `--progressive-minutes` (5 by default) the open and paused files are copied into `DIR/Progressive_<date>_<time>/`, exactly like a backup run (§2): under each file's store lock, `_InProgress` while it runs, unchanged files as hard links to the previous copy. Then only the newest copy is kept, so `DIR` holds at most two copies: the last complete one and the one being written.
+- The interval is a duration, so time zone and daylight saving changes do not move it.
+- **Cancel.** `cancel` at the console (and `Host::cancel_backup`) stops the running backup of hosted files before its next file and after its last copy; the run fails with "cancelled", its `_InProgress` folder is removed and older runs are untouched. With no backup running, nothing happens.
+

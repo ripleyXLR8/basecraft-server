@@ -488,7 +488,7 @@ pub fn run_script(host: &Host, task: &Task) -> Result<(String, u32), u32> {
             .map(|s| s.id)
             .ok_or(NO_SCRIPT)?;
         let mut eng = crate::scripts::engine(file)?;
-        let window = script::Window::new(db, crate::scripts::first_layout(db));
+        let window = script::Window::new(db, crate::scripts::start_layout(db, file));
         let (out, _) = crate::scripts::perform(db, &mut eng, window, id, parameter);
         match limit {
             Some(l) if *abort && start.elapsed() > l => Err(TIME_LIMIT),
@@ -799,36 +799,6 @@ impl Scheduler {
                 }
                 last = last.max(now.serial);
                 std::thread::sleep(Duration::from_secs(5));
-            }
-        });
-    }
-
-    /// The server console: `backup` makes an on-demand backup, `run NAME`
-    /// runs a schedule now, `reload` reads the schedule file again.
-    pub fn console(self: &Arc<Self>) {
-        let me = self.clone();
-        std::thread::spawn(move || {
-            for line in std::io::stdin().lines() {
-                let Ok(line) = line else { break };
-                let line = line.trim();
-                match line
-                    .split_once(' ')
-                    .map_or((line, ""), |(a, b)| (a, b.trim()))
-                {
-                    ("backup", "") => {
-                        if let Err(e) = me.backup_now(&[], backup::Options::default()) {
-                            event("Error", 0, &format!("Backup: {e}"));
-                        }
-                    }
-                    ("run", name) if !name.is_empty() => {
-                        if !me.run_named(name) {
-                            eprintln!("no schedule {name:?}");
-                        }
-                    }
-                    ("reload", "") => me.reload(),
-                    ("", _) => {}
-                    _ => eprintln!("commands: backup | run SCHEDULE | reload"),
-                }
             }
         });
     }

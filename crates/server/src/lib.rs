@@ -7,6 +7,7 @@ pub mod auth;
 pub mod backup;
 pub mod calc;
 pub mod certs;
+pub mod console;
 pub mod containers;
 pub mod dataapi;
 pub mod find;
@@ -66,6 +67,10 @@ pub struct Config {
     pub tls: Option<Arc<rustls::ServerConfig>>,
     /// The HTTPS port announced in `Connect` (http.rs).
     pub https_port: u16,
+    /// Replies on port 5003 with a body longer than this go out as GIOP
+    /// fragments of this size (NET-01 B-22); 0 sends every reply whole, as
+    /// FileMaker Pro 26 accepts (containers.md: 1 MB replies).
+    pub giop_fragment: usize,
     /// Largest request body the HTTPS port accepts (container uploads
     /// included), in octets.
     pub max_body: u64,
@@ -106,6 +111,7 @@ impl Config {
             live: Mutex::default(),
             tls: None,
             https_port: 443,
+            giop_fragment: 0,
             max_body: DEFAULT_MAX_BODY,
             data_api: dataapi::State::default(),
             access: access::Access::default(),
@@ -480,8 +486,13 @@ impl Connection {
         if took.as_millis() >= 500 {
             eprintln!("{} slow reply id={}: {took:?}", self.peer, h.request_id);
         }
-        Ok(h.response_expected
-            .then(|| giop::encode_reply(msg.header.minor, h.request_id, status, &out)))
+        Ok(h.response_expected.then(|| {
+            let r = giop::encode_reply(msg.header.minor, h.request_id, status, &out);
+            match self.config.giop_fragment {
+                0 => r,
+                n => giop::fragment(&r, n),
+            }
+        }))
     }
 
     fn dispatch(&mut self, h: &RequestHeader, d: &mut Decoder) -> basecraft_wire::Result<Reply> {

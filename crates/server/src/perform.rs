@@ -763,9 +763,8 @@ fn timestamp() -> Vec<u8> {
         .done()
 }
 
-/// `0x3C` LOCK and `0x3D` LOCK_UPGRADE on one key.
-// ponytail: locks conflict on the exact key only (no intent locks on
-// ancestors); the refusal's layout beyond its error code is unverified.
+/// `0x3C` LOCK and `0x3D` LOCK_UPGRADE on one key. Locks conflict along
+/// the key's path as well (intent locks on ancestors, `Store::lock_holder`).
 fn lock(host: &Host, f: &Hosted, s: &Session, op: u8, p: &mut Pop) -> Option<Vec<u8>> {
     let mut ty = p.u16()?;
     if op == 0x3D {
@@ -782,11 +781,8 @@ fn lock(host: &Host, f: &Hosted, s: &Session, op: u8, p: &mut Pop) -> Option<Vec
     if f.state() == FileState::Paused && ty >= 9 {
         return Some(code(err::FILE_LOCKED));
     }
-    if let Some((o, t)) = st.locks.get(&key)
-        && *o != s.owner
-        && (ty >= 9 || *t >= 9)
-    {
-        let holder = host.users.lock().ok().and_then(|u| u.get(o).cloned());
+    if let Some(o) = st.lock_holder(&key, ty, s.owner) {
+        let holder = host.users.lock().ok().and_then(|u| u.get(&o).cloned());
         let holder = holder.unwrap_or_default();
         eprintln!("  lock {} type {ty}: held by {holder:?}", show(&key));
         // commands.md `0x3C`: FileMaker Pro names the holder in its message.
@@ -1569,6 +1565,55 @@ mod tests {
     }
 
     #[test]
+    fn intent_locks_on_ancestors() {
+        let t = setup("intent");
+        let mut a = Session::new(SALT);
+        let mut b = Session::new(SALT);
+        for s in [&mut a, &mut b] {
+            t.open(s);
+            t.login(s, "Admin", "test123");
+        }
+        let id = t.host.files[0].id;
+        let lock = |s: &mut Session, key: &[Vec<u8>], ty: u16| {
+            let mut st = Push::default();
+            st.u64(0).u32(u32::MAX).u8(1).key(key);
+            st.u32(id).u32(id).u32(3).u16(ty);
+            let r = t.run(s, 0x3C, &st.done());
+            r.ends_with(&err::LOCK_CONFLICT.to_be_bytes())
+        };
+        let table = t.table();
+        let records = [table.clone(), vec![5]];
+        let rec = |n: u8| [table.clone(), vec![5], vec![n]];
+        // Record locks under one table do not block each other.
+        assert!(!lock(&mut a, &rec(1), 9));
+        assert!(!lock(&mut b, &rec(2), 9));
+        // A lock on the records node waits for the record locks below it.
+        assert!(lock(&mut b, &records, 9));
+        assert!(lock(&mut a, std::slice::from_ref(&table), 10));
+        // Reads below: intent read on the node, still blocked by a write.
+        assert!(!lock(&mut a, &rec(3), 6));
+        // b lets go of everything; a holds record 1 and reads record 3.
+        b.close(&t.host);
+        let mut b = Session::new(SALT);
+        t.open(&mut b);
+        t.login(&mut b, "Admin", "test123");
+        // A read of the node is compatible with a's intent read from
+        // record 3 but not with the intent write from record 1.
+        assert!(lock(&mut b, &records, 6));
+        // a takes the whole table: then b's record locks below it fail.
+        let mut c = Session::new(SALT);
+        t.open(&mut c);
+        t.login(&mut c, "Admin", "test123");
+        a.close(&t.host);
+        assert!(!lock(&mut c, &records, 10));
+        assert!(lock(&mut b, &rec(4), 9));
+        assert!(lock(&mut b, &rec(4), 6));
+        // Other tables and the schema lock are not on the path.
+        assert!(!lock(&mut b, &[vec![8]], 9));
+        assert!(!lock(&mut b, &[vec![0x80, 9], vec![5], vec![1]], 9));
+    }
+
+    #[test]
     fn commit_lists_large_record_ids() {
         let t = vec![0x80, 1];
         let item = |id: u32, v: u8| {
@@ -2331,7 +2376,72 @@ mod tests {
                     exit("$a"),
                 ],
             ),
+            script(
+                4,
+                "Find",
+                vec![
+                    step(
+                        id::ENTER_FIND_MODE,
+                        StepParams::Find {
+                            pause: false,
+                            restore: false,
+                            requests: vec![],
+                        },
+                    ),
+                    step(
+                        id::SET_FIELD,
+                        StepParams::SetField {
+                            field: Some(FieldRef {
+                                to,
+                                field: fx.name,
+                                repetition: 1,
+                            }),
+                            value: calc("\"Ada\""),
+                            repetition: None,
+                        },
+                    ),
+                    step(
+                        id::PERFORM_FIND,
+                        StepParams::Find {
+                            pause: false,
+                            restore: false,
+                            requests: vec![],
+                        },
+                    ),
+                    exit("Get ( FoundCount )"),
+                ],
+            ),
+            script(5, "Where", vec![exit("Get ( LayoutName )")]),
+            script(
+                6,
+                "Nested",
+                vec![
+                    step(
+                        164,
+                        StepParams::PerformScript {
+                            script: Some(1),
+                            parameter: calc("\"in\""),
+                        },
+                    ),
+                    exit("Get ( ScriptResult )"),
+                ],
+            ),
         ];
+        // A second layout, the one File Options opens on.
+        let mut ed = fmp12::schema_edit::Editor::open(&file).unwrap_or_else(|e| panic!("{e}"));
+        let start = ed.new_layout(to, "Start").unwrap_or_else(|e| panic!("{e}"));
+        let mut bytes = ed.finish().unwrap_or_else(|e| panic!("{e}"));
+        let options = fmstore::file_options::FileOptions {
+            flags: fmstore::file_options::Flags {
+                switch_layout: true,
+                ..Default::default()
+            },
+            open_layout: Some(start),
+            ..Default::default()
+        };
+        fmstore::file_options::write_file_options(&mut bytes, &options, Default::default())
+            .unwrap_or_else(|e| panic!("{e}"));
+        let file = fmp12::File::from_bytes(bytes).unwrap_or_else(|e| panic!("{e}"));
         let bytes =
             fmp12::scripts_save::save_scripts(&file, &list).unwrap_or_else(|e| panic!("{e}"));
         std::fs::write(&path, bytes).unwrap_or_else(|e| panic!("{e}"));
@@ -2395,6 +2505,27 @@ mod tests {
             tb.records[3].values.get(&t.fx.name).map(String::as_str),
             Some("Srv1")
         );
+        // The session starts on File Options' layout.
+        let r = t.run(&mut s, 0x1E, &psos(5, "", true));
+        assert_eq!(reply(&r).0, "Start");
+        s.back.clear();
+        // A nested Perform Script on Server gives its result.
+        let r = t.run(&mut s, 0x1E, &psos(6, "", true));
+        assert_eq!(reply(&r), ("p=in Admin".into(), 0, Some(0)));
+        s.back.clear();
+        // A find on a field with no index: 0x205 on its definition, once.
+        let r = t.run(&mut s, 0x1E, &psos(4, "", true));
+        assert_eq!(reply(&r), ("1".into(), 0, Some(0)));
+        let def = vec![
+            t.table(),
+            vec![3],
+            vec![5],
+            fmp12::save::path_elem(t.fx.name),
+        ];
+        let idx = notify::message(crate::scripts::INDEXED, 1, -5, &def);
+        assert_eq!(std::mem::take(&mut s.back), [idx, done.clone()].concat());
+        t.run(&mut s, 0x1E, &psos(4, "", true));
+        assert_eq!(std::mem::take(&mut s.back), done);
         // No wait: an empty reply at once; the script runs on its own.
         let r = t.run(&mut s, 0x1E, &psos(2, "2", false));
         assert_eq!(r, [0; 10]);

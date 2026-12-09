@@ -26,7 +26,8 @@ One JSON file, named with `--config FILE`, read at start. Every key is optional;
     "name": null, "bind": "0.0.0.0", "port": 5003, "httpsPort": 443,
     "databases": "D:/Databases", "backups": "D:/Backups", "schedules": "D:/schedules.json",
     "scriptsDir": null, "admin": "D:/admin.json", "logs": "D:/Logs",
-    "earKeys": null, "certs": null,
+    "earKeys": null, "certs": null, "additionalDatabases": [],
+    "progressive": null, "progressiveMinutes": 5, "giopFragment": 0,
     "tlsCert": null, "tlsKey": null, "tlsSelfSigned": false, "maxBodyMB": 256
   },
   "general": {
@@ -45,7 +46,8 @@ One JSON file, named with `--config FILE`, read at start. Every key is optional;
 
 | Setting | Command line | Effect |
 |---|---|---|
-| `server.*` | `--name`, `--bind`, `--port`, `--https-port`, `--databases`, `--backups`, `--schedules`, `--scripts-dir` (`scriptsDir`), `--ear-keys` (`earKeys`), `--certs`, `--admin`, `--logs`, `--tls-cert`, `--tls-key`, `--tls-self-signed`, `--max-body-mb` | as the options |
+| `server.*` | `--name`, `--bind`, `--port`, `--https-port`, `--databases`, `--backups`, `--schedules`, `--scripts-dir` (`scriptsDir`), `--ear-keys` (`earKeys`), `--certs`, `--progressive`, `--progressive-minutes`, `--giop-fragment`, `--admin`, `--logs`, `--tls-cert`, `--tls-key`, `--tls-self-signed`, `--max-body-mb` | as the options |
+| `server.additionalDatabases` | further `--databases` (the first one sets `server.databases`) | additional database folders (HOST-01) |
 | `general.maxFiles` | — | files past this number (in name order) are not hosted |
 | `general.maxProConnections` | `--max-clients` | FileMaker Pro clients logged in at once (0: no limit); a change applies at once |
 | `general.openDatabasesOnStart` | — | off: every file starts closed (open it with the Admin API or `fmsadmin open`) |

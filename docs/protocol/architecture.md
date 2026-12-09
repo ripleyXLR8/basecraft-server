@@ -101,6 +101,8 @@ Locking follows the classic **multi-granularity** model, applied to key paths of
 
 The table and its semantics are (confirmed). The compatibility matrix is assumed to be the textbook one. (to verify)
 
+basecraft-server's lock check (not verified with FileMaker Pro): type 9 (write) and 10 (exclusive) are captured; the other numbers are taken in the order of the table above (1–4 intent notify, read, write, exclusive; 5 notify; 6 read; 7–8 read with intent write or exclusive; 11–12 the reject variants). A lock on a key puts the matching intent lock on each of its ancestors: read and intent read give intent read, the others intent write; none, notify and intent notify give nothing. A request is refused (8003, naming the holder) when another session holds an incompatible lock on the key itself, on an ancestor (checked against the request's intent), or below the key (its intent checked against the request). So record locks under one table never block each other, but locking a table's records node `[T].[5]` (as Manage Database does around a stored calculation, [schema.md](schema.md) §4.1) waits until no other session edits a record of that table, and the other way round.
+
 Lock request outcomes: waiting, granted, notify-only, time-out, rejected, cancelled. (confirmed)
 
 **Lock commands.**

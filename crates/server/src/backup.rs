@@ -59,9 +59,17 @@ pub fn hosted(
     only: &[String],
     opts: Options,
 ) -> Result<Report, String> {
-    run(root, &host.dir, label, opts, |dir, prev| {
+    use std::sync::atomic::Ordering::SeqCst;
+    // One backup of hosted files at a time (scheduled, console and
+    // progressive share `backing_up` and `cancel`): a second one waits.
+    let _one = host.backup_lock.lock().unwrap_or_else(|e| e.into_inner());
+    host.backing_up.store(true, SeqCst);
+    let r = run(root, &host.dir, label, opts, |dir, prev| {
         let mut names = Vec::new();
         for f in &host.files {
+            if host.cancel.load(SeqCst) {
+                return Err(io::Error::other("cancelled"));
+            }
             let wanted = only.is_empty()
                 || only
                     .iter()
@@ -77,16 +85,40 @@ pub fn hosted(
             // (SEC-04); the disk and the store agree under the lock.
             let enc = st.file.encryption().cloned();
             if enc.is_some() {
-                copy_one(dir, prev, &host.dir, &f.name, &std::fs::read(&st.path)?)?;
+                copy_one(dir, prev, &f.dir, &f.name, &std::fs::read(&st.path)?)?;
             } else {
-                copy_one(dir, prev, &host.dir, &f.name, st.file.bytes())?;
+                copy_one(dir, prev, &f.dir, &f.name, st.file.bytes())?;
             }
             drop(st);
             names.push((f.name.clone(), enc));
         }
+        // Verify and clone come after the copies: a cancel stops there too.
+        if host.cancel.load(SeqCst) {
+            return Err(io::Error::other("cancelled"));
+        }
         Ok(names)
-    })
+    });
+    host.backing_up.store(false, SeqCst);
+    host.cancel.store(false, SeqCst);
+    r
 }
+
+/// Progressive backup (HOST-02, public Claris documentation): every
+/// `interval`, the hosted files go into `<root>/Progressive_<date>_<time>`,
+/// unchanged files as hard links to the previous copy, and only the newest
+/// copy stays; the one being written is `…_InProgress` meanwhile, so there
+/// are at most two.
+// ponytail: whole changed files are copied, not the changed blocks.
+pub fn progressive(host: &Host, root: &Path) -> Result<Report, String> {
+    let opts = Options {
+        keep: 1,
+        ..Options::default()
+    };
+    hosted(host, root, PROGRESSIVE, &[], opts)
+}
+
+/// The label of progressive backup folders.
+pub const PROGRESSIVE: &str = "Progressive";
 
 /// Backs up the `.fmp12` files of `dbdir` as they are on disk (the server
 /// not running, or for files it does not host).

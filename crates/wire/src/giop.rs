@@ -159,6 +159,52 @@ pub fn read_message(r: &mut impl Read, max_size: usize) -> io::Result<Option<Mes
     Ok(Some(Message { header, data }))
 }
 
+/// Splits an encoded GIOP 1.1 or 1.2 message whose body is longer than
+/// `part` octets into the first message, flagged "more fragments", and
+/// Fragment messages (NET-01 B-22: a Reply with flags `03`, then Fragments
+/// whose body starts with the request_id in 1.2). `part` is rounded down to
+/// a multiple of 8 so every fragment's data stays 8-aligned. GIOP 1.0
+/// messages, and messages that fit, come back unchanged.
+pub fn fragment(msg: &[u8], part: usize) -> Vec<u8> {
+    let part = (part & !7).max(8);
+    let Some((head, body)) = msg.split_at_checked(HEADER_LEN) else {
+        return msg.to_vec();
+    };
+    let minor = head[5];
+    if minor == 0 || body.len() <= part {
+        return msg.to_vec();
+    }
+    let little = head[6] & 1 == 1;
+    let size = |n: usize| {
+        let n = u32::try_from(n).unwrap_or(u32::MAX);
+        if little {
+            n.to_le_bytes()
+        } else {
+            n.to_be_bytes()
+        }
+    };
+    // 1.2 Request and Reply bodies start with the request_id.
+    let id = if minor >= 2 { &body[..4] } else { &[][..] };
+    let mut out = Vec::with_capacity(msg.len() + 16 * (body.len() / part + 1));
+    out.extend_from_slice(&head[..6]);
+    out.push(head[6] | 2);
+    out.push(head[7]);
+    out.extend_from_slice(&size(part));
+    out.extend_from_slice(&body[..part]);
+    let mut rest = &body[part..];
+    while !rest.is_empty() {
+        let (chunk, tail) = rest.split_at(rest.len().min(part));
+        out.extend_from_slice(MAGIC);
+        let more = if tail.is_empty() { 0 } else { 2 };
+        out.extend_from_slice(&[1, minor, u8::from(little) | more, MsgType::Fragment as u8]);
+        out.extend_from_slice(&size(id.len() + chunk.len()));
+        out.extend_from_slice(id);
+        out.extend_from_slice(chunk);
+        rest = tail;
+    }
+    out
+}
+
 /// Starts a message: writes the header with a size to be patched by [`finish`].
 pub fn begin(minor: u8, little_endian: bool, t: MsgType) -> Encoder {
     let mut e = Encoder::new(little_endian);
@@ -530,6 +576,29 @@ mod tests {
         let m = read(&stream);
         assert_eq!(m.data, whole);
         assert!(!m.header.more_fragments);
+    }
+
+    #[test]
+    fn replies_are_fragmented_v24_layout() {
+        // Body: 12 octets of reply header + 10 of data = 22; parts of 20,
+        // rounded down to 16.
+        let whole = encode_reply(2, 14, 0, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        let out = fragment(&whole, 20);
+        assert_eq!(&out[4..12], &hex("01020301 10000000")[..]);
+        let frag = hex("47494f50 01020107 0a000000 0e000000 05060708090a");
+        assert_eq!(&out[12 + 16..], &frag[..]);
+        assert_eq!(read(&out).data, whole);
+        // Several fragments, 1.1 (no request_id in Fragments), big-endian.
+        let mut e = begin(1, false, MsgType::Reply);
+        e.raw(&(0u8..100).collect::<Vec<_>>());
+        let big = finish(e);
+        let out = fragment(&big, 33);
+        assert_eq!(out.len(), big.len() + 12 * 3);
+        assert_eq!(read(&out).data, big);
+        // Fits, or GIOP 1.0: unchanged.
+        assert_eq!(fragment(&whole, 64), whole);
+        let old = encode_reply(0, 1, 0, &[0; 40]);
+        assert_eq!(fragment(&old, 8), old);
     }
 
     #[test]

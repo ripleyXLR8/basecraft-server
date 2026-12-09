@@ -502,7 +502,7 @@ fn shared_database_in_step() {
     // A server script on a record another session holds: 301, nothing
     // saved or kept. Touch edits the first record (4).
     let key = vec![tp.clone(), vec![5], path_elem(4)];
-    store().locks.insert(key.clone(), (999, 1));
+    store().locks.insert(key.clone(), (999, 9));
     let ran = psos(&host, TOUCH, "Locked");
     assert_eq!((ran.error, ran.changes.len()), (301, 0));
     assert_eq!(get(4)["fieldData"]["Name"], "Item 1");
