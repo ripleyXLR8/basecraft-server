@@ -59,8 +59,9 @@ pub fn hosted(
     opts: Options,
 ) -> Result<Report, String> {
     use std::sync::atomic::Ordering::SeqCst;
-    // ponytail: one backup of hosted files at a time is assumed (the
-    // scheduler's lock); a second one would share the cancel flag.
+    // One backup of hosted files at a time (scheduled, console and
+    // progressive share `backing_up` and `cancel`): a second one waits.
+    let _one = host.backup_lock.lock().unwrap_or_else(|e| e.into_inner());
     host.backing_up.store(true, SeqCst);
     let r = run(root, &host.dir, label, opts, |dir, prev| {
         let mut names = Vec::new();

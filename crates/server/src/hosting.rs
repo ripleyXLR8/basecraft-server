@@ -149,6 +149,10 @@ pub struct Host {
     pub backing_up: std::sync::atomic::AtomicBool,
     /// Asked to stop the running backup (HOST-02, `Host::cancel_backup`).
     pub cancel: std::sync::atomic::AtomicBool,
+    /// Held by the running backup of hosted files: one at a time.
+    pub backup_lock: Mutex<()>,
+    /// Held by [`Host::rescan`]: two rescans never add the same file twice.
+    rescan_lock: Mutex<()>,
 }
 
 impl Host {
@@ -193,6 +197,7 @@ impl Host {
     /// back into the folder reappears closed); a removed file that is back
     /// is listed again, closed. The names added.
     pub fn rescan(&self) -> Vec<String> {
+        let _one = self.rescan_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
         let dirs = std::iter::once(&self.dir).chain(&self.dirs);
         for dir in dirs.filter(|d| !d.as_os_str().is_empty()) {

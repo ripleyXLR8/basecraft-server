@@ -135,3 +135,43 @@ fn progressive_and_cancelled_backups() {
     ));
     assert_eq!(runs().len(), 2);
 }
+
+#[test]
+fn parallel_rescans_add_a_file_once() {
+    let (dir, _) = common::build("life-rescan");
+    let host = ok(Host::open_dir(&dir, || 7));
+    for i in 0..4 {
+        ok(std::fs::copy(
+            dir.join("Test.fmp12"),
+            dir.join(format!("New{i}.fmp12")),
+        ));
+        let added: usize = std::thread::scope(|s| {
+            let a = s.spawn(|| host.rescan().len());
+            let b = s.spawn(|| host.rescan().len());
+            a.join().unwrap_or(0) + b.join().unwrap_or(0)
+        });
+        assert_eq!(added, 1);
+        assert_eq!(host.files.len(), i + 2);
+    }
+}
+
+#[test]
+fn backups_of_hosted_files_run_one_at_a_time() {
+    let (dir, _) = common::build("life-backup-one");
+    let host = ok(Host::open_dir(&dir, || 7));
+    let root = dir.with_extension("backups");
+    let _ = std::fs::remove_dir_all(&root);
+    let running = host.backup_lock.lock().unwrap_or_else(|e| e.into_inner());
+    std::thread::scope(|s| {
+        let p = s.spawn(|| backup::progressive(&host, &root));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        // The progressive run waits for the running one.
+        assert!(!p.is_finished());
+        assert!(!host.backing_up.load(Ordering::SeqCst));
+        drop(running);
+        assert!(
+            p.join()
+                .is_ok_and(|r| r.is_ok_and(|r| r.files == ["Test.fmp12"]))
+        );
+    });
+}
