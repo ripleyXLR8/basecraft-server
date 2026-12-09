@@ -37,7 +37,7 @@ One JSON file, named with `--config FILE`, read at start. Every key is optional;
   },
   "security": {
     "requireSecureDB": false, "allowIP": [], "denyIP": [], "idleMinutes": 0, "listAllFiles": false,
-    "lockout": 5, "lockoutMinutes": 15
+    "lockout": 5, "lockoutMinutes": 5
   },
   "dataAPI": { "enabled": true },
   "logging": { "sizeMB": 40, "statsSeconds": 30, "stats": true }
@@ -46,7 +46,7 @@ One JSON file, named with `--config FILE`, read at start. Every key is optional;
 
 | Setting | Command line | Effect |
 |---|---|---|
-| `server.*` | `--name`, `--bind`, `--port`, `--https-port`, `--databases`, `--backups`, `--schedules`, `--scripts-dir` (`scriptsDir`), `--ear-keys` (`earKeys`), `--certs`, `--progressive`, `--progressive-minutes`, `--giop-fragment`, `--admin`, `--logs`, `--tls-cert`, `--tls-key`, `--tls-self-signed`, `--max-body-mb` | as the options |
+| `server.*` | `--name`, `--bind`, `--port`, `--https-port`, `--databases`, `--backups`, `--schedules`, `--scripts-dir` (`scriptsDir`), `--ear-keys` (`earKeys`), `--certs`, `--progressive`, `--progressive-minutes`, `--giop-fragment`, `--admin`, `--logs`, `--tls-cert`, `--tls-key`, `--tls-self-signed`, `--https-tunnel` (`httpsTunnel`), `--max-body-mb` | as the options |
 | `server.additionalDatabases` | further `--databases` (the first one sets `server.databases`) | additional database folders (HOST-01) |
 | `general.maxFiles` | — | files past this number (in name order) are not hosted |
 | `general.maxProConnections` | `--max-clients` | FileMaker Pro clients logged in at once (0: no limit); a change applies at once |

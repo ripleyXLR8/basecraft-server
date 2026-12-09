@@ -483,6 +483,10 @@ fn login(host: &Host, f: &Hosted, s: &mut Session, p: &mut Pop) -> Option<Vec<u8
     let Some((user, account, password)) = creds else {
         return refuse(err::INVALID_LOGIN);
     };
+    let (user, address) = tunnel_user(&user);
+    if let Some(ip) = address {
+        s.peer = std::net::SocketAddr::new(ip, 0).to_string();
+    }
     // Lock-out after repeated failures (NET-04, authentication.md §4.3
     // step 5): a locked account's password is not checked.
     let lk = Lockout::key(&f.name, &account);
@@ -537,6 +541,16 @@ fn login(host: &Host, f: &Hosted, s: &mut Session, p: &mut Pop) -> Option<Vec<u8
             eprintln!("  login to {:?} refused ({})", f.name, e.code());
             refuse(e.code() as u16)
         }
+    }
+}
+
+/// Over the HTTPS tunnel the LOGIN user name is followed by U+E000 (the
+/// character around the host in `OPEN_FILE`) and the client's own IP
+/// address (https-tunnel.md §4): the name, and that address.
+fn tunnel_user(text: &str) -> (String, Option<std::net::IpAddr>) {
+    match text.split_once('\u{E000}') {
+        Some((user, rest)) => (user.to_string(), rest.trim_matches('\u{E000}').parse().ok()),
+        None => (text.to_string(), None),
     }
 }
 
@@ -1294,6 +1308,20 @@ mod tests {
         }
     }
 
+    /// NET-15: over the tunnel the LOGIN user name carries the client's
+    /// address after SCSU `1b 68 80` (protocol captures).
+    #[test]
+    fn tunnel_login_user_name() {
+        let wire: Vec<u8> = [b"Admin".as_slice(), &[0x1b, 0x68, 0x80], b"192.0.2.7"]
+            .concat()
+            .iter()
+            .map(|b| b ^ 0x5a)
+            .collect();
+        let (user, ip) = tunnel_user(&fmp12::text(&wire));
+        assert_eq!(user, "Admin");
+        assert_eq!(ip, "192.0.2.7".parse().ok());
+        assert_eq!(tunnel_user("Admin"), ("Admin".into(), None));
+    }
     #[test]
     fn file_list() {
         let t = setup("list");

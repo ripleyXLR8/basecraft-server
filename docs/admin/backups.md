@@ -91,6 +91,7 @@ basecraft-server --databases DIR --backups DIR [--schedules FILE]
   - `backup`: an on-demand backup of every hosted file, label `Backup`, all runs kept;
   - `run NAME`: runs schedule `NAME` at once, enabled or not;
   - `reload`: reads the schedule file again (it is also read again whenever it changes).
+- Checked with FileMaker Pro 26: a `backup` typed while a client had a record open with uncommitted typing, then committed it, gave a copy that FileMaker Pro opens, with the record as last committed; an every-minute backup schedule kept running while the client edited.
 
 ## 3. Schedule file
 
@@ -142,7 +143,9 @@ Each schedule runs at most once in a minute. If the scheduler missed minutes (a 
 
 ### 3.1 Script schedules
 
-The script runs like Perform Script on Server ([scripts.md](../protocol/scripts.md)): in a session of its own, logged in with the schedule's account, from the file's first layout, with the steps FileMaker Server does not run returning error 3. The records it changes are saved and announced to every client of the file, which refresh as after another user's commit. A record another user has open is not overwritten: nothing is saved and the run fails with error 301. A wrong password or a missing script fails the run.
+The script runs like Perform Script on Server ([scripts.md](../protocol/scripts.md)): in a session of its own, logged in with the schedule's account, from the layout of File Options › "Switch to layout" (else the file's first layout), with the steps FileMaker Server does not run returning error 3. The records it changes are saved and announced to every client of the file, which refresh as after another user's commit. A record another user has open is not overwritten: nothing is saved and the run fails with error 301. A wrong password or a missing script fails the run.
+
+Checked with FileMaker Pro 26: run while the client had the script's record open, the schedule failed with 301 and saved nothing; run again after the commit, it saved its new and edited records and the client's window showed them at once.
 
 Limit: the script engine cannot be stopped mid-script, so a run past its time limit runs to its end; with `abort` its changes are then dropped.
 

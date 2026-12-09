@@ -39,6 +39,7 @@ const SPEC: &[(&str, &str, Kind)] = &[
     ("server", "tlsCert", Kind::Text),
     ("server", "tlsKey", Kind::Text),
     ("server", "tlsSelfSigned", Kind::Bool),
+    ("server", "httpsTunnel", Kind::Bool),
     ("server", "maxBodyMB", Kind::Int(1, 1 << 20)),
     ("general", "cacheSize", Kind::Int(64, 1 << 20)),
     ("general", "maxFiles", Kind::Int(1, 256)),
@@ -71,7 +72,7 @@ fn defaults() -> Json {
             "additionalDatabases": [], "progressive": null, "progressiveMinutes": 5,
             "giopFragment": 0,
             "admin": null,
-            "logs": null, "tlsCert": null, "tlsKey": null, "tlsSelfSigned": false,
+            "logs": null, "tlsCert": null, "tlsKey": null, "tlsSelfSigned": false, "httpsTunnel": false,
             "maxBodyMB": 256,
         },
         "general": {
@@ -82,7 +83,7 @@ fn defaults() -> Json {
         },
         "security": {
             "requireSecureDB": false, "allowIP": [], "denyIP": [], "idleMinutes": 0,
-            "listAllFiles": false, "lockout": 5, "lockoutMinutes": 15,
+            "listAllFiles": false, "lockout": 5, "lockoutMinutes": crate::lockout::MINUTES,
         },
         "dataAPI": {"enabled": true},
         "logging": {"sizeMB": 40, "statsSeconds": 30, "stats": true},

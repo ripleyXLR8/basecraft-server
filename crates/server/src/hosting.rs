@@ -446,7 +446,7 @@ impl Hosted {
             dir: dir.to_path_buf(),
             id,
             open_value: seed() as u32,
-            ident: seed(),
+            ident: identity(name, store.file_value),
             state: Mutex::new(state),
             store: Mutex::new(store),
             db: Mutex::new(None),
@@ -544,9 +544,29 @@ impl Hosted {
     }
 }
 
+/// The `OPEN_FILE` u64 (client-cache.md §4): the same for a file across
+/// restarts, another for another file, since FileMaker Pro names its
+/// cache after it. FNV-1a of the name and the file's `[2]` key 254.
+pub fn identity(name: &str, file_value: u32) -> u64 {
+    name.bytes()
+        .chain(file_value.to_be_bytes())
+        .fold(0xcbf2_9ce4_8422_2325, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// NET-16: the `OPEN_FILE` identity is the same at every start and
+    /// differs between files.
+    #[test]
+    fn identity_is_stable_per_file() {
+        assert_eq!(identity("BCTest.fmp12", 7), identity("BCTest.fmp12", 7));
+        assert_ne!(identity("BCTest.fmp12", 7), identity("BCTest.fmp12", 8));
+        assert_ne!(identity("BCTest.fmp12", 7), identity("Other.fmp12", 7));
+    }
 
     #[test]
     fn host01_t1_to_t6() {

@@ -13,6 +13,8 @@ These pages describe the protocol that FileMaker Pro 26 uses to work with a file
 | [notifications.md](notifications.md) | two clients: record in use, change notifications, resumption after a lost connection |
 | [schema.md](schema.md) | schema edits: uploads, `UPDATE_TABLE`, structure steps of `QUERY`, cache checks, what the host changes itself |
 | [tls.md](tls.md) | TLS on port 5003: when it starts, what the client offers, certificates, fallback to clear |
+| [https-tunnel.md](https-tunnel.md) | the HTTPS tunnel: switching it on, the WebSocket upgrade on port 443, framing of GIOP messages |
+| [client-cache.md](client-cache.md) | the persistent client cache: cold and warm opens, `COMPARE_MOD_COUNTS` for structure and records, file identity |
 | [authentication.md](authentication.md) | how account names and passwords are protected on the wire, recovered by the host and checked against the file, with test vectors |
 | this page | the layers and the session sequence, step by step |
 
@@ -194,7 +196,7 @@ Answered by the live session of December 2026 (details in commands.md and authen
 2. **Status layout in replies.** Answered: the reply is the host buffer from offset 0, with no separate header. For most commands the top of the stack is a u16 FileMaker error code. (confirmed)
 3. **Key encoding.** Answered: per path component, a u8 length and the path integer, then a u8 total length on top. The paths are the ones BaseCraft's reader already uses. (confirmed)
 4. **Callback.** Answered: the client works without it. The host did not open it from behind NAT. (confirmed)
-5. **Unfragmented large replies.** FileMaker Pro 26 accepted container replies of about 1 MB in one message ([containers.md](containers.md)). basecraft-server sends replies whole by default; `--giop-fragment N` splits longer ones as FileMaker Server does (a Reply with flags `03`, then Fragments carrying the request_id), not verified with FileMaker Pro.
+5. **Unfragmented large replies.** FileMaker Pro 26 accepted container replies of about 1 MB in one message ([containers.md](containers.md)). basecraft-server sends replies whole by default; `--giop-fragment N` splits longer ones as FileMaker Server does (a Reply with flags `03`, then Fragments carrying the request_id). FileMaker Pro 26 opened, browsed, edited and committed with `--giop-fragment 1024`.
 6. **Back-channel message codes.** Answered for notifications: codes `0x101`, `0x201`, `0x401`, `2`, `3` inside `Notify` ([notifications.md](notifications.md) §3). `Perform` and `Tickle` replies never carried messages; their codes (alerts, file closing) are still open.
 7. **`Notify` and `Reconnect`.** `Notify` answered: the host calls it on the client's own connection (notifications.md §2.2). `Reconnect` still open: after a lost TCP connection the client resumed by quoting its connection id on a new connection, without `Reconnect` (§5).
 8. **Opcodes of PERFORM_SCRIPT_ON_HOST and SEND_PASSCODE_EMAIL.** Perform Script on Server answered: `0x1E` ([scripts.md](scripts.md)). SEND_PASSCODE_EMAIL still open.
