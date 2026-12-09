@@ -68,7 +68,7 @@ Calculation and summary fields have the type of their result. An empty value is 
 
 ### 3.1 `$metadata` in JSON
 
-`$metadata?$format=json` (or a request whose `Accept` asks for JSON and not XML) answers the same model in the CSDL JSON form of OData 4.01: `$Version` `"4.01"`, `$EntityContainer` `"{db}.{db}"`, and under the namespace `{db}` one member per entity type (`$Kind` `EntityType`, `$Key`, one member per property with `$Type`, `$Nullable` false on the key, navigation properties with `$Kind` `NavigationProperty`, `$Type` and `$Collection`) and the container (`$Kind` `EntityContainer`, one member per entity set with `$Collection`, `$Type` and `$NavigationPropertyBinding`). The FileMaker annotations the public Claris documentation lists for `$metadata` (`FieldID`, `Index`, `Global`…) are not written, in XML or JSON (to verify against FileMaker Server's replies).
+`$metadata?$format=json` (or a request whose `Accept` asks for JSON and not XML) answers the same model in the CSDL JSON form of OData 4.01: `$Version` `"4.01"`, `$EntityContainer` `"{db}.{db}"` (`{db}_Container` when an entity set is named `{db}`, so the type and the container do not share a key; the XML form uses the same name), and under the namespace `{db}` one member per entity type (`$Kind` `EntityType`, `$Key`, one member per property with `$Type`, `$Nullable` false on the key, navigation properties with `$Kind` `NavigationProperty`, `$Type` and `$Collection`) and the container (`$Kind` `EntityContainer`, one member per entity set with `$Collection`, `$Type` and `$NavigationPropertyBinding`). The FileMaker annotations the public Claris documentation lists for `$metadata` (`FieldID`, `Index`, `Global`…) are not written, in XML or JSON (to verify against FileMaker Server's replies).
 
 ### 3.2 Writing containers
 
@@ -164,7 +164,7 @@ From the public Claris documentation ("Modify schema"). The account needs full a
 | `POST FileMaker_Indexes/{table}` | `{"indexName": "State"}` (a field name) | indexing "All" for the field, its index built at once; 200 with `indexName` |
 | `DELETE FileMaker_Indexes/{table}/{field}` | — | indexing "None", and "create indexes as needed" off so a find does not build it again; 204 |
 
-`{table}` is a table name or a table id; `{field}` a field name or a field id. An unknown table gets 404, error 106; an unknown field 400, error 102. The HTTP statuses and bodies FileMaker Server answers are to verify.
+`{table}` is a table name or a table id; `{field}` a field name or a field id. An unknown table gets 404, error 106; an unknown field 400, error 102. A deletion is refused with 409, error 301, while a client holds a lock in the table (a record being edited). The HTTP statuses and bodies FileMaker Server answers are to verify.
 
 A field definition:
 

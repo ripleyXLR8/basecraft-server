@@ -29,6 +29,7 @@ const FIELD_MISSING: u32 = 102;
 const SCRIPT_MISSING: u32 = 104;
 const TABLE_MISSING: u32 = 106;
 const RECORD_DENIED: u32 = 200;
+const RECORD_IN_USE: u32 = 301;
 const BAD_LOGIN: u32 = 212;
 const NO_FILE: u32 = 802;
 const BAD_PARAMETER: u32 = 960;
@@ -329,8 +330,21 @@ fn service(db: &Database, root: &str) -> Reply {
     )
 }
 
+/// The entity container's name: the namespace, unless an entity set
+/// has that name (Contacts.fmp12 with a Contacts occurrence), where JSON
+/// would put both under one key; then `_Container` is added until free.
+fn container_name(db: &Database, ns: &str) -> String {
+    let names: Vec<String> = sets(db).into_iter().map(|s| s.name).collect();
+    let mut c = ns.to_string();
+    while names.contains(&c) {
+        c.push_str("_Container");
+    }
+    c
+}
+
 /// `GET /{db}/$metadata`: the CSDL of every entity set.
 fn metadata(db: &Database, ns: &str) -> Reply {
+    let cname = xml(&container_name(db, ns));
     let ns = xml(ns);
     let mut types = String::new();
     let mut container = String::new();
@@ -382,7 +396,7 @@ fn metadata(db: &Database, ns: &str) -> Reply {
         container.push_str("</EntitySet>");
     }
     let doc = format!(
-        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<edmx:Edmx Version=\"4.0\" xmlns:edmx=\"http://docs.oasis-open.org/odata/ns/edmx\"><edmx:DataServices><Schema Namespace=\"{ns}\" xmlns=\"http://docs.oasis-open.org/odata/ns/edm\">{types}<EntityContainer Name=\"{ns}\">{container}</EntityContainer></Schema></edmx:DataServices></edmx:Edmx>"
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<edmx:Edmx Version=\"4.0\" xmlns:edmx=\"http://docs.oasis-open.org/odata/ns/edmx\"><edmx:DataServices><Schema Namespace=\"{ns}\" xmlns=\"http://docs.oasis-open.org/odata/ns/edm\">{types}<EntityContainer Name=\"{cname}\">{container}</EntityContainer></Schema></edmx:DataServices></edmx:Edmx>"
     );
     body(200, "application/xml; charset=utf-8", doc.into_bytes())
 }
@@ -429,8 +443,9 @@ fn metadata_json(db: &Database, ns: &str) -> Json {
         }
         container.insert(s.name.clone(), set);
     }
-    schema.insert(ns.to_string(), Json::Object(container));
-    json!({"$Version": "4.01", "$EntityContainer": q(ns), ns: Json::Object(schema)})
+    let cname = container_name(db, ns);
+    schema.insert(cname.clone(), Json::Object(container));
+    json!({"$Version": "4.01", "$EntityContainer": q(&cname), ns: Json::Object(schema)})
 }
 
 /// A value as `$filter` compares it.
@@ -1770,7 +1785,7 @@ fn schema(
                 .trim()
                 .to_string();
             let specs = fields_of(&j)?;
-            let t = scripts::edit_schema(hosted, &s.account, &s.password, |ed| {
+            let t = scripts::edit_schema(hosted, &s.account, &s.password, |ed, _| {
                 let (t, _, _) = ed.add_table(&name).map_err(edit_error)?;
                 for f in &specs {
                     ed.add_field(t, f).map_err(edit_error)?;
@@ -1785,7 +1800,7 @@ fn schema(
         ("PATCH", "FileMaker_Tables", [table]) => {
             let j = json_body()?;
             let specs = fields_of(&j)?;
-            let t = scripts::edit_schema(hosted, &s.account, &s.password, |ed| {
+            let t = scripts::edit_schema(hosted, &s.account, &s.password, |ed, _| {
                 let t = table_named(ed, table)?;
                 // ponytail: all or nothing; FileMaker Server adds the
                 // fields that can be added (public Claris documentation).
@@ -1800,17 +1815,23 @@ fn schema(
             )
         }
         ("DELETE", "FileMaker_Tables", [table]) => {
-            let t = scripts::edit_schema(hosted, &s.account, &s.password, |ed| {
+            let t = scripts::edit_schema(hosted, &s.account, &s.password, |ed, busy| {
                 let t = table_named(ed, table)?;
+                if busy(t) {
+                    return Err(RECORD_IN_USE);
+                }
                 ed.delete_table(t).map_err(edit_error)?;
                 Ok((t, Vec::new()))
             })?;
             (body(204, "text/plain", Vec::new()), t)
         }
         ("DELETE", "FileMaker_Tables", [table, field]) => {
-            let t = scripts::edit_schema(hosted, &s.account, &s.password, |ed| {
+            let t = scripts::edit_schema(hosted, &s.account, &s.password, |ed, busy| {
                 let t = table_named(ed, table)?;
                 let f = field_named(ed, t, field)?;
+                if busy(t) {
+                    return Err(RECORD_IN_USE);
+                }
                 ed.delete_field(t, f).map_err(edit_error)?;
                 Ok((t, Vec::new()))
             })?;
@@ -1825,7 +1846,7 @@ fn schema(
                     .ok_or(BAD_PARAMETER)?
                     .to_string(),
             };
-            let t = scripts::edit_schema(hosted, &s.account, &s.password, |ed| {
+            let t = scripts::edit_schema(hosted, &s.account, &s.password, |ed, _| {
                 let t = table_named(ed, table)?;
                 let f = field_named(ed, t, &field)?;
                 let mut spec = ed.field_spec(t, f).map_err(edit_error)?;

@@ -479,8 +479,9 @@ fn b64(b: &[u8]) -> String {
 /// change sets.
 #[test]
 fn odata_leftovers() {
+    let host = fixture("odata-more");
     let h = Http {
-        addr: serve(fixture("odata-more")),
+        addr: serve(Arc::clone(&host)),
     };
 
     // CSDL JSON.
@@ -615,6 +616,29 @@ fn odata_leftovers() {
         None,
     );
     assert_eq!(s, 204);
+    // Not while a client edits a record of the table.
+    let on_disk = ok(fmp12::File::open(
+        host.files[0].dir.join(&host.files[0].name),
+    ));
+    let table = ok(fmp12::schema::tables(&on_disk))
+        .iter()
+        .find(|t| t.name == "Notes")
+        .map_or_else(|| panic!("no Notes"), |t| t.id);
+    let key = vec![
+        fmp12::save::path_elem(table),
+        vec![5],
+        fmp12::save::path_elem(1),
+    ];
+    if let Ok(mut st) = host.files[0].store.lock() {
+        st.locks.insert(key.clone(), (u64::MAX, 9));
+    }
+    for path in ["Notes/Body", "Notes"] {
+        let (s, _) = h.json("DELETE", &format!("{DB}/FileMaker_Tables/{path}"), None);
+        assert_eq!(s, 409, "{path} deleted under a record lock");
+    }
+    if let Ok(mut st) = host.files[0].store.lock() {
+        st.locks.remove(&key);
+    }
     let (s, _) = h.json("DELETE", &format!("{DB}/FileMaker_Tables/Notes/Body"), None);
     assert_eq!(s, 204);
     assert!(h.get("/Notes(1)").get("Body").is_none());
@@ -624,6 +648,18 @@ fn odata_leftovers() {
     assert_eq!(s, 404);
     let (s, _) = h.json("DELETE", &format!("{DB}/FileMaker_Tables/Nope"), None);
     assert_eq!(s, 404);
+
+    // A table named as the file: its type and the container both kept.
+    let (s, j) = h.json(
+        "POST",
+        &format!("{DB}/FileMaker_Tables"),
+        Some(json!({"tableName": "Test", "fields": [{"name": "X", "type": "int"}]})),
+    );
+    assert_eq!(s, 200, "{j}");
+    let j = h.get("/$metadata?$format=json");
+    assert_eq!(j["Test"]["Test"]["$Kind"], "EntityType", "{j}");
+    assert_eq!(j["$EntityContainer"], "Test.Test_Container");
+    assert_eq!(j["Test"]["Test_Container"]["Test"]["$Type"], "Test.Test");
 
     // Containers: base64 in JSON, then binary into the field.
     let (s, j) = h.json(

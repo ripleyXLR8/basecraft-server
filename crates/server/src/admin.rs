@@ -1330,6 +1330,11 @@ fn upload(cfg: &Config, req: &Req) -> Reply {
     if fmp12::File::from_bytes(data.to_vec()).is_err() {
         return bad("uploadFile is not a FileMaker file");
     }
+    // Any folder, any case: else the rescan skips the new file and the
+    // reply names the hosted one.
+    if cfg.host.by_name(&name).is_some() {
+        return conflict("A file of that name is hosted");
+    }
     let to = dir.join(&name);
     let written = std::fs::OpenOptions::new()
         .write(true)

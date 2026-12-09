@@ -727,6 +727,8 @@ fn settings_messages_download_upload() {
     };
     assert_eq!(status("Copy.fmp12"), Some(json!("CLOSED")), "{j}");
     assert_eq!(status("Open.fmp12"), Some(json!("NORMAL")), "{j}");
+    // A hosted name in another case is refused, not taken for the upload.
+    assert!(send(&form("open.fmp12", b"true")).contains(" 409 "));
     let _ = std::fs::remove_dir_all(&t.dir);
     let _ = std::fs::remove_file(t.dir.with_extension("schedules.json"));
 }

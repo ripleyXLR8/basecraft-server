@@ -271,11 +271,13 @@ const NO_PRIVILEGE: u32 = 9;
 /// loaded again; the caller announces the change. 301 while a FileMaker
 /// Pro client holds the schema lock `[8]` (Manage Database open), 9
 /// without full access, 3 when the file cannot be edited or written.
+/// `f` also gets `busy`: true when a client holds a lock in a table
+/// (a record being edited), for `f` to refuse a deletion there with 301.
 pub fn edit_schema<T>(
     hosted: &Hosted,
     account: &str,
     password: &str,
-    f: impl FnOnce(&mut fmp12::schema_edit::Editor) -> Result<(T, Vec<u32>), u32>,
+    f: impl FnOnce(&mut fmp12::schema_edit::Editor, &dyn Fn(u32) -> bool) -> Result<(T, Vec<u32>), u32>,
 ) -> Result<T, u32> {
     let mut shared = hosted.db.lock().map_err(|_| UNAVAILABLE)?;
     let mut st = hosted.store.lock().map_err(|_| UNAVAILABLE)?;
@@ -293,7 +295,12 @@ pub fn edit_schema<T>(
         eprintln!("  schema not edited: {e}");
         UNAVAILABLE
     })?;
-    let (out, tables) = f(&mut ed)?;
+    let locks = &st.locks;
+    let busy = |t: u32| {
+        let top = [fmp12::save::path_elem(t)];
+        locks.keys().any(|k| k.starts_with(&top))
+    };
+    let (out, tables) = f(&mut ed, &busy)?;
     let mut bytes = ed.finish().map_err(|e| {
         eprintln!("  schema not edited: {e}");
         UNAVAILABLE
