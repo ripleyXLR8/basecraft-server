@@ -490,17 +490,39 @@ fn schedules_round_trip_through_the_file() {
         (200, Some("Check copy")),
         "{j}"
     );
+    // A script sequence (HOST-03): FileMaker Server's full paths keep
+    // their file name; the password is never shown.
     assert_eq!(
         call(
             t.addr,
             "POST",
             "/schedules/scriptsequence",
             &tok,
-            Some(json!({}))
+            Some(json!({"name": "Seq", "scriptSequenceType": {"resource": "file:Test.fmp12"}}))
         )
         .0,
-        501
+        400,
+        "neither osScript nor osScript2"
     );
+    let (st, j) = call(
+        t.addr,
+        "POST",
+        "/schedules/scriptsequence",
+        &tok,
+        Some(json!({"name": "Seq", "scriptSequenceType": {
+            "resource": "file:Test.fmp12", "fmScriptName": "Add", "fmScriptAccount": "Admin",
+            "fmScriptPassword": "test123",
+            "osScript": "filelinux:/opt/FileMaker/FileMaker Server/Data/Scripts/pre.sh",
+            "osScriptParam": "-a", "timeout": 3, "autoAbort": true}})),
+    );
+    assert_eq!(st, 200, "{j}");
+    let q = &j["response"]["schedule"]["scriptSequenceType"];
+    assert_eq!(
+        (q["resource"].as_str(), q["osScript"].as_str(), q["osScript2"].as_str()),
+        (Some("Test.fmp12"), Some("pre.sh"), Some(""))
+    );
+    assert!(q["fmScriptPassword"].is_null() && !j.to_string().contains("test123"));
+    assert!(ok(std::fs::read_to_string(&file)).contains("\"pre_script\": \"pre.sh\""));
     assert_eq!(
         call(t.addr, "POST", "/schedules/nope", &tok, Some(json!({}))).0,
         404
@@ -510,7 +532,7 @@ fn schedules_round_trip_through_the_file() {
     assert_eq!(call(t.addr, "DELETE", "/schedules/2", &tok, None).0, 200);
     assert_eq!(call(t.addr, "GET", "/schedules/2", &tok, None).0, 404);
     assert!(!ok(std::fs::read_to_string(&file)).contains("Clean"));
-    assert_eq!(loaded(&t).len(), 6);
+    assert_eq!(loaded(&t).len(), 7);
     let _ = std::fs::remove_dir_all(&t.dir);
     let _ = std::fs::remove_dir_all(&backups);
     let _ = std::fs::remove_file(&file);

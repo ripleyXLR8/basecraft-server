@@ -135,8 +135,9 @@ JSON, given with `--schedules`:
 | `verify.databases` | A verify schedule: the files to check (all hosted files by default), §3.2. |
 | `message.text`, `message.databases` | A message schedule, §3.3. |
 | `system_script.script`, `parameter`, `time_limit_minutes`, `abort` | A system-script schedule, §3.4. |
+| `sequence.pre_script`, `pre_parameter`, `database`, `script`, `parameter`, `account`, `password`, `post_script`, `post_parameter`, `time_limit_minutes`, `abort` | A script sequence, §3.5. |
 
-A schedule has exactly one of `backup`, `script`, `verify`, `message` and `system_script`.
+A schedule has exactly one of `backup`, `script`, `verify`, `message`, `system_script` and `sequence`.
 
 Each schedule runs at most once in a minute. If the scheduler missed minutes (a long task, the computer asleep), each schedule due in them runs once when it wakes; runs missed while the server was stopped are not made up. One task runs at a time.
 
@@ -162,21 +163,36 @@ basecraft-server --databases DIR --schedules FILE --scripts-dir DIR
 
 `script` is a file name in the folder given by `--scripts-dir` (FileMaker Server's `Scripts` folder): no folder part, not starting with a dot. The program runs directly, without a shell, in that folder, with `parameter` split at white space as its arguments, and with the server's user. A run succeeds when the program exits with 0. With `time_limit_minutes` and `abort`, a program still running past the limit is stopped. Without `--scripts-dir` the run fails. Running as another user (FileMaker Server's "Run as user") is not supported.
 
+### 3.5 Script sequences
+
+From the public Claris documentation (the Admin API's `scriptSequenceType`): a program run before, a FileMaker script, a program run after.
+
+```json
+{ "name": "Nightly import", "at": "01:00",
+  "sequence": { "pre_script": "fetch.sh", "pre_parameter": "--today",
+                "database": "Contacts", "script": "Import", "account": "Admin", "password": "…",
+                "post_script": "notify.sh", "time_limit_minutes": 30, "abort": true } }
+```
+
+- `pre_script` and `post_script` are file names of the scripts folder, as in §3.4; at least one of them is required.
+- The parts run in order: the program before, the FileMaker script as in §3.1, the program after. A program that exits with anything but 0, or a script that ends with an error, ends the sequence: what follows does not run, and the run is logged as failed.
+- `time_limit_minutes` and `abort` apply to each part, as in §3.1 and §3.4.
+
 ## 4. Log
 
-Schedule events go to the server's standard error and, with a logs folder, to `Event.log` ([logs.md](logs.md)), with id 0 where FileMaker Server's id is not known:
+Schedule events go to the server's standard error and, with a logs folder, to `Event.log` ([logs.md](logs.md)), with FileMaker Server's ids for a schedule's start (148) and successful end (150), from protocol captures, and id 0 where FileMaker Server's id is not known:
 
 ```
-2026-12-04 00:00:01.250 +0100	Information	0	HOST	Schedule "Daily" running.
+2026-12-04 00:00:01.250 +0100	Information	148	HOST	Schedule "Daily" running.
 2026-12-04 00:00:01.250 +0100	Information	0	HOST	Schedule "Daily": 3 file(s) backed up to D:/Backups/Daily_2026-12-04_0000.
-2026-12-04 00:00:01.250 +0100	Information	0	HOST	Schedule "Daily" completed.
+2026-12-04 00:00:01.250 +0100	Information	150	HOST	Schedule "Daily" completed.
 ```
 
 ## 5. Not done
 
 - Progressive backups copy whole changed files, not the changed blocks (§6).
 - Keep cancelled runs (a cancelled run's folder is removed).
-- Script sequences (a FileMaker script between a pre- and a post-system script); system scripts run as another user; e-mail notifications.
+- System scripts run as another user; e-mail notifications.
 - Messages shown in FileMaker Pro (§3.3).
 - Hard links for container files (they are copied on every run).
 - The `fmsadmin` commands for backups and schedules (ADM-02). The Admin API calls are in [admin-api.md](admin-api.md) §2.6.

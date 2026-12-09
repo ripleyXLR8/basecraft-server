@@ -544,12 +544,6 @@ pub fn handle(cfg: &Config, req: &Req, local: bool) -> Reply {
                 .to_string();
             edit_schedules(cfg, Some(&source), "duplicate", &body)
         }
-        ("POST", ["schedules", "scriptsequence"]) => reply_text(
-            501,
-            UNAVAILABLE,
-            "Script sequence schedules are not supported",
-            json!({}),
-        ),
         ("POST", ["schedules", kind]) => edit_schedules(cfg, None, kind, &body),
         ("PATCH", ["schedules", id]) => edit_schedules(cfg, Some(id), "", &body),
         ("DELETE", ["schedules", id]) => edit_schedules(cfg, Some(id), "delete", &body),
@@ -790,7 +784,7 @@ fn allowed(cfg: &Config, r: &Role, method: &str, rest: &[&str]) -> bool {
         (_, ["databases", ..] | ["clients", ..]) => r.has(Database),
         _ if r.has(Schedule) => matches!(rest, ["schedules", ..]),
         ("POST", ["schedules", "backup"]) => r.has(ScheduleBackup),
-        ("POST", ["schedules", "filemakerscript"]) => r.has(ScheduleScript),
+        ("POST", ["schedules", "filemakerscript" | "scriptsequence"]) => r.has(ScheduleScript),
         ("PATCH" | "DELETE", ["schedules", id]) => match schedule_kind(cfg, id) {
             Some("backup") => r.has(ScheduleBackup),
             Some("script") => r.has(ScheduleScript),
@@ -808,7 +802,7 @@ fn schedule_kind(cfg: &Config, id: &str) -> Option<&'static str> {
     let s = j["schedules"].as_array()?.iter().find(|s| same_id(s, id))?;
     if s["backup"].is_object() {
         Some("backup")
-    } else if s["script"].is_object() {
+    } else if s["script"].is_object() || s["sequence"].is_object() {
         Some("script")
     } else {
         None
@@ -1550,6 +1544,21 @@ fn api_schedule(cfg: &Config, s: &Json) -> Json {
             "autoAbort": x["abort"].as_bool().unwrap_or(false),
         });
     }
+    let q = &s["sequence"];
+    if q.is_object() {
+        o["scriptSequenceType"] = json!({
+            "resource": q["database"],
+            "fmScriptName": q["script"],
+            "fmScriptAccount": q["account"],
+            "fmScriptParam": q["parameter"].as_str().unwrap_or(""),
+            "osScript": q["pre_script"].as_str().unwrap_or(""),
+            "osScriptParam": q["pre_parameter"].as_str().unwrap_or(""),
+            "osScript2": q["post_script"].as_str().unwrap_or(""),
+            "osScriptParam2": q["post_parameter"].as_str().unwrap_or(""),
+            "timeout": q["time_limit_minutes"].as_u64().unwrap_or(0),
+            "autoAbort": q["abort"].as_bool().unwrap_or(false),
+        });
+    }
     let v = &s["verify"];
     if v.is_object() {
         o["verifyType"] = with_resource(json!({}), v);
@@ -1748,6 +1757,42 @@ fn apply(s: &mut Map<String, Json>, b: &Json) -> Result<(), String> {
             o.insert("database".into(), json!(n));
         }
     }
+    let x = &b["scriptSequenceType"];
+    if x.is_object() {
+        if !x["runOSScriptsAsUser"].is_null() {
+            return Err("runOSScriptsAsUser is not supported".into());
+        }
+        merge(
+            s,
+            "sequence",
+            x,
+            &[
+                ("fmScriptName", "script"),
+                ("fmScriptAccount", "account"),
+                ("fmScriptPassword", "password"),
+                ("fmScriptParam", "parameter"),
+                ("osScriptParam", "pre_parameter"),
+                ("osScriptParam2", "post_parameter"),
+                ("timeout", "time_limit_minutes"),
+                ("autoAbort", "abort"),
+            ],
+        );
+        if let Some(Json::Object(o)) = s.get_mut("sequence") {
+            o.remove("databases");
+            if let Some(n) = resource_name(&x["resource"]) {
+                o.insert("database".into(), json!(n));
+            }
+            // A full path in FileMaker Server: the scripts folder's file.
+            for (api, file) in [("osScript", "pre_script"), ("osScript2", "post_script")] {
+                match &x[api] {
+                    Json::Null => {}
+                    v => {
+                        o.insert(file.into(), json!(resource_name(v).unwrap_or_default()));
+                    }
+                }
+            }
+        }
+    }
     let x = &b["verifyType"];
     if x.is_object() {
         merge(s, "verify", x, &[]);
@@ -1781,6 +1826,7 @@ fn kind_key(kind: &str) -> Option<&'static str> {
     Some(match kind {
         "backup" => "backupType",
         "filemakerscript" => "filemakerScriptType",
+        "scriptsequence" => "scriptSequenceType",
         "message" => "messageType",
         "systemscript" => "systemScriptType",
         "verify" => "verifyType",
