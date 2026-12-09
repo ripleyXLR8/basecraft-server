@@ -5,7 +5,7 @@
 //! changes are saved and announced to FileMaker Pro clients as their own
 //! commits are (`scripts::transact`).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -28,6 +28,7 @@ const FIELD_MISSING: u32 = 102;
 const SCRIPT_MISSING: u32 = 104;
 const LAYOUT_MISSING: u32 = 105;
 const RECORD_DENIED: u32 = 200;
+const FIELD_LOCKED: u32 = 201;
 const MOD_ID: u32 = 306;
 const NO_MATCH: u32 = 401;
 const BAD_LOGIN: u32 = 212;
@@ -1252,15 +1253,89 @@ fn related_record(db: &Database, home: u32, r: usize, to: u32, id: &str) -> R<(u
         .ok_or(RECORD_MISSING)
 }
 
-/// A new record of `to` related to record `r`, through a relationship
-/// that allows creating records (FileMaker's last portal row).
-fn new_related(db: &mut Database, home: u32, r: usize, to: u32) -> R<(u32, usize)> {
-    let t = db.table_of(to).ok_or(RECORD_MISSING)?.id;
-    let x = db.new_related_record(home, r, to);
-    denied(db)?;
-    // ponytail: 101 when the relationship does not allow creation, as
-    // for a missing related record; FileMaker Server's code to verify.
-    x.map(|x| (t, x)).ok_or(RECORD_MISSING)
+/// The occurrences from `from` to `to` along the shortest relationship
+/// path, `to` last (the path [`Database::related`] follows).
+fn hops(db: &Database, from: u32, to: u32) -> Option<Vec<u32>> {
+    let mut prev: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut queue = std::collections::VecDeque::from([from]);
+    while let Some(a) = queue.pop_front() {
+        if a == to {
+            break;
+        }
+        for r in &db.relationships {
+            let b = match (r.left == a, r.right == a) {
+                (true, _) => r.right,
+                (_, true) => r.left,
+                _ => continue,
+            };
+            if b != from && !prev.contains_key(&b) {
+                prev.insert(b, a);
+                queue.push_back(b);
+            }
+        }
+    }
+    let mut out = vec![to];
+    let mut cur = to;
+    while cur != from {
+        cur = *prev.get(&cur)?;
+        out.push(cur);
+    }
+    out.pop();
+    out.reverse();
+    Some(out)
+}
+
+/// A new record of `to` related to record `r`, through relationships
+/// that allow creating records (FileMaker's last portal row). Through
+/// more than one relationship, each record on the way is the first
+/// related one, or a new one when there is none (each pushed to `edits`
+/// as new).
+fn new_related(
+    db: &mut Database,
+    home: u32,
+    r: usize,
+    to: u32,
+    edits: &mut Vec<Edit>,
+) -> R<(u32, usize)> {
+    // ponytail: 101 when a relationship does not allow creation, as for
+    // a missing related record; FileMaker Server's code to verify.
+    let path = hops(db, home, to).ok_or(RECORD_MISSING)?;
+    let (mut at, mut x) = (home, r);
+    for (i, &b) in path.iter().enumerate() {
+        let t = db.table_of(b).ok_or(RECORD_MISSING)?.id;
+        let last = i + 1 == path.len();
+        let next = match db.related(at, x, b).first() {
+            Some(&y) if !last => y,
+            _ => {
+                let y = db.new_related_record(at, x, b);
+                denied(db)?;
+                let y = y.ok_or(RECORD_MISSING)?;
+                if !last {
+                    edit_of(edits, t, y, true);
+                }
+                y
+            }
+        };
+        if last {
+            return Ok((t, next));
+        }
+        (at, x) = (b, next);
+    }
+    Err(RECORD_MISSING)
+}
+
+/// "Field cannot be modified" (201) for a field with "Prohibit
+/// modification of value during data entry", unless `prohibitmode` is
+/// `script`.
+fn prohibited(db: &Database, table: u32, field: u32, user_mode: bool) -> R<()> {
+    let locked = db
+        .table(table)
+        .and_then(|t| t.field(field))
+        .is_some_and(|f| f.def.prohibit_modification());
+    if user_mode && locked {
+        return Err(FIELD_LOCKED);
+    }
+    Ok(())
 }
 
 /// One record's changes: (table, index, made by this request, values).
@@ -1293,6 +1368,13 @@ fn write_record(db: &mut Database, sh: &Shape, r: usize, p: &Json, dates: u8) ->
         Some(Json::String(t)) if t.trim() == "{}" => Map::new(),
         Some(_) => return Err(BAD_PARAMETER),
     };
+    // `options.prohibitmode` `user` (the default): fields set to "Prohibit
+    // modification of value during data entry" refuse values, as for a
+    // user; `script`: they take them, as Set Field does.
+    let user_mode = !p
+        .pointer("/options/prohibitmode")
+        .map(text)
+        .is_some_and(|m| m.eq_ignore_ascii_case("script"));
     let mut edits: Vec<Edit> = vec![(sh.table, r, true, Vec::new())];
     let mut delete: Vec<String> = Vec::new();
     let mut refs = Vec::new();
@@ -1317,6 +1399,7 @@ fn write_record(db: &mut Database, sh: &Shape, r: usize, p: &Json, dates: u8) ->
             }
         };
         if to == sh.home && id.is_none() {
+            prohibited(db, sh.table, f, user_mode)?;
             let s = stored(db, sh.table, f, v, dates);
             edits[0].3.push((engine::rep_key(f, rep), s));
         } else {
@@ -1337,11 +1420,12 @@ fn write_record(db: &mut Database, sh: &Shape, r: usize, p: &Json, dates: u8) ->
             match db.related(sh.home, r, to).first() {
                 Some(&x) => (db.table_of(to).ok_or(FIELD_MISSING)?.id, x, false),
                 None => {
-                    let (t, x) = new_related(db, sh.home, r, to)?;
+                    let (t, x) = new_related(db, sh.home, r, to, &mut edits)?;
                     (t, x, true)
                 }
             }
         };
+        prohibited(db, t, f, user_mode)?;
         let s = stored(db, t, f, v, dates);
         edit_of(&mut edits, t, x, new).push((engine::rep_key(f, rep), s));
     }
@@ -1384,7 +1468,7 @@ fn write_record(db: &mut Database, sh: &Shape, r: usize, p: &Json, dates: u8) ->
                             (t, x, false)
                         }
                         None => {
-                            let (t, x) = new_related(db, sh.home, r, portal.to)?;
+                            let (t, x) = new_related(db, sh.home, r, portal.to, &mut edits)?;
                             (t, x, true)
                         }
                     };
@@ -1399,6 +1483,7 @@ fn write_record(db: &mut Database, sh: &Shape, r: usize, p: &Json, dates: u8) ->
                         if db.table_of(to).map(|x| x.id) != Some(t) {
                             return Err(FIELD_MISSING);
                         }
+                        prohibited(db, t, f, user_mode)?;
                         values.push((engine::rep_key(f, rep), stored(db, t, f, v, dates)));
                     }
                     edit_of(&mut edits, t, x, new).extend(values);

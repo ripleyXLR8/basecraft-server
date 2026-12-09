@@ -811,3 +811,125 @@ fn portal_writes_related_fields_dateformats() {
     assert_eq!(items(&j), ["Board"], "{j}");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// [`with_orders`] plus Orders::OrderId (serial), a table Lines (OrderId,
+/// Sku) related by `Orders::OrderId = Lines::OrderId` with creation
+/// allowed on the Lines side, and Contacts::Locked with "Prohibit
+/// modification of value during data entry".
+fn with_lines(file: fmp12::File) -> fmp12::File {
+    use fmp12::schema_edit::RelationshipSpec;
+    let file = with_orders(file);
+    let mut ed = ok(Editor::open(&file));
+    let contacts = ed
+        .table_id("Contacts")
+        .unwrap_or_else(|| panic!("no table"));
+    let mut locked = FieldSpec::new("Locked", DataType::Text);
+    locked.auto_enter.prohibit_modification = true;
+    ok(ed.add_field(contacts, &locked));
+    let orders = ed.table_id("Orders").unwrap_or_else(|| panic!("no Orders"));
+    let mut serial = FieldSpec::new("OrderId", DataType::Number);
+    serial.auto_enter.serial = Some("100".into());
+    let oid = ok(ed.add_field(orders, &serial));
+    let (lines, lto, _) = ok(ed.add_table("Lines"));
+    let lid = ok(ed.add_field(lines, &FieldSpec::new("OrderId", DataType::Number)));
+    ok(ed.add_field(lines, &FieldSpec::new("Sku", DataType::Text)));
+    let oto = ed
+        .occurrence_id("Orders")
+        .unwrap_or_else(|| panic!("no occurrence"));
+    let mut rel = RelationshipSpec::equal(oto, oid, lto, lid);
+    rel.right_options.create = true;
+    ok(ed.add_relationship(&rel));
+    ok(fmp12::File::from_bytes(ok(ed.finish())))
+}
+
+/// API-01 leftovers: related records created through two relationships
+/// (Contacts → Orders → Lines), and `options.prohibitmode`.
+#[test]
+fn two_hop_creation_and_prohibitmode() {
+    let (dir, host) = fixture_with("dataapi-hops", with_lines);
+    let (addr, _config) = serve(host, 1 << 20);
+    let h = Http { addr };
+    let (_, j) = h.json(
+        "POST",
+        &format!("{DB}/sessions"),
+        BASIC_API,
+        Some(json!({})),
+    );
+    let auth = format!(
+        "Bearer {}",
+        j["response"]["token"].as_str().unwrap_or_default()
+    );
+    let total = |layout: &str| {
+        let (_, j) = h.json(
+            "GET",
+            &format!("{DB}/layouts/{layout}/records"),
+            &auth,
+            None,
+        );
+        j["response"]["dataInfo"]["totalRecordCount"].clone()
+    };
+    assert_eq!(total("Orders"), json!(3));
+    assert_eq!(total("Lines"), json!(0));
+    // Alan (record 3) has no order: one is made, then its line.
+    let (_, j) = h.json(
+        "PATCH",
+        &format!("{DB}/layouts/Contacts/records/3"),
+        &auth,
+        Some(json!({"fieldData": {"Lines::Sku": "S-1"}})),
+    );
+    assert_eq!(code(&j), "0", "{j}");
+    assert_eq!(total("Orders"), json!(4));
+    assert_eq!(total("Lines"), json!(1));
+    // Again: the line now related through the two relationships is
+    // edited, nothing is made.
+    let (_, j) = h.json(
+        "PATCH",
+        &format!("{DB}/layouts/Contacts/records/3"),
+        &auth,
+        Some(json!({"fieldData": {"Lines::Sku": "S-2"}})),
+    );
+    assert_eq!(code(&j), "0", "{j}");
+    assert_eq!(total("Orders"), json!(4));
+    assert_eq!(total("Lines"), json!(1));
+    let (_, j) = h.json(
+        "POST",
+        &format!("{DB}/layouts/Lines/_find"),
+        &auth,
+        Some(json!({"query": [{"Sku": "S-2"}]})),
+    );
+    assert_eq!(j["response"]["dataInfo"]["foundCount"], 1, "{j}");
+    // Ada's orders have no OrderId: no line can be related to them (101).
+    let (_, j) = h.json(
+        "PATCH",
+        &format!("{DB}/layouts/Contacts/records/1"),
+        &auth,
+        Some(json!({"fieldData": {"Lines::Sku": "S-3"}})),
+    );
+    assert_eq!(code(&j), "101", "{j}");
+    assert_eq!(total("Lines"), json!(1));
+
+    // Prohibit modification: refused as for a user, taken in script mode.
+    let rec = format!("{DB}/layouts/Contacts/records/2");
+    let (_, j) = h.json(
+        "PATCH",
+        &rec,
+        &auth,
+        Some(json!({"fieldData": {"Locked": "x"}})),
+    );
+    assert_eq!(code(&j), "201", "{j}");
+    let (_, j) = h.json(
+        "PATCH",
+        &rec,
+        &auth,
+        Some(json!({"fieldData": {"Locked": "x"}, "options": {"prohibitmode": "user"}})),
+    );
+    assert_eq!(code(&j), "201", "{j}");
+    let (_, j) = h.json(
+        "PATCH",
+        &rec,
+        &auth,
+        Some(json!({"fieldData": {"Locked": "x"}, "options": {"prohibitmode": "script"}})),
+    );
+    assert_eq!(code(&j), "0", "{j}");
+    let _ = std::fs::remove_dir_all(dir);
+}
