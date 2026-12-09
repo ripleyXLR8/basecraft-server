@@ -175,10 +175,19 @@ fn connection(link: &Link, config: &Config) -> io::Result<()> {
             );
             return send(&mut w, &refuse(413), true);
         }
+        let local = link
+            .socket()
+            .peer_addr()
+            .is_ok_and(|a| a.ip().is_loopback());
         if crate::console::wants(&req.path) {
             discard(&mut r, len)?;
             eprintln!("https {} {}", req.method, dataapi::loggable(&req.path));
-            send(&mut w, &crate::console::page(&req.method, &req.path), false)?;
+            let secure = link.is_tls() || local;
+            send(
+                &mut w,
+                &crate::console::page(&req.method, &req.path, secure),
+                false,
+            )?;
             continue;
         }
         if req.path.starts_with("/fmi/") || req.path.starts_with("/Streaming") {
@@ -192,10 +201,6 @@ fn connection(link: &Link, config: &Config) -> io::Result<()> {
             (&mut r).take(len).read_to_end(&mut body)?;
             eprintln!("https {} {}", req.method, dataapi::loggable(&req.path));
             let reply = if req.path.starts_with("/fmi/admin/") {
-                let local = link
-                    .socket()
-                    .peer_addr()
-                    .is_ok_and(|a| a.ip().is_loopback());
                 crate::admin::handle(
                     config,
                     &dataapi::Req {

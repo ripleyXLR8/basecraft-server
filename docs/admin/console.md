@@ -6,7 +6,7 @@ basecraft-server serves a small administration page at `https://<host>/admin-con
 
 - The page keeps no data of its own. Every figure and every action is a call to the Admin API v2 ([admin-api.md](admin-api.md)) from the same origin, with the server administrator's bearer token.
 - The login sends the administrator's name and password once, as the Admin API's `POST /user/auth` expects. The token is kept in the browser tab's session storage, and "Log out" ends it with `DELETE /user/auth/{token}`. A lapsed token (15 minutes unused) brings the login back.
-- Over plain HTTP the Admin API answers only the same machine, so from another machine the console needs HTTPS.
+- Over plain HTTP the console and the Admin API answer only the same machine: from another machine the page itself is refused (403), so a password is never typed into a clear-text page.
 - The console's files are sent with `Content-Security-Policy: default-src 'self'; frame-ancestors 'none'`, `X-Content-Type-Options: nosniff` and `Cache-Control: no-store`. Names from the server are shown as text, never as markup.
 - The views refresh every 15 seconds and after each action.
 
