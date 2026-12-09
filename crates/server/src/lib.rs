@@ -13,6 +13,7 @@ pub mod fm;
 pub mod hosting;
 pub mod http;
 pub mod notify;
+pub mod odata;
 pub mod perform;
 pub mod schedule;
 pub mod scripts;
