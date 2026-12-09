@@ -44,6 +44,9 @@ Every command that reads or writes a file's contents logs in with the account gi
 | `--renameFiles` | see §2.3 | the first file's folder |
 | `--querySize` | bytes of the record data of every table, of one table (`-tt`), of one field (`-tt -tf`) or of its index (`-qi`) | — |
 | `--sortBySize` | the fields of `-tt` by record data (or index, `-qi`) size, largest first; `-quantity`, `-csv_format` | — |
+| `--removeAdminAccess` | a copy without the accounts whose privilege set has full access, so nobody can change the design any more; prints the accounts removed. Refused when the guest has full access, or when no active account without full access would be left to open the copy. The source is kept | `<name> No Admin.fmp12` |
+| `--resetFileUUID` | a copy with a new random file UUID (version 4); prints it. The UUID seeds each account record's check, so every account record is written again with its check recomputed (and BaseCraft's account check run on the result); passwords, privileges and records are unchanged | `<name> New UUID.fmp12` |
+| `--uploadDatabases` | see §2.4 | — |
 
 Copies of an encrypted file stay encrypted with the same password (new page IVs). Every target is written through a temporary file and renamed; the source is never a target.
 
@@ -57,8 +60,18 @@ Copies of an encrypted file stay encrypted with the same password (new page IVs)
 
 `-rg` is matched as plain text, not as a regular expression: a regular expression engine would be a new dependency.
 
-### 2.4 Not done
+Every command that changes a file (`--enableEncryption`, `--removeEncryption`, `--changeAccountPassword`, `--removeAdminAccess`, `--resetFileUUID`, `--renameFiles`) needs the name and password of one of its full access accounts, given by the user; `--removeAdminAccess` and `--resetFileUUID` write a copy, so the original stays as it was. The default target names of these two are ours.
 
-- `--removeAdminAccess`, `--enableKiosk`, `--resetFileUUID`: not supported by BaseCraft's store yet (the file's UUID also seeds the account records' checks, so it cannot be changed alone).
-- `--uploadDatabases`: would need a FileMaker Pro client side of the hosting protocol.
+### 2.4 Uploading
+
+```
+basecraft-server tool --uploadDatabases localhost admin - -sl Contacts.fmp12 Invoices.fmp12 [-t folder] [-port 443]
+```
+
+`<host> <user> <password>` are the server administrator's (SEC-05), not a file's account. The files (or the `.fmp12` files of a folder) go to the basecraft-server running on this machine through its Admin API's upload (`POST /databases/upload`, [admin-api.md](admin-api.md)), on the loopback address in clear as `fmsadmin` does; `-port` is the server's HTTPS port. The server checks each file and writes it into its database folder, never over an existing file. Only `localhost`, `127.0.0.1` and `::1` are accepted: another host would need TLS with certificate checks, and the project has no root certificate store. Encrypted files are refused by the server.
+
+### 2.5 Not done
+
+- `--enableKiosk`: refused with a message; where a file keeps its kiosk setting was not observed.
+- `--uploadDatabases` to another machine (§2.4).
 - `--saveAsXML`'s `-catalog_list`, `-split_catalogs`, `-plugin_folder`, `-standalone_binaryData`; `--recover`'s `-bypass`; `--enableEncryption`'s `-keep_open_storage` is accepted and open-storage container files are always left where they are (they are not moved into secure storage).

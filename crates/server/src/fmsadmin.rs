@@ -203,15 +203,22 @@ impl Api {
     /// The `response` of a request, or the error's code and text.
     pub fn call(&self, method: &str, path: &str, body: Option<Json>) -> Result<Json, String> {
         let body = body.map(|b| b.to_string()).unwrap_or_default();
+        self.send(method, path, "application/json", body.as_bytes())
+    }
+
+    /// A request with a body of any type (an upload's multipart form).
+    pub fn send(&self, method: &str, path: &str, ctype: &str, body: &[u8]) -> Result<Json, String> {
         let mut s = TcpStream::connect(("127.0.0.1", self.port))
             .map_err(|e| format!("no server on port {}: {e}", self.port))?;
         let _ = s.set_read_timeout(Some(Duration::from_secs(600)));
         let head = format!(
-            "{method} /fmi/admin/api/v2{path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "{method} /fmi/admin/api/v2{path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: {}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             self.auth,
             body.len()
         );
-        s.write_all(head.as_bytes()).map_err(|e| e.to_string())?;
+        s.write_all(head.as_bytes())
+            .and_then(|()| s.write_all(body))
+            .map_err(|e| e.to_string())?;
         let mut r = BufReader::new(s);
         let mut line = String::new();
         r.read_line(&mut line).map_err(|e| e.to_string())?;
