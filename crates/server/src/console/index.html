@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>basecraft-server console</title>
+<link rel="stylesheet" href="/admin-console/console.css">
+</head>
+<body>
+<header>
+  <span class="brand">basecraft<b>server</b></span>
+  <span id="who"></span>
+  <span class="grow"></span>
+  <button id="refresh" type="button" hidden>Refresh</button>
+  <button id="logout" type="button" hidden>Log out</button>
+</header>
+<p id="msg" role="status" aria-live="polite"></p>
+
+<form id="login" class="card narrow" hidden>
+  <h1>Administrator login</h1>
+  <label>Name <input name="user" autocomplete="username" required></label>
+  <label>Password <input name="password" type="password" autocomplete="current-password" required></label>
+  <button type="submit">Log in</button>
+</form>
+
+<div id="app" hidden>
+  <nav>
+    <button type="button" data-tab="dashboard" class="on">Dashboard</button>
+    <button type="button" data-tab="files">Files</button>
+    <button type="button" data-tab="clients">Clients</button>
+    <button type="button" data-tab="schedules">Schedules</button>
+    <button type="button" data-tab="backups">Backups</button>
+    <button type="button" data-tab="settings">Settings</button>
+  </nav>
+  <main>
+    <section id="dashboard"></section>
+    <section id="files" hidden></section>
+    <section id="clients" hidden></section>
+    <section id="schedules" hidden></section>
+    <section id="backups" hidden></section>
+    <section id="settings" hidden></section>
+  </main>
+</div>
+<script src="/admin-console/console.js"></script>
+</body>
+</html>

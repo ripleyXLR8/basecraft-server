@@ -39,6 +39,8 @@ curl -k https://host/fmi/admin/api/v2/databases -H "Authorization: Bearer <token
 curl -k -X PATCH https://host/fmi/admin/api/v2/databases/2 -H "Authorization: Bearer <token>" -H "Content-Type: application/json" -d "{\"status\": \"CLOSED\"}"
 ```
 
+Web admin console ([docs/admin/console.md](docs/admin/console.md)): with `--admin`, `https://host/admin-console` is a page for the server administrator, built on the Admin API: server status, files (open, close, pause, resume), clients (disconnect), schedules and backups (run now, enable, disable, new daily backup), and the settings.
+
 ## Progress
 
 | Measure | Count |

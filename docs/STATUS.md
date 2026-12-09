@@ -75,7 +75,7 @@ Protocol documentation, in our own words: [docs/protocol/](protocol/).
 | ADM-02 `fmsadmin` command line | 3 | ⬜ | ⬜ | — | ⬜ |
 | ADM-03 Log formats | 3 | ✅ capture | ⬜ | — | ⬜ |
 | ADM-04 File tools (FMDeveloperTool) | 3 | ✅ capture | ⬜ | — | ⬜ |
-| ADM-05 Web admin console | 4 | ⬜ | ⬜ | — | ⬜ |
+| ADM-05 Web admin console | 4 | ✅ public doc (Admin API) ([console.md](admin/console.md)) | ✅ `/admin-console` on the HTTPS port, built into the binary, every action through the Admin API v2: login and logout, dashboard (status, files, clients, schedules), file open, close, pause, resume, client disconnect, schedules (run, enable, disable), backup schedules (run, new daily one), settings read only and the Data API switch. Not yet: file removal, schedule editing, script schedule creation from the page | 2 | ⬜ |
 
 ## Security
 

@@ -3,7 +3,8 @@
 //! uploaded file in `UPLOAD_BINARY`: the list of database folders, the
 //! upload folders of a file, and the upload itself. The FileMaker Data API
 //! (`/fmi/data/…`, dataapi.rs) and the container URLs it hands out
-//! (`/Streaming_SSL/…`) are served here too. Request bodies above
+//! (`/Streaming_SSL/…`) are served here too, and so is the web admin
+//! console (`/admin-console`, console.rs). Request bodies above
 //! `Config::max_body` are refused with 413.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -173,6 +174,12 @@ fn connection(link: &Link, config: &Config) -> io::Result<()> {
                 dataapi::loggable(&req.path)
             );
             return send(&mut w, &refuse(413), true);
+        }
+        if crate::console::wants(&req.path) {
+            discard(&mut r, len)?;
+            eprintln!("https {} {}", req.method, dataapi::loggable(&req.path));
+            send(&mut w, &crate::console::page(&req.method, &req.path), false)?;
+            continue;
         }
         if req.path.starts_with("/fmi/") || req.path.starts_with("/Streaming") {
             if req
