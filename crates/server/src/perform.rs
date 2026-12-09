@@ -11,6 +11,7 @@ use fmp12::write::{Entry, Item};
 
 use crate::auth;
 use crate::hosting::{FileState, Host, Hosted};
+use crate::lockout::{self, Lockout};
 use crate::notify::{self, Outbox};
 use crate::stack::{self, Header, Key, Pop, Push, show};
 use crate::store::{self, Change, Found, Upload};
@@ -321,15 +322,32 @@ fn file_list(host: &Host, s: &Session, server: &str, p: &mut Pop) -> Vec<u8> {
         return refuse(err::NEEDS_CREDENTIALS);
     };
     let mut bad_password = false;
+    let mut locked = false;
     for f in host.files.iter().filter(|f| f.state() != FileState::Closed) {
         let Ok(st) = f.store.lock() else { continue };
+        // The same lock-out as LOGIN (NET-04): the file list is a door too.
+        let lk = Lockout::key(&f.name, &account);
+        if host.lockout.locked(&lk) {
+            locked = true;
+            continue;
+        }
         match sign_in(&st.security, &account, &password) {
-            Ok(sess) if has_fmapp(&st, &sess) => listed.push((f, st.value(&[vec![2]], 24))),
+            Ok(sess) => {
+                host.lockout.succeeded(&lk);
+                if has_fmapp(&st, &sess) {
+                    listed.push((f, st.value(&[vec![2]], 24)));
+                }
+            }
             Err(LoginError::Invalid) if st.security.account_named(&account).is_some() => {
-                bad_password = true
+                bad_password = true;
+                host.lockout.failed(&lk);
             }
             _ => {}
         }
+    }
+    if listed.is_empty() && locked && !bad_password {
+        eprintln!("  file list: account locked out");
+        return refuse(lockout::LOCKED);
     }
     eprintln!("  file list: {} file(s) for this account", listed.len());
     if listed.is_empty() {
@@ -451,10 +469,25 @@ fn login(host: &Host, f: &Hosted, s: &mut Session, p: &mut Pop) -> Option<Vec<u8
     let Some((user, account, password)) = creds else {
         return refuse(err::INVALID_LOGIN);
     };
-    // ponytail: no lock-out after repeated failures (authentication.md §4.3 step 5).
+    // Lock-out after repeated failures (NET-04, authentication.md §4.3
+    // step 5): a locked account's password is not checked.
+    let lk = Lockout::key(&f.name, &account);
+    if host.lockout.locked(&lk) {
+        eprintln!("  login to {:?} refused: account locked out", f.name);
+        return refuse(lockout::LOCKED);
+    }
     let result =
         sign_in(&st.security, &account, &password).map(|sess| (has_fmapp(&st, &sess), sess));
     drop(st);
+    match &result {
+        Err(LoginError::Invalid) => {
+            if host.lockout.failed(&lk) {
+                eprintln!("  login to {:?}: account locked out", f.name);
+            }
+        }
+        Ok(_) => host.lockout.succeeded(&lk),
+        Err(_) => {}
+    }
     let open = s.open.entry(f.id).or_default();
     match result {
         Ok((true, sess)) => {

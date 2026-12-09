@@ -164,6 +164,11 @@ fn open_login(c: &mut Client, user: &str) -> u32 {
 /// OPEN_FILE then LOGIN as `account` (password test123); the file id and
 /// the LOGIN reply.
 fn open_as(c: &mut Client, user: &str, account: &str) -> (u32, Vec<u8>) {
+    open_as_pw(c, user, account, "test123")
+}
+
+/// [`open_as`] with `password`.
+fn open_as_pw(c: &mut Client, user: &str, account: &str, password: &str) -> (u32, Vec<u8>) {
     // Open: the file id and the LOGIN value.
     let mut st = Push::default();
     st.raw(&[0; 12]).text("Test.fmp12").text("127.0.0.1").u16(8);
@@ -199,7 +204,7 @@ fn open_as(c: &mut Client, user: &str, account: &str) -> (u32, Vec<u8>) {
     let key = auth::login_key(open_value, fv, &c.salt);
     let mut st = Push::default();
     st.raw(&c.protect("", &key))
-        .raw(&c.protect("test123", &key))
+        .raw(&c.protect(password, &key))
         .raw(&c.protect(account, &key));
     for t in ["10.0", "printer", "English", "fmnet:/127.0.0.1/Test", user] {
         st.text(t);
@@ -798,5 +803,155 @@ fn admin_api_disconnects_clients() {
     assert_eq!(st, 200);
     open_login(&mut c, "carol");
     let _ = std::fs::remove_file(&acct);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// NET-04: repeated wrong passwords lock the account out of the file
+/// (214) whatever the password, until the window has passed; other
+/// accounts are not affected.
+#[test]
+fn login_lockout() {
+    let (dir, _) = common::build("net04-lockout");
+    let mut host = ok(Host::open_dir(&dir, basecraft_server::random_u64));
+    host.lockout = basecraft_server::lockout::Lockout::new(3, Duration::from_millis(600));
+    let l = ok(TcpListener::bind("127.0.0.1:0"));
+    let addr = ok(l.local_addr());
+    let config = Arc::new(Config::new("test-host".into(), Arc::new(host)));
+    std::thread::spawn(move || serve(l, config));
+
+    let mut c = Client::connect(addr);
+    for _ in 0..3 {
+        assert_eq!(error(&open_as_pw(&mut c, "a", "Admin", "wrong").1), 212);
+    }
+    // Locked: even the right password is refused.
+    assert_eq!(error(&open_as_pw(&mut c, "a", "Admin", "test123").1), 214);
+    assert_eq!(error(&open_as_pw(&mut c, "a", "admin", "test123").1), 214);
+    // Another account logs in.
+    assert_eq!(open_as(&mut c, "b", "user").1[..3], [0, 9, 1]);
+    std::thread::sleep(Duration::from_millis(700));
+    open_login(&mut c, "a");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The test file, encrypted with `password` (SEC-04).
+fn encrypt(path: &std::path::Path, password: &str) {
+    let mut f = ok(fmp12::File::open(path));
+    f.set_encryption(Some(ok(fmp12::new_encryption(
+        password,
+        "the usual",
+        "id-1",
+    ))));
+    let bytes = ok(f.to_disk(f.bytes().to_vec()));
+    ok(std::fs::write(path, bytes));
+}
+
+/// SEC-04: an encrypted file stays closed until an administrator opens
+/// it with its encryption password (wrong ones refused); a saved
+/// password opens it again after a close, and at the next start;
+/// FileMaker Pro clients then log in as to any file.
+#[test]
+fn encrypted_file_hosted() {
+    let (dir, _) = common::build("sec04-ear");
+    let path = dir.join("Test.fmp12");
+    encrypt(&path, "Ear pass 1");
+    let keys = dir.with_extension("keys.json");
+    let _ = std::fs::remove_file(&keys);
+    let host = ok(Host::open_dir_keys(
+        &dir,
+        basecraft_server::random_u64,
+        Some(&keys),
+    ));
+    assert_eq!(host.files.len(), 1);
+    assert!(host.files[0].needs_key());
+    let acct = dir.with_extension("admin.json");
+    ok(basecraft_server::admin::Account::save(
+        &acct,
+        "admin",
+        "correct horse",
+        1000,
+    ));
+    let mut config = Config::new("test-host".into(), Arc::new(host));
+    config.admin = Some(ok(basecraft_server::admin::Account::load(&acct)));
+    let config = Arc::new(config);
+    let l = ok(TcpListener::bind("127.0.0.1:0"));
+    let web = ok(TcpListener::bind("127.0.0.1:0"));
+    let (addr, http) = (ok(l.local_addr()), ok(web.local_addr()));
+    let (cert, _) = ok(basecraft_server::tls::self_signed(vec!["localhost".into()]));
+    let c2 = config.clone();
+    std::thread::spawn(move || serve(l, c2));
+    std::thread::spawn(move || basecraft_server::http::serve(web, Arc::new(cert), config));
+    let (_, j) = admin_call(
+        http,
+        "POST",
+        "/user/auth",
+        "Basic YWRtaW46Y29ycmVjdCBob3JzZQ==",
+        "",
+    );
+    let tok = format!(
+        "Bearer {}",
+        j["response"]["token"].as_str().unwrap_or_default()
+    );
+
+    let (_, j) = admin_call(http, "GET", "/databases", &tok, "");
+    let db = &j["response"]["databases"][0];
+    assert_eq!(db["isEncrypted"], true);
+    assert_eq!(db["status"], "CLOSED");
+    assert_eq!(db["decryptHint"], "the usual");
+    assert_eq!(db["hasSavedDecryptKey"], false);
+    let id = db["id"].as_str().unwrap_or_default().to_string();
+    let url = format!("/databases/{id}");
+    // Closed: FileMaker Pro cannot open it.
+    let mut c = Client::connect(addr);
+    let mut st = Push::default();
+    st.raw(&[0; 12]).text("Test.fmp12").text("127.0.0.1").u16(8);
+    assert_eq!(error(&c.perform(0x4E, 0, &st.done())), 802);
+    // No key, a wrong key: refused.
+    assert_eq!(
+        admin_call(http, "PATCH", &url, &tok, r#"{"status": "OPENED"}"#).0,
+        400
+    );
+    let wrong = r#"{"status": "OPENED", "key": "Ear pass 2"}"#;
+    assert_eq!(admin_call(http, "PATCH", &url, &tok, wrong).0, 400);
+    let right = r#"{"status": "OPENED", "key": "Ear pass 1", "saveKey": true}"#;
+    let (st, j) = admin_call(http, "PATCH", &url, &tok, right);
+    assert_eq!(st, 200, "{j}");
+    let text = ok(std::fs::read_to_string(&keys));
+    assert!(text.contains("Ear pass 1"));
+    open_login(&mut c, "alice");
+    // Closed and opened again without the key: the saved one is used.
+    let closed = r#"{"status": "CLOSED"}"#;
+    assert_eq!(admin_call(http, "PATCH", &url, &tok, closed).0, 200);
+    assert_eq!(
+        admin_call(http, "PATCH", &url, &tok, r#"{"status": "OPENED"}"#).0,
+        200
+    );
+    let (_, j) = admin_call(http, "GET", "/databases", &tok, "");
+    assert_eq!(j["response"]["databases"][0]["hasSavedDecryptKey"], true);
+    // The next start opens it with the saved key.
+    let again = ok(Host::open_dir_keys(
+        &dir,
+        basecraft_server::random_u64,
+        Some(&keys),
+    ));
+    assert!(!again.files[0].needs_key());
+    assert_eq!(
+        again.files[0].state(),
+        basecraft_server::hosting::FileState::Open
+    );
+    // Key cleared, closed: it needs the key again.
+    let clear = r#"{"status": "OPENED", "key": "Ear pass 1", "saveKey": false}"#;
+    assert_eq!(admin_call(http, "PATCH", &url, &tok, closed).0, 200);
+    assert_eq!(admin_call(http, "PATCH", &url, &tok, clear).0, 200);
+    assert!(!ok(std::fs::read_to_string(&keys)).contains("Ear pass 1"));
+    assert_eq!(admin_call(http, "PATCH", &url, &tok, closed).0, 200);
+    assert_eq!(
+        admin_call(http, "PATCH", &url, &tok, r#"{"status": "OPENED"}"#).0,
+        400
+    );
+    // Still encrypted on disk.
+    assert!(fmp12::ear::is_encrypted(&ok(std::fs::read(&path))));
+    for f in [acct, keys] {
+        let _ = std::fs::remove_file(f);
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -1,8 +1,10 @@
 //! The FileMaker Admin API v2 (API-03, docs/admin/admin-api.md) on the
 //! HTTPS port: `/fmi/admin/api/v2/…`, from the public Claris
-//! documentation. One server administrator (SEC-05) whose name and
-//! password hash are in a file made by `basecraft-server admin-password`;
-//! a Basic login gets a bearer token that lapses after 15 minutes unused.
+//! documentation. The root administrator and administrator roles
+//! (SEC-05), whose names and password hashes are in a file made by
+//! `basecraft-server admin-password`; a Basic login gets a bearer token
+//! that lapses after 15 minutes unused. Repeated failed logins lock a
+//! name out (`lockout`).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -26,12 +28,80 @@ const BAD_LOGIN: u32 = 212;
 const NO_FILE: u32 = 802;
 const BAD_TOKEN: u32 = 952;
 const BAD_PARAMETER: u32 = 960;
+const NO_PRIVILEGE: u32 = 9;
 
-/// The server administrator: a name and a password hash, never the
-/// password.
+/// The server administrators (SEC-05): the root administrator and the
+/// administrator roles, each a name and a password hash, never a
+/// password, kept in the file of `--admin`.
 pub struct Account {
-    pub user: String,
+    path: PathBuf,
+    admins: Mutex<Admins>,
+}
+
+#[derive(Clone)]
+struct Admins {
+    user: String,
     hash: String,
+    roles: Vec<Role>,
+}
+
+/// An administrator role (public Claris documentation, Admin API
+/// `/server/adminrole`): its own name and password, a home folder and
+/// privileges.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Role {
+    pub id: u64,
+    pub name: String,
+    hash: String,
+    /// Databases outside this folder are not shown to the role (empty:
+    /// all).
+    pub home: String,
+    pub privileges: Vec<Privilege>,
+    pub group: String,
+}
+
+/// A role's privileges; the API's `*_pri` flags and the names its role
+/// list shows (`SCHEDULE_BACKUP` is documented, the others to verify).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Privilege {
+    Database,
+    Schedule,
+    ScheduleBackup,
+    ScheduleVerify,
+    ScheduleScript,
+    Log,
+}
+
+const PRIVILEGES: [(Privilege, &str, &str); 6] = [
+    (Privilege::Database, "db_pri", "DATABASE"),
+    (Privilege::Schedule, "sched_pri", "SCHEDULE"),
+    (
+        Privilege::ScheduleBackup,
+        "sched_backup_pri",
+        "SCHEDULE_BACKUP",
+    ),
+    (
+        Privilege::ScheduleVerify,
+        "sched_verify_pri",
+        "SCHEDULE_VERIFY",
+    ),
+    (
+        Privilege::ScheduleScript,
+        "sched_script_pri",
+        "SCHEDULE_SCRIPT",
+    ),
+    (Privilege::Log, "log_pri", "LOG"),
+];
+
+/// Who a token or a login stands for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Who {
+    Root,
+    Role(u64),
+}
+
+fn guard<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn hex(b: &[u8]) -> String {
@@ -55,6 +125,10 @@ pub fn hash_password(password: &str, rounds: u32) -> Result<String, String> {
     Ok(format!("pbkdf2-sha256${rounds}${salt}${}", hex(&h)))
 }
 
+fn rounds_of(stored: &str) -> Option<u32> {
+    stored.split('$').nth(1)?.parse().ok()
+}
+
 fn verify(stored: &str, password: &str) -> bool {
     let mut p = stored.split('$');
     let (Some("pbkdf2-sha256"), Some(rounds), Some(salt), Some(want)) =
@@ -71,42 +145,156 @@ fn verify(stored: &str, password: &str) -> bool {
     want.len() == got.len() && want.iter().zip(got).fold(0, |d, (a, b)| d | (a ^ b)) == 0
 }
 
+fn is_hash(h: &str) -> bool {
+    h.starts_with("pbkdf2-sha256$")
+}
+
+impl Role {
+    fn from_json(j: &Json) -> Option<Role> {
+        let names: Vec<&str> = j["privileges"]
+            .as_array()
+            .map(|a| a.iter().filter_map(Json::as_str).collect())
+            .unwrap_or_default();
+        Some(Role {
+            id: j["id"].as_u64()?,
+            name: j["name"].as_str().filter(|n| !n.is_empty())?.to_string(),
+            hash: j["password"].as_str().filter(|h| is_hash(h))?.to_string(),
+            home: j["homeFolder"].as_str().unwrap_or_default().to_string(),
+            privileges: PRIVILEGES
+                .iter()
+                .filter(|(_, _, n)| names.contains(n))
+                .map(|p| p.0)
+                .collect(),
+            group: j["xauthGroup"].as_str().unwrap_or_default().to_string(),
+        })
+    }
+
+    /// As the API shows it: never the password.
+    pub fn to_api(&self) -> Json {
+        let privs: Vec<&str> = PRIVILEGES
+            .iter()
+            .filter(|p| self.privileges.contains(&p.0))
+            .map(|p| p.2)
+            .collect();
+        json!({"id": self.id, "name": self.name, "homeFolder": self.home,
+               "privileges": privs, "xauthGroup": self.group})
+    }
+
+    fn to_file(&self) -> Json {
+        let mut j = self.to_api();
+        j["password"] = json!(self.hash);
+        j
+    }
+
+    pub fn has(&self, p: Privilege) -> bool {
+        self.privileges.contains(&p)
+    }
+}
+
+impl Admins {
+    fn to_json(&self) -> Json {
+        json!({"user": self.user, "password": self.hash,
+               "roles": self.roles.iter().map(Role::to_file).collect::<Vec<_>>()})
+    }
+}
+
+fn write_atomic(path: &Path, j: &Json) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(j).map_err(|e| e.to_string())? + "\n";
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, text)
+        .and_then(|()| std::fs::rename(&tmp, path))
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
 impl Account {
-    /// Reads the administrator file: `{"user": …, "password": <hash>}`.
+    /// Reads the administrator file: `{"user": …, "password": <hash>,
+    /// "roles": [...]}`.
     pub fn load(path: &Path) -> Result<Account, String> {
         let t = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let j: Json = serde_json::from_str(&t).map_err(|e| format!("{}: {e}", path.display()))?;
-        match (j["user"].as_str(), j["password"].as_str()) {
-            (Some(u), Some(h)) if !u.is_empty() && h.starts_with("pbkdf2-sha256$") => Ok(Account {
-                user: u.to_string(),
-                hash: h.to_string(),
+        let roles: Option<Vec<Role>> = j["roles"].as_array().map_or(Some(Vec::new()), |a| {
+            a.iter().map(Role::from_json).collect()
+        });
+        match (j["user"].as_str(), j["password"].as_str(), roles) {
+            (Some(u), Some(h), Some(roles)) if !u.is_empty() && is_hash(h) => Ok(Account {
+                path: path.to_path_buf(),
+                admins: Mutex::new(Admins {
+                    user: u.to_string(),
+                    hash: h.to_string(),
+                    roles,
+                }),
             }),
             _ => Err(format!(
-                "{}: needs \"user\" and a \"password\" hash made by `basecraft-server admin-password`",
+                "{}: needs \"user\" and a \"password\" hash made by `basecraft-server admin-password`; each role an id, a name and a password hash",
                 path.display()
             )),
         }
     }
 
-    /// Writes the administrator file for `user` and `password`.
+    /// Writes the root administrator of the file for `user` and
+    /// `password`; the roles already in the file stay.
     pub fn save(path: &Path, user: &str, password: &str, rounds: u32) -> Result<(), String> {
-        let j = json!({"user": user, "password": hash_password(password, rounds)?});
-        let text = serde_json::to_string_pretty(&j).map_err(|e| e.to_string())?;
-        std::fs::write(path, text + "\n").map_err(|e| format!("{}: {e}", path.display()))
+        let mut j = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|t| serde_json::from_str::<Json>(&t).ok())
+            .filter(Json::is_object)
+            .unwrap_or_else(|| json!({}));
+        j["user"] = json!(user);
+        j["password"] = json!(hash_password(password, rounds)?);
+        write_atomic(path, &j)
     }
 
-    pub fn check(&self, user: &str, password: &str) -> bool {
-        // The hash is computed whatever the name, so that a wrong name
-        // takes as long as a wrong password.
-        let ok = verify(&self.hash, password);
-        ok && user == self.user
+    fn admins(&self) -> Admins {
+        guard(&self.admins).clone()
+    }
+
+    /// The root administrator's name.
+    pub fn user(&self) -> String {
+        self.admins().user
+    }
+
+    pub fn roles(&self) -> Vec<Role> {
+        self.admins().roles
+    }
+
+    pub fn role(&self, id: u64) -> Option<Role> {
+        self.admins().roles.into_iter().find(|r| r.id == id)
+    }
+
+    /// Who `user` and `password` sign in as, if anyone.
+    pub fn check(&self, user: &str, password: &str) -> Option<Who> {
+        let a = self.admins();
+        // The root hash is computed whatever the name, so that a wrong
+        // name takes as long as a wrong password.
+        let root = verify(&a.hash, password);
+        if root && user == a.user {
+            return Some(Who::Root);
+        }
+        let r = a.roles.iter().find(|r| r.name == user)?;
+        verify(&r.hash, password).then_some(Who::Role(r.id))
+    }
+
+    /// Applies `edit` and writes the file; nothing changes if it fails.
+    fn edit(&self, edit: impl FnOnce(&mut Admins) -> Result<(), String>) -> Result<(), String> {
+        let mut g = guard(&self.admins);
+        let mut a = g.clone();
+        edit(&mut a)?;
+        write_atomic(&self.path, &a.to_json())?;
+        *g = a;
+        Ok(())
+    }
+
+    fn rounds(&self) -> u32 {
+        rounds_of(&guard(&self.admins).hash).unwrap_or(ROUNDS)
     }
 }
 
 /// Admin API sessions and the settings the API changes.
 pub struct State {
-    /// Token → last use.
-    sessions: Mutex<HashMap<String, Instant>>,
+    /// Token → last use and who.
+    sessions: Mutex<HashMap<String, (Instant, Who)>>,
+    /// Failed logins, by administrator name (SEC-05).
+    pub lockout: crate::lockout::Lockout,
     /// A token unused this long lapses (public Claris documentation).
     pub idle: Duration,
     /// `PATCH /server/status` STOPPED: every file closed.
@@ -123,6 +311,7 @@ impl Default for State {
     fn default() -> Self {
         State {
             sessions: Mutex::default(),
+            lockout: crate::lockout::Lockout::default(),
             idle: dataapi::IDLE,
             stopped: AtomicBool::new(false),
             data_api_off: AtomicBool::new(false),
@@ -145,6 +334,8 @@ fn text(code: u32) -> &'static str {
         NO_FILE => "Database not found",
         BAD_TOKEN => "Invalid token",
         BAD_PARAMETER => "Parameter is invalid",
+        NO_PRIVILEGE => "Insufficient privileges",
+        214 => "Too many login attempts",
         _ => "Unknown error",
     }
 }
@@ -204,12 +395,14 @@ pub fn handle(cfg: &Config, req: &Req, local: bool) -> Reply {
         ("DELETE", ["user", "auth", token]) => return logout(cfg, token),
         _ => {}
     }
-    if let Err(r) = session(cfg, req) {
-        return r;
-    }
-    let body = if req.method == "GET" || req.method == "DELETE" {
+    let who = match session(cfg, req) {
+        Ok(w) => w,
+        Err(r) => return r,
+    };
+    let empty = req.body.iter().all(u8::is_ascii_whitespace);
+    let body = if req.method == "GET" || (req.method == "DELETE" && empty) {
         dataapi::query_params(query)
-    } else if req.body.iter().all(u8::is_ascii_whitespace) {
+    } else if empty {
         json!({})
     } else {
         match serde_json::from_slice::<Json>(req.body) {
@@ -217,6 +410,24 @@ pub fn handle(cfg: &Config, req: &Req, local: bool) -> Reply {
             _ => return bad("The body is not a JSON object"),
         }
     };
+    let role = match who {
+        Who::Root => None,
+        Who::Role(id) => match cfg.admin.as_ref().and_then(|a| a.role(id)) {
+            Some(r) => Some(r),
+            // Deleted since the login.
+            None => return reply(401, BAD_TOKEN, json!({})),
+        },
+    };
+    if let Some(r) = &role
+        && !allowed(cfg, r, req.method, rest)
+    {
+        eprintln!(
+            "admin api: role {:?} refused {} {}",
+            r.name, req.method, path
+        );
+        return reply(403, NO_PRIVILEGE, json!({}));
+    }
+    let role = role.as_ref();
     match (req.method, rest) {
         ("GET", ["server", "metadata"]) => ok(json!({
             "serverName": cfg.server_name,
@@ -249,18 +460,20 @@ pub fn handle(cfg: &Config, req: &Req, local: bool) -> Reply {
             }
             None => bad("enabled must be true or false"),
         },
-        ("GET", ["databases"]) => databases(cfg),
+        ("GET", ["databases"]) => databases(cfg, role),
         ("PATCH", ["databases"]) => {
             let mut out = Vec::new();
-            for f in cfg.host.files.iter().filter(|f| !removed(f)) {
+            for f in cfg.host.files.iter().filter(|f| visible(cfg, role, f)) {
                 match act(cfg, f, &body) {
                     Ok(()) | Err((409, _)) => out.push(short_db(f)),
+                    // An encrypted file without its password stays closed.
+                    Err(_) if f.ear.is_some() => out.push(short_db(f)),
                     Err((_, m)) => return bad(m),
                 }
             }
             ok(json!({"databases": out}))
         }
-        ("PATCH", ["databases", id]) => match file(cfg, id) {
+        ("PATCH", ["databases", id]) => match file(cfg, role, id) {
             Some(f) => match act(cfg, f, &body) {
                 Ok(()) => ok(json!({"database": short_db(f)})),
                 Err((409, m)) => conflict(m),
@@ -268,7 +481,7 @@ pub fn handle(cfg: &Config, req: &Req, local: bool) -> Reply {
             },
             None => reply(404, NO_FILE, json!({})),
         },
-        ("DELETE", ["databases", id]) => match file(cfg, id) {
+        ("DELETE", ["databases", id]) => match file(cfg, role, id) {
             Some(f) => remove(cfg, f),
             None => reply(404, NO_FILE, json!({})),
         },
@@ -295,6 +508,14 @@ pub fn handle(cfg: &Config, req: &Req, local: bool) -> Reply {
             "Messages to FileMaker Pro clients are not supported",
             json!({}),
         ),
+        ("GET", ["server", "adminrole"]) => roles_reply(cfg),
+        ("POST", ["server", "adminrole"]) => edit_role(cfg, None, &body),
+        ("PATCH", ["server", "adminrole"]) => match body["id"].as_u64() {
+            Some(id) => edit_role(cfg, Some(id), &body),
+            None => bad("id is missing"),
+        },
+        ("DELETE", ["server", "adminrole"]) => delete_roles(cfg, &body),
+        ("POST", ["server", "rootadmin"]) => root_admin(cfg, &body),
         ("GET", ["schedules"]) => schedules(cfg, None),
         ("GET", ["schedules", id]) => schedules(cfg, Some(id)),
         ("POST", ["schedules", kind @ ("backup" | "filemakerscript")]) => {
@@ -316,23 +537,28 @@ fn login(cfg: &Config, req: &Req) -> Reply {
     let Some((user, password)) = dataapi::basic(req) else {
         return reply(401, BAD_LOGIN, json!({}));
     };
-    // ponytail: no lock-out after repeated failures; the hash's rounds
-    // are the only brake on guessing.
-    if !cfg
-        .admin
-        .as_ref()
-        .is_some_and(|a| a.check(&user, &password))
-    {
+    // Repeated failures lock the name out (SEC-05); a locked name's
+    // password is not checked.
+    let lk = crate::lockout::Lockout::key("admin api", &user);
+    if cfg.admin_api.lockout.locked(&lk) {
+        eprintln!("admin api: login refused: {user:?} locked out");
+        return reply(401, crate::lockout::LOCKED.into(), json!({}));
+    }
+    let Some(who) = cfg.admin.as_ref().and_then(|a| a.check(&user, &password)) else {
+        if cfg.admin_api.lockout.failed(&lk) {
+            eprintln!("admin api: {user:?} locked out after repeated failures");
+        }
         eprintln!("admin api: login refused");
         return reply(401, BAD_LOGIN, json!({}));
-    }
+    };
+    cfg.admin_api.lockout.succeeded(&lk);
     let Ok(token) = dataapi::random_token() else {
         return reply(500, UNAVAILABLE, json!({}));
     };
     if let Ok(mut s) = cfg.admin_api.sessions.lock() {
         let idle = cfg.admin_api.idle;
-        s.retain(|_, t| t.elapsed() < idle);
-        s.insert(token.clone(), Instant::now());
+        s.retain(|_, t| t.0.elapsed() < idle);
+        s.insert(token.clone(), (Instant::now(), who));
     }
     eprintln!("admin api: token {} for {user}", dataapi::short(&token));
     ok(json!({"token": token}))
@@ -345,7 +571,7 @@ fn logout(cfg: &Config, token: &str) -> Reply {
         .lock()
         .ok()
         .and_then(|mut s| s.remove(token))
-        .is_some_and(|t| t.elapsed() < cfg.admin_api.idle);
+        .is_some_and(|t| t.0.elapsed() < cfg.admin_api.idle);
     if gone {
         eprintln!("admin api: token {} logged out", dataapi::short(token));
         ok(json!({}))
@@ -355,7 +581,7 @@ fn logout(cfg: &Config, token: &str) -> Reply {
 }
 
 /// The request's bearer token is live: its idle time starts again.
-fn session(cfg: &Config, req: &Req) -> Result<(), Reply> {
+fn session(cfg: &Config, req: &Req) -> Result<Who, Reply> {
     let token = req
         .header("Authorization")
         .and_then(|v| v.trim().strip_prefix("Bearer "))
@@ -367,9 +593,9 @@ fn session(cfg: &Config, req: &Req) -> Result<(), Reply> {
         .lock()
         .map_err(|_| reply(500, UNAVAILABLE, json!({})))?;
     match s.get_mut(token) {
-        Some(t) if t.elapsed() < cfg.admin_api.idle => {
-            *t = Instant::now();
-            Ok(())
+        Some(t) if t.0.elapsed() < cfg.admin_api.idle => {
+            t.0 = Instant::now();
+            Ok(t.1)
         }
         Some(_) => {
             s.remove(token);
@@ -400,7 +626,8 @@ fn set_server_status(cfg: &Config, body: &Json) -> Reply {
         if stop {
             close(cfg, f);
         } else if f.state() == FileState::Closed {
-            f.act(Action::Open);
+            // Encrypted files without a saved password stay closed.
+            let _ = open(cfg, f, None, None);
         }
     }
     eprintln!("admin api: server {}", server_status(cfg));
@@ -411,9 +638,211 @@ fn removed(f: &Hosted) -> bool {
     f.removed.load(Ordering::Relaxed)
 }
 
-fn file<'a>(cfg: &'a Config, id: &str) -> Option<&'a Hosted> {
+fn file<'a>(cfg: &'a Config, role: Option<&Role>, id: &str) -> Option<&'a Hosted> {
     let f = cfg.host.by_id(id.parse().ok()?)?;
-    (!removed(f)).then_some(f)
+    visible(cfg, role, f).then_some(f)
+}
+
+/// Not removed, and inside the role's home folder (SEC-05).
+fn visible(cfg: &Config, role: Option<&Role>, f: &Hosted) -> bool {
+    !removed(f)
+        && role.is_none_or(|r| r.home.is_empty() || folder(&cfg.host.dir).starts_with(&r.home))
+}
+
+/// What a role may call (SEC-05): reads, except the role list; database
+/// and client actions with the database privilege; schedule changes
+/// with the schedule privilege, or the one for the schedule's kind. The
+/// rest (server status, settings, roles, certificates) is the root
+/// administrator's.
+fn allowed(cfg: &Config, r: &Role, method: &str, rest: &[&str]) -> bool {
+    use Privilege::*;
+    match (method, rest) {
+        (_, ["server", "adminrole" | "rootadmin", ..]) => false,
+        (_, ["server", "certificate", ..]) => false,
+        ("GET", _) => true,
+        (_, ["databases", ..] | ["clients", ..]) => r.has(Database),
+        _ if r.has(Schedule) => matches!(rest, ["schedules", ..]),
+        ("POST", ["schedules", "backup"]) => r.has(ScheduleBackup),
+        ("POST", ["schedules", "filemakerscript"]) => r.has(ScheduleScript),
+        ("PATCH" | "DELETE", ["schedules", id]) => match schedule_kind(cfg, id) {
+            Some("backup") => r.has(ScheduleBackup),
+            Some("script") => r.has(ScheduleScript),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// `backup` or `script`: the kind of schedule `id` in the schedule file.
+fn schedule_kind(cfg: &Config, id: &str) -> Option<&'static str> {
+    let path = schedule_file(cfg).ok()?;
+    let _one = cfg.admin_api.schedule_edit.lock();
+    let j = read_file(path).ok()?;
+    let s = j["schedules"].as_array()?.iter().find(|s| same_id(s, id))?;
+    if s["backup"].is_object() {
+        Some("backup")
+    } else if s["script"].is_object() {
+        Some("script")
+    } else {
+        None
+    }
+}
+
+fn roles_reply(cfg: &Config) -> Reply {
+    let roles = cfg.admin.as_ref().map(Account::roles).unwrap_or_default();
+    ok(json!(roles.iter().map(Role::to_api).collect::<Vec<_>>()))
+}
+
+/// The shortest password a new administrator password may have.
+const MIN_PASSWORD: usize = 8;
+
+/// `POST` (`id` None) or `PATCH /server/adminrole`.
+fn edit_role(cfg: &Config, id: Option<u64>, b: &Json) -> Reply {
+    let Some(acct) = cfg.admin.as_ref() else {
+        return reply(500, UNAVAILABLE, json!({}));
+    };
+    if id.is_none() {
+        for k in ["name", "password", "homeFolder"] {
+            if !b[k].is_string() {
+                return bad(&format!("{k} is missing"));
+            }
+        }
+    }
+    let hash = match b["password"].as_str() {
+        Some(p) if p.chars().count() < MIN_PASSWORD => {
+            return bad("The password needs at least 8 characters");
+        }
+        Some(p) => match hash_password(p, acct.rounds()) {
+            Ok(h) => Some(h),
+            Err(_) => return reply(500, UNAVAILABLE, json!({})),
+        },
+        None => None,
+    };
+    let r = acct.edit(|a| {
+        let i = match id {
+            Some(id) => a
+                .roles
+                .iter()
+                .position(|r| r.id == id)
+                .ok_or("No such administrator role")?,
+            None => {
+                let id = 1 + a.roles.iter().map(|r| r.id).max().unwrap_or(0);
+                a.roles.push(Role {
+                    id,
+                    name: String::new(),
+                    hash: String::new(),
+                    home: String::new(),
+                    privileges: Vec::new(),
+                    group: String::new(),
+                });
+                a.roles.len() - 1
+            }
+        };
+        let others: Vec<String> = std::iter::once(a.user.clone())
+            .chain(
+                a.roles
+                    .iter()
+                    .enumerate()
+                    .filter(|(j, _)| *j != i)
+                    .map(|(_, r)| r.name.clone()),
+            )
+            .collect();
+        let r = &mut a.roles[i];
+        if let Some(n) = b["name"].as_str() {
+            if n.is_empty() || others.iter().any(|o| o.eq_ignore_ascii_case(n)) {
+                return Err("The name is empty or already used".into());
+            }
+            r.name = n.to_string();
+        }
+        if let Some(h) = hash {
+            r.hash = h;
+        }
+        if let Some(h) = b["homeFolder"].as_str() {
+            r.home = h.to_string();
+        }
+        if let Some(g) = b["xauthGroup"].as_str() {
+            r.group = g.to_string();
+        }
+        for (p, flag, _) in PRIVILEGES {
+            match b[flag].as_bool() {
+                Some(true) if !r.has(p) => r.privileges.push(p),
+                Some(false) => r.privileges.retain(|x| *x != p),
+                _ => {}
+            }
+        }
+        Ok(())
+    });
+    match r {
+        Ok(()) => {
+            eprintln!(
+                "admin api: administrator role {}",
+                if id.is_some() { "changed" } else { "created" }
+            );
+            roles_reply(cfg)
+        }
+        Err(e) => bad(&e),
+    }
+}
+
+fn delete_roles(cfg: &Config, b: &Json) -> Reply {
+    let Some(acct) = cfg.admin.as_ref() else {
+        return reply(500, UNAVAILABLE, json!({}));
+    };
+    let list = |k: &str| b[k].as_array().cloned().unwrap_or_default();
+    let (names, ids) = (list("names"), list("ids"));
+    let r = acct.edit(|a| {
+        let before = a.roles.len();
+        a.roles.retain(|r| {
+            !names.iter().any(|n| n.as_str() == Some(&r.name))
+                && !ids.iter().any(|i| i.as_u64() == Some(r.id))
+        });
+        if a.roles.len() == before {
+            return Err("No such administrator role".into());
+        }
+        Ok(())
+    });
+    match r {
+        Ok(()) => {
+            eprintln!("admin api: administrator role(s) deleted");
+            roles_reply(cfg)
+        }
+        Err(e) => reply_text(404, UNAVAILABLE, &e, json!({})),
+    }
+}
+
+/// `POST /server/rootadmin`: a new name and password for the root
+/// administrator, given the current ones. The reply never carries the
+/// password.
+fn root_admin(cfg: &Config, b: &Json) -> Reply {
+    let Some(acct) = cfg.admin.as_ref() else {
+        return reply(500, UNAVAILABLE, json!({}));
+    };
+    let s = |k: &str| b[k].as_str().unwrap_or_default().to_string();
+    let (user, pw) = (s("newUsername"), s("newPassword"));
+    if user.is_empty() || pw.chars().count() < MIN_PASSWORD {
+        return bad("newUsername and a newPassword of at least 8 characters are needed");
+    }
+    if acct.check(&s("currentUsername"), &s("currentPassword")) != Some(Who::Root) {
+        return reply(401, BAD_LOGIN, json!({}));
+    }
+    let Ok(hash) = hash_password(&pw, acct.rounds()) else {
+        return reply(500, UNAVAILABLE, json!({}));
+    };
+    let r = acct.edit(|a| {
+        if a.roles.iter().any(|r| r.name.eq_ignore_ascii_case(&user)) {
+            return Err("The name is used by an administrator role".into());
+        }
+        a.user = user.clone();
+        a.hash = hash;
+        Ok(())
+    });
+    match r {
+        Ok(()) => {
+            eprintln!("admin api: root administrator changed to {user:?}");
+            ok(json!({"newUsername": user}))
+        }
+        Err(e) => bad(&e),
+    }
 }
 
 fn status_name(f: &Hosted) -> &'static str {
@@ -446,8 +875,13 @@ fn folder(dir: &Path) -> String {
     format!("{scheme}{}/", p.trim_end_matches('/'))
 }
 
-fn databases(cfg: &Config) -> Reply {
-    let files: Vec<&Hosted> = cfg.host.files.iter().filter(|f| !removed(f)).collect();
+fn databases(cfg: &Config, role: Option<&Role>) -> Reply {
+    let files: Vec<&Hosted> = cfg
+        .host
+        .files
+        .iter()
+        .filter(|f| visible(cfg, role, f))
+        .collect();
     let list: Vec<Json> = files
         .iter()
         .map(|f| {
@@ -471,9 +905,9 @@ fn databases(cfg: &Config) -> Reply {
                 "status": status_name(f),
                 "clients": clients_of(cfg, f.id),
                 "enabledExtPrivileges": ext,
-                "isEncrypted": false,
-                "hasSavedDecryptKey": false,
-                "decryptHint": "",
+                "isEncrypted": f.ear.is_some(),
+                "hasSavedDecryptKey": f.ear.is_some() && saved_key(cfg, f).is_some(),
+                "decryptHint": f.ear.as_ref().map_or("", |e| e.hint.as_str()),
             })
         })
         .collect();
@@ -484,14 +918,65 @@ fn databases(cfg: &Config) -> Reply {
     ok(json!({"databases": list, "totalDBCount": files.len(), "openDBCount": open}))
 }
 
-/// Closes `f` and ends the sessions that have it open.
+/// Closes `f` and ends the sessions that have it open. An encrypted
+/// file without a saved password forgets its decrypted copy (SEC-04).
 fn close(cfg: &Config, f: &Hosted) -> bool {
     if f.act(Action::Close).is_none() {
         return false;
     }
     let n = cfg.disconnect_file(f.id);
+    if f.ear.is_some() && saved_key(cfg, f).is_none() {
+        f.forget_key();
+    }
     eprintln!("admin api: {:?} closed, {n} client(s) disconnected", f.name);
     true
+}
+
+/// The encryption password saved for `f` in the key file (SEC-04).
+fn saved_key(cfg: &Config, f: &Hosted) -> Option<String> {
+    crate::hosting::keys::get(cfg.host.ear_keys.as_deref()?, &f.name)
+}
+
+/// Opens a closed file; an encrypted one with `key`, else its saved
+/// password (SEC-04). `save`: keep `key` in the key file, or clear it.
+fn open(
+    cfg: &Config,
+    f: &Hosted,
+    key: Option<&str>,
+    save: Option<bool>,
+) -> Result<(), (u16, &'static str)> {
+    let wrong = (409, "Not possible in the database's current state");
+    if f.ear.is_some() && f.state() == FileState::Closed {
+        let pw = key.map(str::to_string).or_else(|| saved_key(cfg, f));
+        match pw {
+            Some(pw) => f.unlock(&pw).map_err(|_| {
+                eprintln!("admin api: {:?}: wrong encryption password", f.name);
+                (400, "The encryption password is wrong")
+            })?,
+            None if f.needs_key() => {
+                return Err((400, "The database is encrypted: give its password in key"));
+            }
+            None => {}
+        }
+        if let (Some(k), Some(file)) = (save, cfg.host.ear_keys.as_deref()) {
+            let pw = if k { key } else { None };
+            if k && pw.is_none() {
+                return Err((400, "saveKey needs key"));
+            }
+            crate::hosting::keys::set(file, &f.name, pw).map_err(|e| {
+                eprintln!("admin api: key file: {e}");
+                (500, "The key file could not be written")
+            })?;
+            eprintln!(
+                "admin api: {:?}: encryption password {}",
+                f.name,
+                if k { "saved" } else { "cleared" }
+            );
+        } else if save == Some(true) {
+            return Err((400, "No key file: start with --ear-keys FILE"));
+        }
+    }
+    f.act(Action::Open).map(|_| ()).ok_or(wrong)
 }
 
 /// `PATCH /databases[/{id}]`: `status` OPENED, PAUSED, RESUMED, CLOSED or
@@ -500,7 +985,9 @@ fn act(cfg: &Config, f: &Hosted, body: &Json) -> Result<(), (u16, &'static str)>
     let wrong = (409, "Not possible in the database's current state");
     let done = match body["status"].as_str() {
         Some("OPENED") if cfg.admin_api.stopped.load(Ordering::Relaxed) => return Err(wrong),
-        Some("OPENED") => f.act(Action::Open).is_some(),
+        Some("OPENED") => {
+            return open(cfg, f, body["key"].as_str(), body["saveKey"].as_bool());
+        }
         Some("PAUSED") => f.act(Action::Pause).is_some(),
         Some("RESUMED") => f.act(Action::Resume).is_some(),
         Some("CLOSED") => {

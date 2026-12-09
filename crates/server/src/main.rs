@@ -9,6 +9,8 @@ const USAGE: &str = "usage: basecraft-server [--port N] [--bind IP] [--name NAME
                        [--backups DIR] [--schedules FILE]
                        [--allow-ip CIDR,...] [--deny-ip CIDR,...] [--max-clients N]
                        [--idle-minutes N] [--list-all-files] [--admin FILE]
+                       [--ear-keys FILE] [--lockout N] [--lockout-minutes N]
+                       [--certs DIR]
        basecraft-server admin-password --user NAME --file FILE   (password read from standard input)
        basecraft-server backup --databases DIR --to DIR [--name NAME] [--keep N] [--verify] [--clone]";
 
@@ -148,6 +150,8 @@ fn main() -> ExitCode {
     let mut schedules: Option<PathBuf> = None;
     let mut access = basecraft_server::access::Access::default();
     let (mut max_clients, mut idle_minutes, mut list_all) = (0usize, 0u64, false);
+    let mut ear_keys: Option<PathBuf> = None;
+    let (mut lockout, mut lockout_minutes) = (5u32, 15u64);
 
     let mut args = std::env::args().skip(1).peekable();
     if args.peek().map(String::as_str) == Some("backup") {
@@ -192,6 +196,12 @@ fn main() -> ExitCode {
             },
             ("--max-clients", Some(v)) => v.parse().map(|n| max_clients = n).is_ok(),
             ("--idle-minutes", Some(v)) => v.parse().map(|n| idle_minutes = n).is_ok(),
+            ("--lockout", Some(v)) => v.parse().map(|n| lockout = n).is_ok(),
+            ("--lockout-minutes", Some(v)) => v.parse().map(|n| lockout_minutes = n).is_ok(),
+            ("--ear-keys", Some(v)) => {
+                ear_keys = Some(v.into());
+                true
+            }
             ("--name", Some(v)) => {
                 name = v;
                 true
@@ -235,7 +245,7 @@ fn main() -> ExitCode {
     }
 
     let mut host = match &databases {
-        Some(dir) => match hosting::Host::open_dir(dir, random_u64) {
+        Some(dir) => match hosting::Host::open_dir_keys(dir, random_u64, ear_keys.as_deref()) {
             Ok(h) => h,
             Err(e) => {
                 eprintln!("database folder {}: {e}", dir.display());
@@ -246,6 +256,8 @@ fn main() -> ExitCode {
     };
     host.list_all_files = list_all;
     host.max_clients = max_clients;
+    let lockout_window = std::time::Duration::from_secs(lockout_minutes * 60);
+    host.lockout = basecraft_server::lockout::Lockout::new(lockout, lockout_window);
     let host = Arc::new(host);
     if let Some(f) = &schedules
         && let Err(e) = basecraft_server::schedule::load(f)
@@ -331,9 +343,10 @@ fn main() -> ExitCode {
     let mut config = Config::new(name, host);
     config.scheduler = scheduler;
     if let Some(a) = &admin {
-        eprintln!("Admin API: administrator {:?}", a.user);
+        eprintln!("Admin API: administrator {:?}", a.user());
     }
     config.admin = admin;
+    config.admin_api.lockout = basecraft_server::lockout::Lockout::new(lockout, lockout_window);
     config.tls = tls;
     config.https_port = https_port;
     config.max_body = max_body;

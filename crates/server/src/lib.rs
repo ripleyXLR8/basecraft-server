@@ -12,6 +12,7 @@ pub mod find;
 pub mod fm;
 pub mod hosting;
 pub mod http;
+pub mod lockout;
 pub mod notify;
 pub mod perform;
 pub mod schedule;

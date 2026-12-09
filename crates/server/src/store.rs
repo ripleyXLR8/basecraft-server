@@ -102,7 +102,17 @@ pub type Result<T> = std::result::Result<T, String>;
 
 impl Store {
     pub fn open(path: &Path) -> Result<Store> {
-        let file = fmp12::File::open(path).map_err(|e| e.to_string())?;
+        Self::open_with(path, None)
+    }
+
+    /// Opens a file, encrypted (SEC-04) when `password` is given: the
+    /// file is decrypted in memory and every save encrypts it again.
+    pub fn open_with(path: &Path, password: Option<&str>) -> Result<Store> {
+        let file = match password {
+            Some(p) => fmp12::File::open_encrypted(path, p),
+            None => fmp12::File::open(path),
+        }
+        .map_err(|e| e.to_string())?;
         let mut s = Store {
             path: path.to_path_buf(),
             file: std::sync::Arc::new(file),
@@ -117,6 +127,31 @@ impl Store {
         };
         s.reload()?;
         Ok(s)
+    }
+
+    /// Stands for an encrypted file not yet opened with its password
+    /// (SEC-04): an empty file with no accounts, never written.
+    pub fn locked(path: &Path) -> Result<Store> {
+        let blank = fmp12::schema_edit::new_file("Locked")
+            .map_err(|e| format!("{e:?}"))
+            .and_then(|b| fmp12::File::from_bytes(b).map_err(|e| e.to_string()))?;
+        Ok(Store {
+            path: path.to_path_buf(),
+            file: std::sync::Arc::new(blank),
+            entries: Vec::new(),
+            security: Security::default(),
+            file_value: 0,
+            writable: false,
+            allocated: BTreeMap::new(),
+            locks: BTreeMap::new(),
+            indexes: BTreeMap::new(),
+            behind: Behind::default(),
+        })
+    }
+
+    /// Decrypted from an encrypted file (SEC-04).
+    pub fn is_encrypted(&self) -> bool {
+        self.file.is_encrypted()
     }
 
     fn reload(&mut self) -> Result<()> {
@@ -840,15 +875,21 @@ impl Store {
             return Err("file not writable: it holds leaves the index does not reach".into());
         }
         let t = std::time::Instant::now();
-        let file = fmp12::File::from_bytes(bytes).map_err(|e| e.to_string())?;
+        // An encrypted file stays encrypted (SEC-04).
+        let file = self.file.replaced(bytes).map_err(|e| e.to_string())?;
         if file.unreached_leaves() != 0 {
             return Err("rebuilt file does not reach all its leaves".into());
         }
+        let encrypted = file
+            .is_encrypted()
+            .then(|| file.to_disk(file.bytes().to_vec()))
+            .transpose()
+            .map_err(|e| e.to_string())?;
         let tmp = self.path.with_extension("fmp12.tmp");
         let write_all = || -> std::io::Result<()> {
             use std::io::Write;
             let mut f = std::fs::File::create(&tmp)?;
-            f.write_all(file.bytes())?;
+            f.write_all(encrypted.as_deref().unwrap_or(file.bytes()))?;
             f.sync_all()?;
             std::fs::rename(&tmp, &self.path)
         };
@@ -1169,5 +1210,44 @@ mod tests {
         // Each record's modification count goes up by one.
         assert_eq!(st.len_int(&[t.clone(), vec![5], vec![1]], 252), before + 1);
         assert!(!st.entries.iter().any(|e| e.path.starts_with(&pending)));
+    }
+
+    /// SEC-04: an encrypted file opens with its password only, and a
+    /// write leaves it encrypted, with the change.
+    #[test]
+    fn encrypted_file_stays_encrypted() {
+        let ok = |r: Result<()>| r.unwrap_or_else(|e| panic!("{e}"));
+        let s = crate::calc::sample::build("ear");
+        let mut f = fmp12::File::open(&s.path).unwrap_or_else(|e| panic!("{e}"));
+        let enc = fmp12::new_encryption("Ear pass 1", "", "x").unwrap_or_else(|e| panic!("{e}"));
+        f.set_encryption(Some(enc));
+        let disk = f
+            .to_disk(f.bytes().to_vec())
+            .unwrap_or_else(|e| panic!("{e}"));
+        ok(std::fs::write(&s.path, disk).map_err(|e| e.to_string()));
+        assert!(Store::open(&s.path).is_err());
+        assert!(Store::open_with(&s.path, Some("Ear pass 2")).is_err());
+        let mut st =
+            Store::open_with(&s.path, Some("Ear pass 1")).unwrap_or_else(|e| panic!("{e}"));
+        assert!(st.is_encrypted());
+        let t = fmp12::save::path_elem(s.table);
+        let pending = vec![t.clone(), vec![3], vec![1], vec![253]];
+        let flags = Entry {
+            path: pending.clone(),
+            item: write::encode(&Item::Kv {
+                key: s.up,
+                data: 0xc0u32.to_be_bytes().to_vec(),
+            }),
+        };
+        ok(st.upload(&pending, Upload::Replace(vec![mark(&pending), flags])));
+        assert_eq!(st.update_table(&t), Ok(true));
+        let bytes = std::fs::read(&s.path).unwrap_or_default();
+        assert!(fmp12::ear::is_encrypted(&bytes));
+        let back = Store::open_with(&s.path, Some("Ear pass 1")).unwrap_or_else(|e| panic!("{e}"));
+        let up = back.values(&t, s.up).map(|v| v.2).unwrap_or_default();
+        assert_eq!(up.values().collect::<Vec<_>>(), ["ADA", "GRACE", "ALAN"]);
+        // A locked stand-in has no accounts and is never written.
+        let locked = Store::locked(&s.path).unwrap_or_else(|e| panic!("{e}"));
+        assert!(!locked.writable && locked.security.accounts.is_empty());
     }
 }

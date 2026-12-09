@@ -10,6 +10,7 @@
 //! name another folder, and rotation only removes folders of `root` whose
 //! name is `<label>_<date>_<time>[_n]`.
 
+use fmp12::ear::Encryption;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -72,9 +73,16 @@ pub fn hosted(
                 .store
                 .lock()
                 .map_err(|_| io::Error::other("store lock poisoned"))?;
-            copy_one(dir, prev, &host.dir, &f.name, st.file.bytes())?;
+            // An encrypted file is copied as it is on disk, encrypted
+            // (SEC-04); the disk and the store agree under the lock.
+            let enc = st.file.encryption().cloned();
+            if enc.is_some() {
+                copy_one(dir, prev, &host.dir, &f.name, &std::fs::read(&st.path)?)?;
+            } else {
+                copy_one(dir, prev, &host.dir, &f.name, st.file.bytes())?;
+            }
             drop(st);
-            names.push(f.name.clone());
+            names.push((f.name.clone(), enc));
         }
         Ok(names)
     })
@@ -88,7 +96,7 @@ pub fn offline(dbdir: &Path, root: &Path, label: &str, opts: Options) -> Result<
         for (name, _) in crate::hosting::scan(dbdir)? {
             let bytes = std::fs::read(dbdir.join(&name))?;
             copy_one(dir, prev, dbdir, &name, &bytes)?;
-            names.push(name);
+            names.push((name, None));
         }
         Ok(names)
     })
@@ -204,7 +212,7 @@ fn run(
     dbdir: &Path,
     label: &str,
     opts: Options,
-    copy: impl FnOnce(&Path, Option<&Path>) -> io::Result<Vec<String>>,
+    copy: impl FnOnce(&Path, Option<&Path>) -> io::Result<Vec<(String, Option<Encryption>)>>,
 ) -> Result<Report, String> {
     if !valid_label(label) {
         return Err(format!("{label:?} is not a valid backup name"));
@@ -249,20 +257,35 @@ fn run(
         }
     };
     let mut report = Report {
-        files,
+        files: files.iter().map(|(f, _)| f.clone()).collect(),
         ..Report::default()
     };
-    for f in &report.files {
+    for (f, enc) in &files {
         let Ok(bytes) = std::fs::read(tmp.join(f)) else {
             report.failed.push(f.clone());
             continue;
         };
-        if opts.verify && !verify(&bytes) {
+        // An encrypted copy is checked and cloned decrypted (SEC-04).
+        let plain = match (enc, fmp12::ear::is_encrypted(&bytes)) {
+            (Some(e), true) => fmp12::ear::decrypt(&bytes, e).ok(),
+            (None, true) => None,
+            _ => Some(bytes),
+        };
+        if opts.verify && !plain.as_deref().is_some_and(verify) {
             report.failed.push(f.clone());
         }
         if opts.clone {
-            let c = fmstore::copies::save_copy(&bytes, fmstore::copies::CopyKind::Clone)
+            let Some(plain) = &plain else {
+                eprintln!("backup: {f} is encrypted and not open: no clone");
+                report.failed.push(f.clone());
+                continue;
+            };
+            let c = fmstore::copies::save_copy(plain, fmstore::copies::CopyKind::Clone)
                 .map_err(|e| format!("clone of {f}: {e}"))?;
+            let c = match enc {
+                Some(e) => fmp12::ear::encrypt(&c, e).map_err(|x| format!("clone of {f}: {x}"))?,
+                None => c,
+            };
             let clones = tmp.join("Clones");
             std::fs::create_dir_all(&clones)
                 .and_then(|()| std::fs::write(clones.join(f), c))
