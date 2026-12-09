@@ -73,7 +73,7 @@ After the `101`, the connection carries exactly the GIOP 1.2 messages of port 50
 
 1. On its HTTPS port, `GET /fms/ws` with `Upgrade: websocket` and the `giop.omniorb.net` sub-protocol: answer `101` as in §3, then run the same GIOP session code as on port 5003 over WebSocket messages instead of the TCP stream (unmask client frames, send each reply as one binary frame).
 2. A switch for the tunnel (off by default, like FileMaker Server); with it off, answer the upgrade with an error. The client then reports *not found* (§1.4).
-3. Read the client address from the `LOGIN` user-name text (§4) for the client list and logs.
+3. Read the client address from the `LOGIN` user-name text (§4) for the client list and logs, on tunnel sessions only: on port 5003 the claimed address is dropped from the name and the socket's address kept, so a client cannot pass for another address.
 4. The certificate is the one of the HTTPS port ([containers.md](containers.md) §6, [tls.md](tls.md) §5).
 
 basecraft-server does 1 to 4 (`--https-tunnel`, `server.httpsTunnel` in the settings file; 502 while off). It answers the upgrade only on the path, `Upgrade: websocket` and a key; it does not require the sub-protocol header. Client frames are read as one byte stream, so a GIOP message split over several frames is accepted too; a ping gets a pong, a close frame ends the session.

@@ -483,8 +483,10 @@ fn login(host: &Host, f: &Hosted, s: &mut Session, p: &mut Pop) -> Option<Vec<u8
     let Some((user, account, password)) = creds else {
         return refuse(err::INVALID_LOGIN);
     };
+    // The claimed address is trusted over the tunnel only, whose socket
+    // peer is the HTTPS front end; on port 5003 the socket's address stays.
     let (user, address) = tunnel_user(&user);
-    if let Some(ip) = address {
+    if let Some(ip) = address.filter(|_| s.outbox.tunnel()) {
         s.peer = std::net::SocketAddr::new(ip, 0).to_string();
     }
     // Lock-out after repeated failures (NET-04, authentication.md §4.3
@@ -1280,6 +1282,10 @@ mod tests {
         }
 
         fn login(&self, s: &mut Session, account: &str, pw: &str) -> Vec<u8> {
+            self.login_as(s, "tester", account, pw)
+        }
+
+        fn login_as(&self, s: &mut Session, user: &str, account: &str, pw: &str) -> Vec<u8> {
             let f = &self.host.files[0];
             let fv = f.store.lock().map_or(0, |st| st.file_value);
             let key = auth::login_key(f.open_value, fv, &SALT);
@@ -1287,13 +1293,7 @@ mod tests {
             st.raw(&protect("", &key))
                 .raw(&protect(pw, &key))
                 .raw(&protect(account, &key));
-            for t in [
-                "10.0",
-                "printer",
-                "English",
-                "fmnet:/host/Test.fmp12",
-                "tester",
-            ] {
+            for t in ["10.0", "printer", "English", "fmnet:/host/Test.fmp12", user] {
                 st.text(t);
             }
             st.u8(0).u32(1);
@@ -1330,6 +1330,53 @@ mod tests {
         assert_eq!(user, "Admin");
         assert_eq!(ip, "192.0.2.7".parse().ok());
         assert_eq!(tunnel_user("Admin"), ("Admin".into(), None));
+    }
+
+    /// NET-15: the address after U+E000 replaces the session's peer only
+    /// over the HTTPS tunnel; on port 5003 it is dropped from the name.
+    #[test]
+    fn claimed_address_only_over_the_tunnel() {
+        let t = setup("tunnel-peer");
+        let claim = "tester\u{E000}192.0.2.7";
+        let (a, b) = loopback();
+        let mut s = Session::new(SALT);
+        s.peer = "198.51.100.4:50000".into();
+        s.outbox.attach(crate::tls::Link::Plain(Arc::new(a)), 0);
+        t.open(&mut s);
+        assert_eq!(
+            t.login_as(&mut s, claim, "Admin", "test123")[..3],
+            [0, 9, 1]
+        );
+        assert_eq!(
+            (s.user.as_str(), s.peer.as_str()),
+            ("tester", "198.51.100.4:50000")
+        );
+
+        let mut s = Session::new(SALT);
+        s.peer = "127.0.0.1:443".into();
+        let ws = crate::tunnel::Ws::new(crate::tls::Link::Plain(Arc::new(b)), Vec::new());
+        s.outbox.attach(crate::tls::Link::Ws(Arc::new(ws)), 0);
+        t.open(&mut s);
+        assert_eq!(
+            t.login_as(&mut s, claim, "Admin", "test123")[..3],
+            [0, 9, 1]
+        );
+        assert_eq!(
+            (s.user.as_str(), s.peer.as_str()),
+            ("tester", "192.0.2.7:0")
+        );
+        let _ = std::fs::remove_dir_all(&t.dir);
+    }
+
+    /// Two ends of a loopback TCP connection.
+    fn loopback() -> (std::net::TcpStream, std::net::TcpStream) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap_or_else(|e| panic!("{e}"));
+        let a = l
+            .local_addr()
+            .and_then(std::net::TcpStream::connect)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let (b, _) = l.accept().unwrap_or_else(|e| panic!("{e}"));
+        (a, b)
     }
     #[test]
     fn file_list() {

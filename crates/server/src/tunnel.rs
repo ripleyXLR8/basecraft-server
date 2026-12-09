@@ -142,3 +142,110 @@ impl Write for &Ws {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::Arc;
+
+    /// Client and server ends of a loopback connection, the server end
+    /// wrapped in a WebSocket with `pre` already read.
+    fn pair(pre: Vec<u8>) -> (TcpStream, Ws) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap_or_else(|e| panic!("{e}"));
+        let c = l
+            .local_addr()
+            .and_then(TcpStream::connect)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let (s, _) = l.accept().unwrap_or_else(|e| panic!("{e}"));
+        (c, Ws::new(Link::Plain(Arc::new(s)), pre))
+    }
+
+    /// A client frame: final, masked.
+    fn frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
+        let mask = [0x12, 0x34, 0x56, 0x78];
+        let mut f = vec![0x80 | opcode];
+        match payload.len() {
+            n if n < 126 => f.push(0x80 | n as u8),
+            n if n <= 0xffff => {
+                f.push(0x80 | 126);
+                f.extend((n as u16).to_be_bytes());
+            }
+            n => {
+                f.push(0x80 | 127);
+                f.extend((n as u64).to_be_bytes());
+            }
+        }
+        f.extend(mask);
+        f.extend(payload.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
+        f
+    }
+
+    fn read_n(mut ws: &Ws, n: usize) -> Vec<u8> {
+        let mut out = vec![0; n];
+        ok(ws.read_exact(&mut out));
+        out
+    }
+
+    #[test]
+    fn first_frame_pipelined_with_the_upgrade() {
+        // The HTTP reader took the whole first frame and part of the
+        // second along with the request.
+        let second = frame(2, b"world");
+        let pre = [frame(2, b"GIOP hello"), second[..3].to_vec()].concat();
+        let (mut c, ws) = pair(pre);
+        assert_eq!(read_n(&ws, 10), b"GIOP hello");
+        ok(c.write_all(&second[3..]));
+        assert_eq!(read_n(&ws, 5), b"world");
+    }
+
+    #[test]
+    fn ping_gets_pong() {
+        let (mut c, ws) = pair(Vec::new());
+        ok(c.write_all(&[frame(9, b"hi"), frame(2, b"x")].concat()));
+        assert_eq!(read_n(&ws, 1), b"x");
+        let mut pong = [0u8; 4];
+        ok(c.read_exact(&mut pong));
+        assert_eq!(pong, [0x8a, 2, b'h', b'i']);
+    }
+
+    #[test]
+    fn close_frame_is_end_of_stream() {
+        let (_c, ws) = pair([frame(2, b"ab"), frame(8, &[0x03, 0xe8])].concat());
+        assert_eq!(read_n(&ws, 2), b"ab");
+        let mut buf = [0u8; 8];
+        assert_eq!((&ws).read(&mut buf).ok(), Some(0));
+    }
+
+    #[test]
+    fn sixty_four_bit_lengths() {
+        let big: Vec<u8> = (0..70_000u32).map(|i| i as u8).collect();
+        let (mut c, ws) = pair(frame(2, &big));
+        assert_eq!(read_n(&ws, big.len()), big);
+        // Written back as one frame with the 64-bit length, unmasked.
+        let n = big.len();
+        let reader = std::thread::spawn(move || {
+            let mut f = vec![0u8; 10 + n];
+            c.read_exact(&mut f).map(|_| f)
+        });
+        ok((&ws).write_all(&big));
+        let f = ok(ok(reader.join().map_err(|_| "reader panicked")));
+        assert_eq!(f[..2], [0x82, 127]);
+        assert_eq!(f[2..10], (n as u64).to_be_bytes());
+        assert_eq!(f[10..], big[..]);
+    }
+
+    #[test]
+    fn frame_over_max_message_refused() {
+        let mut h = vec![0x82, 127];
+        h.extend((crate::MAX_MESSAGE as u64 + 1).to_be_bytes());
+        let (_c, ws) = pair(h);
+        let mut buf = [0u8; 1];
+        let e = (&ws).read(&mut buf).err().map(|e| e.kind());
+        assert_eq!(e, Some(io::ErrorKind::InvalidData));
+    }
+
+    fn ok<T, E: std::fmt::Display>(r: Result<T, E>) -> T {
+        r.unwrap_or_else(|e| panic!("{e}"))
+    }
+}

@@ -89,6 +89,13 @@ impl Outbox {
         }
     }
 
+    /// The connection is the HTTPS tunnel (NET-15).
+    pub fn tunnel(&self) -> bool {
+        self.0
+            .lock()
+            .is_ok_and(|s| matches!(s.stream, Some(Link::Ws(_))))
+    }
+
     pub fn detach(&self) {
         if let Ok(mut s) = self.0.lock() {
             s.stream = None;
