@@ -922,7 +922,7 @@ fn write(db: &mut Database, set: &Set, r: usize, body: &Json) -> R<()> {
         if f == ROWID || f == ROWMODID || dt == DataType::Container {
             return Err(BAD_PARAMETER);
         }
-        let s = dataapi::stored(db, set.table, f, &from_iso(v, dt));
+        let s = dataapi::stored(db, set.table, f, &from_iso(v, dt), 0);
         values.push((engine::rep_key(f, 1), s));
     }
     db.set_values(set.table, r, &values);

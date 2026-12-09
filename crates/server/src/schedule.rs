@@ -76,6 +76,29 @@ pub enum Task {
         /// Past the time limit, the script's changes are not saved.
         abort: bool,
     },
+    /// Database verification: each file's consistency check, as a
+    /// backup's verify does.
+    Verify {
+        /// Empty: every hosted file.
+        databases: Vec<String>,
+    },
+    /// A message to the FileMaker Pro clients of some files.
+    Message {
+        text: String,
+        databases: Vec<String>,
+    },
+    /// A program of the scripts folder (`--scripts-dir`), run without a
+    /// shell.
+    System {
+        /// A file name in the scripts folder.
+        script: String,
+        /// Arguments, split at white space.
+        parameter: String,
+        /// Minutes; 0 for none.
+        time_limit: u32,
+        /// Past the time limit, the program is stopped.
+        abort: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,13 +112,31 @@ pub struct Schedule {
     /// Repeat every this many minutes from `at` to `until`; 0: once a day.
     pub every: u32,
     pub until: u32,
+    /// First day it may run, as days since 1970-01-01 (`start`).
+    pub start: Option<i64>,
+    /// Last day it may run (`end`).
+    pub end: Option<i64>,
+    /// Runs on `start` only.
+    pub once: bool,
+    /// Every N days from `start` (0 or 1: every day of `days`).
+    pub every_days: u32,
     pub task: Task,
 }
 
 impl Schedule {
     pub fn due(&self, t: &LocalTime) -> bool {
+        let day = t.serial.div_euclid(1440);
+        let on_day = match self.start {
+            Some(s) if self.once => day == s,
+            Some(s) => {
+                day >= s && (self.every_days < 2 || (day - s) % i64::from(self.every_days) == 0)
+            }
+            None => true,
+        };
         self.enabled
-            && self.days & (1 << t.weekday) != 0
+            && on_day
+            && self.end.is_none_or(|e| day <= e)
+            && (self.once || self.days & (1 << t.weekday) != 0)
             && match self.every {
                 0 => t.minute == self.at,
                 n => {
@@ -113,6 +154,34 @@ fn hhmm(s: &str) -> Option<u32> {
     let (h, m) = s.split_once(':')?;
     let (h, m): (u32, u32) = (h.trim().parse().ok()?, m.trim().parse().ok()?);
     (h < 24 && m < 60).then_some(h * 60 + m)
+}
+
+/// Days since 1970-01-01 of a date `YYYY-MM-DD` (H. Hinnant's
+/// algorithm, the inverse of [`LocalTime::from_secs`]).
+pub fn epoch_day(text: &str) -> Option<i64> {
+    let mut p = text.trim().splitn(3, '-');
+    let y: i64 = p.next()?.parse().ok()?;
+    let m: i64 = p.next()?.parse().ok()?;
+    let d: i64 = p.next()?.parse().ok()?;
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146_097 + doe - 719_468)
+}
+
+/// Hosted file names of a task's `databases` list.
+fn names(s: &Json) -> Vec<String> {
+    s["databases"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|d| d.as_str().map(str::to_string))
+        .collect()
 }
 
 /// Reads the schedule file (docs/admin/backups.md §3).
@@ -160,9 +229,55 @@ pub fn parse(text: &str) -> Result<Vec<Schedule>, String> {
                 .filter(|n| (1..=1440).contains(n))
                 .ok_or_else(|| err("every_minutes is not 1 to 1440"))? as u32,
         };
+        let date = |k: &str| match &s[k] {
+            Json::Null => Ok(None),
+            v => v
+                .as_str()
+                .and_then(epoch_day)
+                .map(Some)
+                .ok_or_else(|| err(&format!("{k} is not YYYY-MM-DD"))),
+        };
+        let (start, end) = (date("start")?, date("end")?);
+        let once = s["once"].as_bool().unwrap_or(false);
+        if once && start.is_none() {
+            return Err(err("once needs a start date"));
+        }
+        let every_days = match &s["every_days"] {
+            Json::Null => 0,
+            v => v
+                .as_u64()
+                .filter(|n| (1..=999).contains(n))
+                .ok_or_else(|| err("every_days is not 1 to 999"))? as u32,
+        };
         let text = |o: &Json, k: &str| o[k].as_str().map(str::to_string);
-        let task = match (&s["backup"], &s["script"]) {
-            (b @ Json::Object(_), Json::Null) => {
+        let kinds = ["backup", "script", "verify", "message", "system_script"];
+        let given: Vec<&str> = kinds.into_iter().filter(|k| !s[*k].is_null()).collect();
+        let task = match (given.as_slice(), &s["backup"], &s["script"]) {
+            (["verify"], ..) => Task::Verify {
+                databases: names(&s["verify"]),
+            },
+            (["message"], ..) => Task::Message {
+                text: text(&s["message"], "text")
+                    .filter(|t| !t.trim().is_empty())
+                    .ok_or_else(|| err("message: no text"))?,
+                databases: names(&s["message"]),
+            },
+            (["system_script"], ..) => {
+                let x = &s["system_script"];
+                let script = text(x, "script").ok_or_else(|| err("system_script: no script"))?;
+                if !safe_script_name(&script) {
+                    return Err(err(
+                        "system_script: the script is a file name of the scripts folder",
+                    ));
+                }
+                Task::System {
+                    script,
+                    parameter: text(x, "parameter").unwrap_or_default(),
+                    time_limit: x["time_limit_minutes"].as_u64().unwrap_or(0) as u32,
+                    abort: x["abort"].as_bool().unwrap_or(false),
+                }
+            }
+            ([_], b @ Json::Object(_), Json::Null) => {
                 let options = backup::Options {
                     keep: b["keep"].as_u64().unwrap_or(0) as usize,
                     verify: b["verify"].as_bool().unwrap_or(false),
@@ -184,7 +299,7 @@ pub fn parse(text: &str) -> Result<Vec<Schedule>, String> {
                     options,
                 }
             }
-            (Json::Null, x @ Json::Object(_)) => Task::Script {
+            ([_], Json::Null, x @ Json::Object(_)) => Task::Script {
                 database: text(x, "database").ok_or_else(|| err("script: no database"))?,
                 script: text(x, "script").ok_or_else(|| err("script: no script"))?,
                 parameter: text(x, "parameter").unwrap_or_default(),
@@ -193,7 +308,11 @@ pub fn parse(text: &str) -> Result<Vec<Schedule>, String> {
                 time_limit: x["time_limit_minutes"].as_u64().unwrap_or(0) as u32,
                 abort: x["abort"].as_bool().unwrap_or(false),
             },
-            _ => return Err(err("needs exactly one of \"backup\" and \"script\"")),
+            _ => {
+                return Err(err(
+                    "needs exactly one of \"backup\", \"script\", \"verify\", \"message\" and \"system_script\"",
+                ));
+            }
         };
         out.push(Schedule {
             enabled: s["enabled"].as_bool().unwrap_or(true),
@@ -202,6 +321,10 @@ pub fn parse(text: &str) -> Result<Vec<Schedule>, String> {
             days,
             every,
             until,
+            start,
+            end,
+            once,
+            every_days,
             task,
         });
     }
@@ -209,6 +332,120 @@ pub fn parse(text: &str) -> Result<Vec<Schedule>, String> {
 }
 
 pub use crate::logs::event;
+
+/// A program name the scripts folder may hold: one plain file name.
+fn safe_script_name(n: &str) -> bool {
+    !n.is_empty()
+        && !n.starts_with('.')
+        && !n.contains(['/', '\\', ':'])
+        && !n.chars().any(char::is_control)
+}
+
+/// Runs program `script` of `dir` with `parameter` split at white space,
+/// no shell; its exit code. Past `time_limit` minutes with `abort`, the
+/// program is stopped.
+pub fn run_system(
+    dir: &Path,
+    script: &str,
+    parameter: &str,
+    time_limit: u32,
+    abort: bool,
+) -> Result<i32, String> {
+    if !safe_script_name(script) {
+        return Err("not a file name of the scripts folder".into());
+    }
+    let path = dir.join(script);
+    if !path.is_file() {
+        return Err(format!("{} not found", path.display()));
+    }
+    let mut child = std::process::Command::new(&path)
+        .args(parameter.split_whitespace())
+        .current_dir(dir)
+        .stdin(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let limit = (time_limit > 0).then(|| Duration::from_secs(u64::from(time_limit) * 60));
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status.code().unwrap_or(-1)),
+            Ok(None) => {}
+            Err(e) => return Err(e.to_string()),
+        }
+        if abort && limit.is_some_and(|l| start.elapsed() > l) {
+            // The child we started, by its own handle.
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("time limit reached, stopped".into());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// The open and paused files a task names (all of them when none).
+fn files_of<'a>(host: &'a Host, only: &[String]) -> Vec<&'a crate::hosting::Hosted> {
+    host.files
+        .iter()
+        .filter(|f| f.state() != FileState::Closed)
+        .filter(|f| {
+            only.is_empty()
+                || only
+                    .iter()
+                    .any(|o| host.by_name(o).is_some_and(|h| h.id == f.id))
+        })
+        .collect()
+}
+
+/// Verifies files of `host`: each one's bytes, read under its store
+/// lock, pass BaseCraft's consistency check. The names that failed.
+pub fn verify_files(host: &Host, only: &[String]) -> Vec<String> {
+    let mut failed = Vec::new();
+    for f in files_of(host, only) {
+        let ok = f
+            .store
+            .lock()
+            .map(|st| backup::verify(st.file.bytes()))
+            .unwrap_or(false);
+        event(
+            if ok { "Information" } else { "Error" },
+            0,
+            &format!(
+                "Database \"{}\" {} the consistency check.",
+                f.name,
+                if ok { "passed" } else { "failed" }
+            ),
+        );
+        if !ok {
+            failed.push(f.name.clone());
+        }
+    }
+    failed
+}
+
+/// A message to the FileMaker Pro sessions of some files: logged with
+/// the number of sessions it is for. How FileMaker Server shows it in
+/// FileMaker Pro was not captured, so it is not sent to them.
+pub fn send_message(host: &Host, only: &[String], text: &str) -> usize {
+    let ids: Vec<u32> = files_of(host, only).iter().map(|f| f.id).collect();
+    let mut owners: Vec<u64> = host
+        .subs
+        .lock()
+        .map(|s| {
+            s.iter()
+                .filter(|x| ids.contains(&x.file))
+                .map(|x| x.owner)
+                .collect()
+        })
+        .unwrap_or_default();
+    owners.sort_unstable();
+    owners.dedup();
+    event(
+        "Information",
+        0,
+        &format!("Message for {} client(s): {text:?}", owners.len()),
+    );
+    owners.len()
+}
 
 /// "Command is unavailable".
 const UNAVAILABLE: u32 = 3;
@@ -288,6 +525,11 @@ pub struct Scheduler {
     /// `--backups`: the default backup folder.
     pub backups: Option<PathBuf>,
     pub schedules: Mutex<Vec<Schedule>>,
+    /// `--scripts-dir`: the programs system-script schedules may run.
+    pub scripts_dir: Option<PathBuf>,
+    /// "Use schedules" off (Admin API): nothing runs at its time; Run
+    /// Now still runs.
+    pub paused: std::sync::atomic::AtomicBool,
     /// One task at a time.
     running: Mutex<()>,
 }
@@ -299,6 +541,8 @@ impl Scheduler {
             file,
             backups,
             schedules: Mutex::new(Vec::new()),
+            scripts_dir: None,
+            paused: Default::default(),
             running: Mutex::new(()),
         }
     }
@@ -429,6 +673,43 @@ impl Scheduler {
                     }
                 }
             },
+            Task::Verify { databases } => verify_files(&self.host, databases).is_empty(),
+            Task::Message { text, databases } => {
+                send_message(&self.host, databases, text);
+                true
+            }
+            Task::System {
+                script,
+                parameter,
+                time_limit,
+                abort,
+            } => {
+                let r = match &self.scripts_dir {
+                    Some(dir) => run_system(dir, script, parameter, *time_limit, *abort),
+                    None => Err("no scripts folder: start with --scripts-dir DIR".into()),
+                };
+                match r {
+                    Ok(code) => {
+                        event(
+                            if code == 0 { "Information" } else { "Error" },
+                            0,
+                            &format!(
+                                "Schedule \"{}\": system script {script:?} exited with {code}.",
+                                s.name
+                            ),
+                        );
+                        code == 0
+                    }
+                    Err(e) => {
+                        event(
+                            "Error",
+                            0,
+                            &format!("Schedule \"{}\": system script {script:?}: {e}", s.name),
+                        );
+                        false
+                    }
+                }
+            }
             Task::Script { script, .. } => match run_script(&self.host, &s.task) {
                 Ok((result, error)) => {
                     event(
@@ -511,8 +792,10 @@ impl Scheduler {
                             .collect()
                     })
                     .unwrap_or_default();
-                for s in due {
-                    me.run(&s);
+                if !me.paused.load(std::sync::atomic::Ordering::Relaxed) {
+                    for s in due {
+                        me.run(&s);
+                    }
                 }
                 last = last.max(now.serial);
                 std::thread::sleep(Duration::from_secs(5));
@@ -622,5 +905,70 @@ mod tests {
         ] {
             assert!(parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn once_every_n_days_and_other_kinds() {
+        assert_eq!(epoch_day("1970-01-01"), Some(0));
+        let d = epoch_day("2026-12-04").unwrap_or_default();
+        let t = LocalTime::from_secs(d * 86_400 + 15 * 3600);
+        assert_eq!((t.year, t.month, t.day), (2026, 12, 4));
+        assert_eq!(epoch_day("2026-13-01"), None);
+        let list = parse(
+            r#"{"schedules": [
+                {"name": "Once", "once": true, "start": "2026-12-04", "at": "15:00",
+                 "message": {"text": "Back in five", "databases": ["Test"]}},
+                {"name": "Third day", "start": "2026-12-01", "end": "2026-12-31",
+                 "every_days": 3, "at": "15:00", "verify": {}},
+                {"name": "Tidy", "at": "15:00",
+                 "system_script": {"script": "tidy.cmd", "parameter": "a b"}}
+            ]}"#,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        let at = |day: i64| LocalTime::from_secs(day * 86_400 + 15 * 3600);
+        assert!(list[0].due(&at(d)));
+        assert!(!list[0].due(&at(d + 1)));
+        assert!(!list[0].due(&at(d - 7)));
+        assert!(list[1].due(&at(d)), "Dec 1 + 3");
+        assert!(!list[1].due(&at(d + 1)));
+        assert!(list[1].due(&at(d + 3)));
+        assert!(!list[1].due(&at(d - 6)), "before the start");
+        assert!(!list[1].due(&at(d + 30)), "after the end");
+        assert!(matches!(&list[0].task, Task::Message { text, .. } if text == "Back in five"));
+        assert!(matches!(list[1].task, Task::Verify { .. }));
+        assert!(matches!(&list[2].task, Task::System { script, .. } if script == "tidy.cmd"));
+        for bad in [
+            r#"{"schedules": [{"name": "x", "once": true, "verify": {}}]}"#,
+            r#"{"schedules": [{"name": "x", "verify": {}, "backup": {}}]}"#,
+            r#"{"schedules": [{"name": "x", "message": {"text": " "}}]}"#,
+            r#"{"schedules": [{"name": "x", "system_script": {"script": "../x.sh"}}]}"#,
+            r#"{"schedules": [{"name": "x", "start": "soon", "verify": {}}]}"#,
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn system_script_runs_in_its_folder() {
+        let dir = std::env::temp_dir().join(format!("bcsrv-sysscript-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        #[cfg(windows)]
+        let (name, body) = ("s.cmd", "@echo %1 %2> out.txt\r\n@exit /b 3\r\n");
+        #[cfg(not(windows))]
+        let (name, body) = ("s.sh", "#!/bin/sh\necho \"$1 $2\" > out.txt\nexit 3\n");
+        assert!(std::fs::write(dir.join(name), body).is_ok());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ =
+                std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(0o700));
+        }
+        assert_eq!(run_system(&dir, name, "a b", 0, false), Ok(3));
+        let out = std::fs::read_to_string(dir.join("out.txt")).unwrap_or_default();
+        assert_eq!(out.trim(), "a b");
+        assert!(run_system(&dir, "../s.cmd", "", 0, false).is_err());
+        assert!(run_system(&dir, "missing", "", 0, false).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

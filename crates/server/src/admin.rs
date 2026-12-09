@@ -209,6 +209,10 @@ pub fn handle(cfg: &Config, req: &Req, local: bool) -> Reply {
     if let Err(r) = session(cfg, req) {
         return r;
     }
+    // Multipart, not JSON.
+    if let ("POST", ["databases", "upload"]) = (req.method, rest) {
+        return upload(cfg, req);
+    }
     let body = if req.method == "GET" || req.method == "DELETE" {
         dataapi::query_params(query)
     } else if req.body.iter().all(u8::is_ascii_whitespace) {
@@ -229,7 +233,13 @@ pub fn handle(cfg: &Config, req: &Req, local: bool) -> Reply {
         ("GET", ["server", "status"]) => ok(json!({"status": server_status(cfg)})),
         ("PATCH", ["server", "status"]) => set_server_status(cfg, &body),
         ("GET", ["server", "config", "general"]) => ok(settings_of(cfg, "general")),
-        ("PATCH", ["server", "config", "general"]) => change(cfg, "general", &body),
+        ("PATCH", ["server", "config", "general"]) => {
+            if body["useSchedules"] == true && cfg.scheduler.is_none() {
+                conflict("No schedules: start with --schedules FILE or --backups DIR")
+            } else {
+                change(cfg, "general", &body)
+            }
+        }
         ("GET", ["server", "config", "security"]) => ok(json!({
             "requireSecureDB": settings_of(cfg, "security")["requireSecureDB"],
         })),
@@ -275,6 +285,10 @@ pub fn handle(cfg: &Config, req: &Req, local: bool) -> Reply {
             },
             None => reply(404, NO_FILE, json!({})),
         },
+        ("GET", ["databases", id]) => match file(cfg, id) {
+            Some(f) => download(f),
+            None => reply(404, NO_FILE, json!({})),
+        },
         ("DELETE", ["databases", id]) => match file(cfg, id) {
             Some(f) => remove(cfg, f),
             None => reply(404, NO_FILE, json!({})),
@@ -296,17 +310,23 @@ pub fn handle(cfg: &Config, req: &Req, local: bool) -> Reply {
                 _ => reply(404, UNAVAILABLE, json!({})),
             }
         }
-        ("POST", ["clients", _, "message"]) => reply_text(
-            501,
-            UNAVAILABLE,
-            "Messages to FileMaker Pro clients are not supported",
-            json!({}),
-        ),
+        ("POST", ["clients", id, "message"]) => message_client(cfg, id, &body),
         ("GET", ["schedules"]) => schedules(cfg, None),
         ("GET", ["schedules", id]) => schedules(cfg, Some(id)),
-        ("POST", ["schedules", kind @ ("backup" | "filemakerscript")]) => {
-            edit_schedules(cfg, None, kind, &body)
+        ("POST", ["schedules"]) => {
+            let source = dataapi::query_params(query)["source"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            edit_schedules(cfg, Some(&source), "duplicate", &body)
         }
+        ("POST", ["schedules", "scriptsequence"]) => reply_text(
+            501,
+            UNAVAILABLE,
+            "Script sequence schedules are not supported",
+            json!({}),
+        ),
+        ("POST", ["schedules", kind]) => edit_schedules(cfg, None, kind, &body),
         ("PATCH", ["schedules", id]) => edit_schedules(cfg, Some(id), "", &body),
         ("DELETE", ["schedules", id]) => edit_schedules(cfg, Some(id), "delete", &body),
         // Licences and everything else the reference lists.
@@ -682,6 +702,170 @@ fn clients(cfg: &Config) -> Reply {
     }))
 }
 
+/// `POST /clients/{id}/message`: logged. How FileMaker Server shows a
+/// message in FileMaker Pro was not captured, so it is not sent.
+fn message_client(cfg: &Config, id: &str, b: &Json) -> Reply {
+    let text = b["messageText"].as_str().unwrap_or_default();
+    if text.trim().is_empty() || text.chars().count() > 200 {
+        return bad("messageText needs 1 to 200 characters");
+    }
+    let known = id
+        .parse::<u32>()
+        .is_ok_and(|c| cfg.sessions().iter().any(|(x, _)| *x == c));
+    if !known {
+        return reply(404, UNAVAILABLE, json!({}));
+    }
+    // ponytail: logged only; deliver once the back-channel message is captured.
+    eprintln!("admin api: message for client {id}: {text:?} (not shown in FileMaker Pro)");
+    ok(json!({"client": {"id": id}}))
+}
+
+/// CRC-32 (IEEE) of `data`, for the zip a download is sent in.
+fn crc32(data: &[u8]) -> u32 {
+    let mut c = !0u32;
+    for &b in data {
+        c ^= u32::from(b);
+        for _ in 0..8 {
+            c = if c & 1 != 0 {
+                0xEDB8_8320 ^ (c >> 1)
+            } else {
+                c >> 1
+            };
+        }
+    }
+    !c
+}
+
+/// A zip archive holding `name` with `data`, stored (not compressed).
+fn zip_one(name: &str, data: &[u8]) -> Option<Vec<u8>> {
+    let size = u32::try_from(data.len()).ok().filter(|s| *s < u32::MAX)?;
+    let n = u16::try_from(name.len()).ok()?;
+    let crc = crc32(data);
+    // Version 2.0, flag 0x800 (UTF-8 name), stored, no date.
+    let common = |out: &mut Vec<u8>| {
+        for v in [20u16, 0x800, 0, 0, 0] {
+            out.extend(v.to_le_bytes());
+        }
+        out.extend(crc.to_le_bytes());
+        out.extend(size.to_le_bytes());
+        out.extend(size.to_le_bytes());
+        out.extend(n.to_le_bytes());
+        out.extend(0u16.to_le_bytes());
+    };
+    let mut out = Vec::with_capacity(data.len() + 2 * name.len() + 100);
+    out.extend(0x0403_4b50u32.to_le_bytes());
+    common(&mut out);
+    out.extend(name.as_bytes());
+    out.extend(data);
+    let central = u32::try_from(out.len()).ok()?;
+    out.extend(0x0201_4b50u32.to_le_bytes());
+    out.extend(20u16.to_le_bytes());
+    common(&mut out);
+    // Comment length, disk, internal and external attributes, offset.
+    out.extend([0u8; 10]);
+    out.extend(0u32.to_le_bytes());
+    let dir_size = u32::try_from(out.len()).ok()? - central;
+    out.extend(0x0605_4b50u32.to_le_bytes());
+    out.extend([0u8; 4]);
+    out.extend(1u16.to_le_bytes());
+    out.extend(1u16.to_le_bytes());
+    out.extend(dir_size.to_le_bytes());
+    out.extend(central.to_le_bytes());
+    out.extend(0u16.to_le_bytes());
+    Some(out)
+}
+
+/// `GET /databases/{id}`: the file as of its last commit, read under its
+/// store lock, in a zip (as the public reference gives it).
+fn download(f: &Hosted) -> Reply {
+    let zip = f
+        .store
+        .lock()
+        .ok()
+        .and_then(|st| zip_one(&f.name, st.file.bytes()));
+    match zip {
+        Some(body) => {
+            eprintln!("admin api: {:?} downloaded", f.name);
+            Reply {
+                status: 200,
+                content_type: "application/zip",
+                headers: vec![(
+                    "Content-Disposition",
+                    format!(
+                        "attachment; filename=\"{}.zip\"",
+                        f.name.replace(['"', '\r', '\n'], "")
+                    ),
+                )],
+                body,
+            }
+        }
+        None => reply(500, UNAVAILABLE, json!({})),
+    }
+}
+
+/// `POST /databases/upload` (multipart: `uploadFile`, `uploadDest`,
+/// `openOnServer`): the file is checked with BaseCraft's reader and
+/// written into the database folder under its own name, never over an
+/// existing file. It is hosted from the next start: files cannot be
+/// added to a running server yet.
+fn upload(cfg: &Config, req: &Req) -> Reply {
+    let ct = req.header("Content-Type").unwrap_or_default();
+    let Some((name, data)) = dataapi::form_part(ct, req.body, "uploadFile") else {
+        return bad("uploadFile is missing");
+    };
+    if dataapi::form_part(ct, req.body, "EARKey").is_some() {
+        return reply_text(
+            501,
+            UNAVAILABLE,
+            "Encrypted files cannot be uploaded",
+            json!({}),
+        );
+    }
+    let dest = dataapi::form_part(ct, req.body, "uploadDest")
+        .map(|(_, d)| String::from_utf8_lossy(d).trim().to_string())
+        .unwrap_or_default();
+    // The database folder only: empty, its name, or its full path.
+    let dir = &cfg.host.dir;
+    let given = dest.trim_end_matches(['/', '\\']);
+    let here = given.is_empty()
+        || given.eq_ignore_ascii_case("Databases")
+        || folder(dir).trim_end_matches('/') == given
+        || Path::new(given) == dir.as_path();
+    if dir.as_os_str().is_empty() || !here {
+        return bad("uploadDest must be the database folder");
+    }
+    let name = dataapi::safe_name(&name);
+    if !name.to_ascii_lowercase().ends_with(".fmp12") || name.len() <= 6 {
+        return bad("uploadFile must be a .fmp12 file");
+    }
+    if fmp12::File::from_bytes(data.to_vec()).is_err() {
+        return bad("uploadFile is not a FileMaker file");
+    }
+    let to = dir.join(&name);
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&to)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, data));
+    match written {
+        Ok(()) => {
+            eprintln!(
+                "admin api: {name:?} uploaded ({} octets), hosted from the next start",
+                data.len()
+            );
+            ok(json!({"database": {"filename": name, "id": "", "status": "CLOSED"}}))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            conflict("A file of that name is in the database folder")
+        }
+        Err(e) => {
+            eprintln!("admin api: upload {name:?}: {e}");
+            let _ = std::fs::remove_file(&to);
+            reply(500, UNAVAILABLE, json!({}))
+        }
+    }
+}
+
 // Schedules: the schedule file (HOST-03, docs/admin/backups.md §3) is the
 // only store. The API reads it, and each change rewrites it, then the
 // scheduler reads it again. Each schedule gets an `id` key in the file.
@@ -718,50 +902,128 @@ fn read_file(path: &Path) -> Result<Json, Reply> {
     Ok(j)
 }
 
-/// A schedule of the file as the API shows it (field names to verify);
-/// script passwords are never shown.
-fn api_schedule(s: &Json) -> Json {
+/// The resource of a task as the API gives it: `ALL_DB`, or `SINGLE_DB`
+/// with the file's path (`filewin:/…/Name.fmp12`).
+fn resource(cfg: &Config, dbs: &[Json]) -> (&'static str, Option<String>) {
+    let names: Vec<&str> = dbs.iter().filter_map(Json::as_str).collect();
+    match names.as_slice() {
+        [] => ("ALL_DB", None),
+        [one] => {
+            let name = cfg
+                .host
+                .by_name(one)
+                .map_or_else(|| one.to_string(), |f| f.name.clone());
+            (
+                "SINGLE_DB",
+                Some(format!("{}{name}", folder(&cfg.host.dir))),
+            )
+        }
+        // A hand-written list of several files: not an API value.
+        _ => ("DB_LIST", None),
+    }
+}
+
+/// A file name from an API resource: the last part of a path.
+fn resource_name(v: &Json) -> Option<String> {
+    let r = v.as_str()?.trim();
+    let name = r.rsplit(['/', '\\', ':']).next().unwrap_or(r);
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+/// A schedule of the file as the API shows it (public Claris
+/// documentation); passwords are never shown.
+fn api_schedule(cfg: &Config, s: &Json) -> Json {
     let time = |k: &str, d: &str| s[k].as_str().unwrap_or(d).to_string();
     let today = LocalTime::now();
+    let date = s["start"].as_str().map_or_else(
+        || format!("{:04}-{:02}-{:02}", today.year, today.month, today.day),
+        str::to_string,
+    );
+    let start = format!("{date}T{}:00", time("at", "00:00"));
+    let id = s["id"]
+        .as_u64()
+        .map_or_else(|| s["id"].to_string(), |n| n.to_string());
     let mut o = json!({
-        "id": s["id"],
+        "id": id,
         "name": s["name"],
         "enabled": s["enabled"].as_bool().unwrap_or(true),
-        "startTimeStamp": format!("{:04}-{:02}-{:02} {}:00", today.year, today.month, today.day, time("at", "00:00")),
+        "status": "IDLE",
+        "lastError": 0,
     });
-    match s["days"].as_array() {
-        Some(d) => {
-            let days: Vec<String> = d
-                .iter()
-                .filter_map(|x| x.as_str())
-                .map(|x| x.chars().take(3).collect::<String>().to_uppercase())
-                .collect();
-            o["weekly"] = json!({"daysOfTheWeek": days});
-        }
-        None => o["daily"] = json!({"dailyDays": 1}),
+    let mut timing = json!({"startTimeStamp": start});
+    if let Some(e) = s["end"].as_str() {
+        timing["endDate"] = json!(e);
     }
     if let Some(n) = s["every_minutes"].as_u64() {
-        o["repeatTask"] = json!({"repeatFrequency": n, "repeatInterval": "MINUTES", "endTime": format!("{}:00", time("until", "23:59"))});
+        let (n, unit) = if n > 60 && n % 60 == 0 {
+            (n / 60, "HOURS")
+        } else {
+            (n, "MINUTES")
+        };
+        timing["repeatTask"] = json!({"repeatFrequency": n, "repeatInterval": unit,
+            "endTime": format!("{}:00", time("until", "23:59"))});
     }
-    if let b @ Json::Object(_) = &s["backup"] {
-        let dbs = b["databases"].as_array().cloned().unwrap_or_default();
-        o["backupType"] = json!({
-            "resourceType": if dbs.is_empty() { "ALL_DB" } else { "DB_LIST" },
-            "databases": dbs,
-            "maxBackups": b["keep"].as_u64().unwrap_or(0),
-            "backupTarget": b["to"].as_str().unwrap_or(""),
-            "clone": b["clone"].as_bool().unwrap_or(false),
-            "verify": b["verify"].as_bool().unwrap_or(false),
-        });
+    if s["once"].as_bool() == Some(true) {
+        o["onceType"] = json!({"startTimeStamp": start});
+    } else if let Some(d) = s["days"].as_array() {
+        let days: Vec<String> = d
+            .iter()
+            .filter_map(|x| x.as_str())
+            .map(|x| x.chars().take(3).collect::<String>().to_uppercase())
+            .collect();
+        timing["daysOfTheWeek"] = json!(days);
+        o["weeklyType"] = timing;
+    } else {
+        timing["dailyDays"] = json!(s["every_days"].as_u64().unwrap_or(1).max(1));
+        o["everyndaysType"] = timing;
     }
-    if let x @ Json::Object(_) = &s["script"] {
+    let with_resource = |mut t: Json, x: &Json| {
+        let dbs = x["databases"].as_array().cloned().unwrap_or_default();
+        let (kind, path) = resource(cfg, &dbs);
+        t["resourceType"] = json!(kind);
+        if let Some(p) = path {
+            t["resource"] = json!(p);
+        }
+        t
+    };
+    let b = &s["backup"];
+    if b.is_object() {
+        o["backupType"] = with_resource(
+            json!({
+                "maxBackups": b["keep"].as_u64().unwrap_or(0),
+                "backupTarget": b["to"].as_str().unwrap_or(""),
+                "clone": b["clone"].as_bool().unwrap_or(false),
+                "verify": b["verify"].as_bool().unwrap_or(false),
+            }),
+            b,
+        );
+    }
+    let x = &s["script"];
+    if x.is_object() {
         o["filemakerScriptType"] = json!({
             "resource": x["database"],
             "fmScriptName": x["script"],
             "fmScriptAccount": x["account"],
             "fmScriptParam": x["parameter"].as_str().unwrap_or(""),
-            "timeLimit": x["time_limit_minutes"].as_u64().unwrap_or(0),
+            "timeout": x["time_limit_minutes"].as_u64().unwrap_or(0),
             "autoAbort": x["abort"].as_bool().unwrap_or(false),
+        });
+    }
+    let v = &s["verify"];
+    if v.is_object() {
+        o["verifyType"] = with_resource(json!({}), v);
+    }
+    let m = &s["message"];
+    if m.is_object() {
+        o["messageType"] = with_resource(json!({"messageText": m["text"]}), m);
+    }
+    let y = &s["system_script"];
+    if y.is_object() {
+        o["systemScriptType"] = json!({
+            "osScript": y["script"],
+            "osScriptParam": y["parameter"].as_str().unwrap_or(""),
+            "timeout": y["time_limit_minutes"].as_u64().unwrap_or(0),
+            "autoAbort": y["abort"].as_bool().unwrap_or(false),
         });
     }
     o
@@ -779,9 +1041,9 @@ fn schedules(cfg: &Config, id: Option<&str>) -> Reply {
     };
     let list = j["schedules"].as_array().into_iter().flatten();
     match id {
-        None => ok(json!({"schedules": list.map(api_schedule).collect::<Vec<_>>()})),
+        None => ok(json!({"schedules": list.map(|s| api_schedule(cfg, s)).collect::<Vec<_>>()})),
         Some(id) => match list.into_iter().find(|s| same_id(s, id)) {
-            Some(s) => ok(json!({"schedule": api_schedule(s)})),
+            Some(s) => ok(json!({"schedule": api_schedule(cfg, s)})),
             None => reply(404, UNAVAILABLE, json!({})),
         },
     }
@@ -791,16 +1053,52 @@ fn same_id(s: &Json, id: &str) -> bool {
     s["id"].as_u64().is_some_and(|n| id.parse() == Ok(n))
 }
 
-/// `HH:MM` from a time stamp `YYYY-MM-DD HH:MM[:SS]` or a time.
+/// (`YYYY-MM-DD`, `HH:MM`) of a time stamp `YYYY-MM-DDTHH:MM:SS` (a space
+/// is taken for the `T`).
+fn stamp_parts(v: &Json) -> Option<(String, String)> {
+    let t = v.as_str()?.trim();
+    let (d, t) = t.split_once(['T', ' '])?;
+    crate::schedule::epoch_day(d)?;
+    Some((d.to_string(), hhmm(&json!(t))?))
+}
+
+/// `HH:MM` from a time `HH:MM[:SS]`.
 fn hhmm(v: &Json) -> Option<String> {
     let t = v.as_str()?.trim();
-    let t = t.rsplit(' ').next()?;
     let mut p = t.split(':');
     let (h, m) = (
         p.next()?.parse::<u32>().ok()?,
         p.next()?.parse::<u32>().ok()?,
     );
     (h < 24 && m < 60).then(|| format!("{h:02}:{m:02}"))
+}
+
+/// Copies the API fields `map` (API name, file name) of `from` into the
+/// file object `key` of `s`, and the resource (`resourceType`,
+/// `resource`) into its `databases`.
+fn merge(s: &mut Map<String, Json>, key: &str, from: &Json, map: &[(&str, &str)]) {
+    let mut o = s
+        .get(key)
+        .and_then(Json::as_object)
+        .cloned()
+        .unwrap_or_default();
+    for (api, file) in map {
+        if !from[*api].is_null() {
+            o.insert((*file).into(), from[*api].clone());
+        }
+    }
+    match from["resourceType"].as_str() {
+        Some("ALL_DB" | "DB_IN_FOLDER") => {
+            o.remove("databases");
+        }
+        Some("SINGLE_DB") => {
+            if let Some(n) = resource_name(&from["resource"]) {
+                o.insert("databases".into(), json!([n]));
+            }
+        }
+        _ => {}
+    }
+    s.insert(key.into(), Json::Object(o));
 }
 
 /// Applies the API fields of `b` onto the file's schedule object `s`.
@@ -810,21 +1108,50 @@ fn apply(s: &mut Map<String, Json>, b: &Json) -> Result<(), String> {
             s.insert(k.into(), b[k].clone());
         }
     }
-    if !b["startTimeStamp"].is_null() {
-        s.insert(
-            "at".into(),
-            json!(hhmm(&b["startTimeStamp"]).ok_or("startTimeStamp has no HH:MM time")?),
-        );
-    }
-    if b["daily"].is_object() {
-        s.remove("days");
-    }
-    if let Some(d) = b["weekly"]["daysOfTheWeek"].as_array() {
-        s.insert("days".into(), json!(d));
-    }
-    match &b["repeatTask"] {
-        Json::Null => {}
-        Json::Object(r) => {
+    for kind in ["onceType", "weeklyType", "everyndaysType"] {
+        let t = &b[kind];
+        if !t.is_object() {
+            continue;
+        }
+        if !t["startTimeStamp"].is_null() {
+            let (d, at) = stamp_parts(&t["startTimeStamp"])
+                .ok_or("startTimeStamp is not YYYY-MM-DDTHH:MM:SS")?;
+            s.insert("start".into(), json!(d));
+            s.insert("at".into(), json!(at));
+        } else if kind == "onceType" && !s.contains_key("start") {
+            return Err("onceType needs startTimeStamp".into());
+        }
+        for k in ["once", "days", "every_days", "every_minutes", "until"] {
+            s.remove(k);
+        }
+        match kind {
+            "onceType" => {
+                s.insert("once".into(), json!(true));
+                s.remove("end");
+            }
+            "weeklyType" => {
+                let d = t["daysOfTheWeek"]
+                    .as_array()
+                    .filter(|d| !d.is_empty())
+                    .ok_or("weeklyType needs daysOfTheWeek")?;
+                s.insert("days".into(), json!(d));
+            }
+            _ => {
+                if let Some(n) = t["dailyDays"].as_u64().filter(|n| *n > 1) {
+                    s.insert("every_days".into(), json!(n));
+                }
+            }
+        }
+        match t["endDate"].as_str() {
+            Some("") => {
+                s.remove("end");
+            }
+            Some(e) => {
+                s.insert("end".into(), json!(e));
+            }
+            None => {}
+        }
+        if let Json::Object(r) = &t["repeatTask"] {
             let n = r
                 .get("repeatFrequency")
                 .and_then(Json::as_u64)
@@ -839,67 +1166,90 @@ fn apply(s: &mut Map<String, Json>, b: &Json) -> Result<(), String> {
                 s.insert("until".into(), json!(t));
             }
         }
-        _ => {
-            s.remove("every_minutes");
-            s.remove("until");
-        }
     }
-    let b_ = &b["backupType"];
-    if b_.is_object() {
-        let mut o = s
-            .get("backup")
-            .and_then(Json::as_object)
-            .cloned()
-            .unwrap_or_default();
-        let map = [
-            ("maxBackups", "keep"),
-            ("backupTarget", "to"),
-            ("clone", "clone"),
-            ("verify", "verify"),
-            ("databases", "databases"),
-        ];
-        for (api, file) in map {
-            if !b_[api].is_null() {
-                o.insert(file.into(), b_[api].clone());
-            }
-        }
-        if b_["resourceType"] == "ALL_DB" {
-            o.remove("databases");
-        }
-        if o.get("to").is_some_and(|t| t == "") {
+    let x = &b["backupType"];
+    if x.is_object() {
+        merge(
+            s,
+            "backup",
+            x,
+            &[
+                ("maxBackups", "keep"),
+                ("backupTarget", "to"),
+                ("clone", "clone"),
+                ("verify", "verify"),
+            ],
+        );
+        if let Some(Json::Object(o)) = s.get_mut("backup")
+            && o.get("to").is_some_and(|t| t == "")
+        {
             o.remove("to");
         }
-        s.insert("backup".into(), Json::Object(o));
     }
     let x = &b["filemakerScriptType"];
     if x.is_object() {
-        let mut o = s
-            .get("script")
-            .and_then(Json::as_object)
-            .cloned()
-            .unwrap_or_default();
-        let map = [
-            ("resource", "database"),
-            ("fmScriptName", "script"),
-            ("fmScriptAccount", "account"),
-            ("fmScriptPassword", "password"),
-            ("fmScriptParam", "parameter"),
-            ("timeLimit", "time_limit_minutes"),
-            ("autoAbort", "abort"),
-        ];
-        for (api, file) in map {
-            if !x[api].is_null() {
-                o.insert(file.into(), x[api].clone());
-            }
+        merge(
+            s,
+            "script",
+            x,
+            &[
+                ("fmScriptName", "script"),
+                ("fmScriptAccount", "account"),
+                ("fmScriptPassword", "password"),
+                ("fmScriptParam", "parameter"),
+                ("timeout", "time_limit_minutes"),
+                ("autoAbort", "abort"),
+            ],
+        );
+        if let Some(n) = resource_name(&x["resource"])
+            && let Some(Json::Object(o)) = s.get_mut("script")
+        {
+            o.insert("database".into(), json!(n));
         }
-        s.insert("script".into(), Json::Object(o));
+    }
+    let x = &b["verifyType"];
+    if x.is_object() {
+        merge(s, "verify", x, &[]);
+    }
+    let x = &b["messageType"];
+    if x.is_object() {
+        merge(s, "message", x, &[("messageText", "text")]);
+    }
+    let x = &b["systemScriptType"];
+    if x.is_object() {
+        if !x["runOSScriptsAsUser"].is_null() {
+            return Err("runOSScriptsAsUser is not supported".into());
+        }
+        merge(
+            s,
+            "system_script",
+            x,
+            &[
+                ("osScript", "script"),
+                ("osScriptParam", "parameter"),
+                ("timeout", "time_limit_minutes"),
+                ("autoAbort", "abort"),
+            ],
+        );
     }
     Ok(())
 }
 
-/// Creates (`id` None, `kind` backup or filemakerscript), edits, runs
-/// (`"status": "RUNNING"`, to verify) or deletes (`kind` delete) a
-/// schedule, through the schedule file.
+/// The API object a new schedule of `kind` needs, and its file key.
+fn kind_key(kind: &str) -> Option<&'static str> {
+    Some(match kind {
+        "backup" => "backupType",
+        "filemakerscript" => "filemakerScriptType",
+        "message" => "messageType",
+        "systemscript" => "systemScriptType",
+        "verify" => "verifyType",
+        _ => return None,
+    })
+}
+
+/// Creates (`id` None, `kind` one of [`kind_key`]'s), duplicates (`kind`
+/// duplicate, `id` the source), edits, runs (`"status": "RUNNING"`) or
+/// deletes (`kind` delete) a schedule, through the schedule file.
 fn edit_schedules(cfg: &Config, id: Option<&str>, kind: &str, b: &Json) -> Reply {
     let path = match schedule_file(cfg) {
         Ok(p) => p,
@@ -914,11 +1264,26 @@ fn edit_schedules(cfg: &Config, id: Option<&str>, kind: &str, b: &Json) -> Reply
         return reply(500, UNAVAILABLE, json!({}));
     };
     let at = id.and_then(|id| list.iter().position(|s| same_id(s, id)));
+    let next = json!(
+        1 + list
+            .iter()
+            .filter_map(|s| s["id"].as_u64())
+            .max()
+            .unwrap_or(0)
+    );
     let new_id;
     match (id, at) {
         (Some(_), None) => return reply(404, UNAVAILABLE, json!({})),
         (Some(_), Some(i)) if kind == "delete" => {
             new_id = list.remove(i)["id"].clone();
+        }
+        (Some(_), Some(i)) if kind == "duplicate" => {
+            let mut copy = list[i].clone();
+            // ponytail: FileMaker Server's name for a copy to verify.
+            copy["name"] = json!(format!("{} copy", copy["name"].as_str().unwrap_or("")));
+            copy["id"] = next.clone();
+            new_id = next;
+            list.push(copy);
         }
         (Some(_), Some(i)) => {
             new_id = list[i]["id"].clone();
@@ -930,21 +1295,13 @@ fn edit_schedules(cfg: &Config, id: Option<&str>, kind: &str, b: &Json) -> Reply
             }
         }
         (None, _) => {
-            let needed = if kind == "backup" {
-                "backupType"
-            } else {
-                "filemakerScriptType"
+            let Some(needed) = kind_key(kind) else {
+                return reply(404, UNAVAILABLE, json!({}));
             };
             if !b[needed].is_object() {
                 return bad(&format!("{needed} is missing"));
             }
-            new_id = json!(
-                1 + list
-                    .iter()
-                    .filter_map(|s| s["id"].as_u64())
-                    .max()
-                    .unwrap_or(0)
-            );
+            new_id = next;
             let mut s = Map::new();
             s.insert("id".into(), new_id.clone());
             if let Err(e) = apply(&mut s, b) {
@@ -980,7 +1337,7 @@ fn edit_schedules(cfg: &Config, id: Option<&str>, kind: &str, b: &Json) -> Reply
     let shown = j["schedules"]
         .as_array()
         .and_then(|l| l.iter().find(|s| s["id"] == new_id))
-        .map(api_schedule);
+        .map(|s| api_schedule(cfg, s));
     if run {
         let name = shown
             .as_ref()
@@ -992,7 +1349,7 @@ fn edit_schedules(cfg: &Config, id: Option<&str>, kind: &str, b: &Json) -> Reply
     }
     match shown {
         Some(s) => ok(json!({"schedule": s})),
-        None => ok(json!({"schedule": {"id": new_id}})),
+        None => ok(json!({"schedule": {"id": new_id.to_string()}})),
     }
 }
 
@@ -1015,25 +1372,71 @@ mod tests {
     #[test]
     fn schedule_fields_to_file() {
         let mut s = Map::new();
+        // The shapes of the public Admin API reference.
         let b = json!({
-            "name": "Nightly", "enabled": false, "startTimeStamp": "2026-12-04 02:30:00",
-            "weekly": {"daysOfTheWeek": ["MON", "FRI"]},
-            "repeatTask": {"repeatFrequency": 2, "repeatInterval": "HOURS", "endTime": "06:30:00"},
-            "backupType": {"resourceType": "ALL_DB", "maxBackups": 3, "verify": true},
+            "name": "Nightly", "enabled": false,
+            "weeklyType": {"daysOfTheWeek": ["MON", "FRI"], "startTimeStamp": "2026-12-04T02:30:00",
+                "endDate": "2027-01-31",
+                "repeatTask": {"repeatFrequency": 2, "repeatInterval": "HOURS", "endTime": "06:30:00"}},
+            "backupType": {"resourceType": "SINGLE_DB", "resource": "filelinux:/opt/Databases/Test.fmp12",
+                "maxBackups": 3, "verify": true, "backupTarget": ""},
         });
         assert!(apply(&mut s, &b).is_ok());
         let f = Json::Object(s);
         let file = json!({"schedules": [f.clone()]});
-        assert_eq!(f["at"], "02:30");
+        assert_eq!(
+            (&f["at"], &f["start"], &f["end"]),
+            (&json!("02:30"), &json!("2026-12-04"), &json!("2027-01-31"))
+        );
         assert_eq!(f["every_minutes"], 120);
         assert_eq!(f["until"], "06:30");
         assert_eq!(f["backup"]["keep"], 3);
+        assert_eq!(f["backup"]["databases"], json!(["Test.fmp12"]));
+        assert!(f["backup"].get("to").is_none());
         let text = file.to_string();
         let parsed = crate::schedule::parse(&text).unwrap_or_default();
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].days, 0b100010);
-        let back = api_schedule(&file["schedules"][0]);
-        assert_eq!(back["weekly"]["daysOfTheWeek"], json!(["MON", "FRI"]));
+        let cfg = Config::new("t".into(), Default::default());
+        let back = api_schedule(&cfg, &file["schedules"][0]);
+        let w = &back["weeklyType"];
+        assert_eq!(w["daysOfTheWeek"], json!(["MON", "FRI"]));
+        assert_eq!(w["startTimeStamp"], "2026-12-04T02:30:00");
+        assert_eq!(w["repeatTask"]["repeatInterval"], "HOURS");
+        assert_eq!(w["repeatTask"]["repeatFrequency"], 2);
         assert_eq!(back["backupType"]["maxBackups"], 3);
+        assert_eq!(back["backupType"]["resourceType"], "SINGLE_DB");
+
+        // Once, every N days, and the other kinds.
+        let mut s = Map::new();
+        let b = json!({"name": "Notice", "onceType": {"startTimeStamp": "2026-12-24 17:00:00"},
+            "messageType": {"resourceType": "ALL_DB", "messageText": "Closing early"}});
+        assert!(apply(&mut s, &b).is_ok());
+        assert_eq!(
+            (&s["once"], &s["message"]["text"]),
+            (&json!(true), &json!("Closing early"))
+        );
+        let b =
+            json!({"everyndaysType": {"startTimeStamp": "2026-12-01T08:00:00", "dailyDays": 3}});
+        assert!(apply(&mut s, &b).is_ok());
+        assert!(s.get("once").is_none());
+        assert_eq!(s["every_days"], 3);
+        let back = api_schedule(&cfg, &Json::Object(s.clone()));
+        assert_eq!(back["everyndaysType"]["dailyDays"], 3);
+        assert_eq!(back["messageType"]["messageText"], "Closing early");
+        let b = json!({"systemScriptType": {"osScript": "x.sh",
+            "runOSScriptsAsUser": {"osScriptAccount": "a", "osScriptPassword": "b"}}});
+        assert!(apply(&mut s, &b).is_err());
+        assert!(apply(&mut Map::new(), &json!({"onceType": {}})).is_err());
+    }
+
+    #[test]
+    fn stored_zip() {
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+        let z = zip_one("a.fmp12", b"hello").unwrap_or_default();
+        assert_eq!(&z[..4], b"PK\x03\x04");
+        assert_eq!(&z[z.len() - 22..z.len() - 18], b"PK\x05\x06");
+        let at = 30 + "a.fmp12".len();
+        assert_eq!(&z[at..at + 5], b"hello");
     }
 }

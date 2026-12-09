@@ -9,7 +9,7 @@ use serde_json::json;
 
 const USAGE: &str = "usage: basecraft-server [--port N] [--bind IP] [--name NAME] [--databases DIR]
                        [--tls-cert PEM --tls-key PEM | --tls-self-signed] [--https-port N] [--max-body-mb N]
-                       [--backups DIR] [--schedules FILE]
+                       [--backups DIR] [--schedules FILE] [--scripts-dir DIR]
                        [--allow-ip CIDR,...] [--deny-ip CIDR,...] [--max-clients N]
                        [--idle-minutes N] [--list-all-files] [--admin FILE]
                        [--config FILE] [--logs DIR]
@@ -165,6 +165,7 @@ fn apply_args(st: &mut Settings, mut args: impl Iterator<Item = String>) -> Resu
             "--databases" => ("server", "databases", json!(v)),
             "--backups" => ("server", "backups", json!(v)),
             "--schedules" => ("server", "schedules", json!(v)),
+            "--scripts-dir" => ("server", "scriptsDir", json!(v)),
             "--admin" => ("server", "admin", json!(v)),
             "--logs" => ("server", "logs", json!(v)),
             "--tls-cert" => ("server", "tlsCert", json!(v)),
@@ -246,7 +247,8 @@ fn main() -> ExitCode {
     let self_signed = st.flag("server", "tlsSelfSigned");
     let max_body = st.int("server", "maxBodyMB") << 20;
     let backups = path("backups");
-    let schedules = path("schedules").filter(|_| st.flag("general", "useSchedules"));
+    let scripts_dir = path("scriptsDir");
+    let schedules = path("schedules");
     let mut access = basecraft_server::access::Access::default();
     for (key, to) in [("allowIP", &mut access.allow), ("denyIP", &mut access.deny)] {
         for x in st.list("security", key) {
@@ -380,11 +382,11 @@ fn main() -> ExitCode {
     };
     let mut scheduler = None;
     if backups.is_some() || schedules.is_some() {
-        let s = Arc::new(basecraft_server::schedule::Scheduler::new(
-            host.clone(),
-            schedules,
-            backups,
-        ));
+        let mut s = basecraft_server::schedule::Scheduler::new(host.clone(), schedules, backups);
+        s.scripts_dir = scripts_dir;
+        // general.useSchedules off: loaded but paused (the Admin API turns it on).
+        s.paused = (!st.flag("general", "useSchedules")).into();
+        let s = Arc::new(s);
         s.spawn();
         s.console();
         scheduler = Some(s);

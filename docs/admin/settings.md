@@ -43,7 +43,7 @@ One JSON file, named with `--config FILE`, read at start. Every key is optional;
 
 | Setting | Command line | Effect |
 |---|---|---|
-| `server.*` | `--name`, `--bind`, `--port`, `--https-port`, `--databases`, `--backups`, `--schedules`, `--admin`, `--logs`, `--tls-cert`, `--tls-key`, `--tls-self-signed`, `--max-body-mb` | as the options |
+| `server.*` | `--name`, `--bind`, `--port`, `--https-port`, `--databases`, `--backups`, `--schedules`, `--scripts-dir` (`scriptsDir`), `--admin`, `--logs`, `--tls-cert`, `--tls-key`, `--tls-self-signed`, `--max-body-mb` | as the options |
 | `general.maxFiles` | — | files past this number (in name order) are not hosted |
 | `general.maxProConnections` | `--max-clients` | FileMaker Pro clients logged in at once (0: no limit); a change applies at once |
 | `general.openDatabasesOnStart` | — | off: every file starts closed (open it with the Admin API or `fmsadmin open`) |

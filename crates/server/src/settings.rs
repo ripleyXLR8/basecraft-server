@@ -27,6 +27,7 @@ const SPEC: &[(&str, &str, Kind)] = &[
     ("server", "databases", Kind::Text),
     ("server", "backups", Kind::Text),
     ("server", "schedules", Kind::Text),
+    ("server", "scriptsDir", Kind::Text),
     ("server", "admin", Kind::Text),
     ("server", "logs", Kind::Text),
     ("server", "tlsCert", Kind::Text),
@@ -58,7 +59,8 @@ fn defaults() -> Json {
     json!({
         "server": {
             "name": null, "bind": "0.0.0.0", "port": 5003, "httpsPort": 443,
-            "databases": null, "backups": null, "schedules": null, "admin": null,
+            "databases": null, "backups": null, "schedules": null, "scriptsDir": null,
+            "admin": null,
             "logs": null, "tlsCert": null, "tlsKey": null, "tlsSelfSigned": false,
             "maxBodyMB": 256,
         },

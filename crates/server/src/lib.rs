@@ -140,6 +140,12 @@ impl Config {
             std::sync::atomic::Ordering::Relaxed,
         );
         self.admin_api.set_data_api(s.flag("dataAPI", "enabled"));
+        if let Some(sch) = &self.scheduler {
+            sch.paused.store(
+                !s.flag("general", "useSchedules"),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
         logs::event(
             logs::INFO,
             0,

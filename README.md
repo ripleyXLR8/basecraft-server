@@ -9,7 +9,7 @@ A server, written in Rust, that hosts FileMaker `.fmp12` files for several users
 ```
 basecraft-server --databases DIR [--bind IP] [--port 5003] [--name NAME]
                  [--tls-cert PEM --tls-key PEM | --tls-self-signed] [--https-port 443]
-                 [--max-body-mb 256] [--backups DIR] [--schedules FILE]
+                 [--max-body-mb 256] [--backups DIR] [--schedules FILE] [--scripts-dir DIR]
                  [--allow-ip CIDR,...] [--deny-ip CIDR,...] [--max-clients N]
                  [--idle-minutes N] [--list-all-files] [--admin FILE]
                  [--config FILE] [--logs DIR]
@@ -35,11 +35,11 @@ curl -k -u odata "https://host/fmi/odata/v4/Contacts/Contacts?\$filter=City%20eq
 
 Back up the folder first: commits are written to the files.
 
-Backups ([docs/admin/backups.md](docs/admin/backups.md)): `--backups DIR` is the backup folder; typing `backup` in the server's console copies every hosted file into a `Backup_<date>_<time>` folder while the files stay open. `--schedules FILE` names a JSON file of backup and script schedules (daily, weekly, every N minutes; keep N, verify, clone; scripts run as an account). `basecraft-server backup` backs up a database folder from the command line.
+Backups ([docs/admin/backups.md](docs/admin/backups.md)): `--backups DIR` is the backup folder; typing `backup` in the server's console copies every hosted file into a `Backup_<date>_<time>` folder while the files stay open. `--schedules FILE` names a JSON file of schedules: backups (keep N, verify, clone), FileMaker scripts run as an account, database verification, messages, and programs of the `--scripts-dir` folder; once, daily, weekly, every N days or every N minutes. `basecraft-server backup` backs up a database folder from the command line.
 
 Network access ([docs/admin/security.md](docs/admin/security.md)): FileMaker Pro clients need an account whose privilege set has `fmapp`, Data API callers one with `fmrest`; the Hosts dialog lists only the files the account can open (`--list-all-files` lists them all). `--allow-ip` and `--deny-ip` take IPv4 and IPv6 addresses or ranges (`10.0.0.0/8`, `fe80::/10`) and apply to port 5003 and the HTTPS port; a refused client's connection is closed at once. `--max-clients` limits the FileMaker Pro clients logged in at once (others get error 812), and `--idle-minutes` disconnects idle clients whose privilege set has "Disconnect user from server when idle". For example, `--allow-ip 192.168.1.0/24 --deny-ip 192.168.1.66 --max-clients 20 --idle-minutes 60`.
 
-Admin API ([docs/admin/admin-api.md](docs/admin/admin-api.md)): `basecraft-server admin-password --user admin --file admin.json` reads a password on standard input and writes the server administrator's name and password hash; start the server with `--admin admin.json`. The FileMaker Admin API v2 at `/fmi/admin/api/v2/` on the HTTPS port then stops and starts the server, opens, closes, pauses, resumes and removes databases (a removed file moves into `Removed_by_admin` inside the database folder), lists and disconnects FileMaker Pro clients, edits and runs the schedules of `--schedules`, and turns the Data API on or off. For example:
+Admin API ([docs/admin/admin-api.md](docs/admin/admin-api.md)): `basecraft-server admin-password --user admin --file admin.json` reads a password on standard input and writes the server administrator's name and password hash; start the server with `--admin admin.json`. The FileMaker Admin API v2 at `/fmi/admin/api/v2/` on the HTTPS port then stops and starts the server, opens, closes, pauses, resumes and removes databases (a removed file moves into `Removed_by_admin` inside the database folder), lists and disconnects FileMaker Pro clients, edits and runs the schedules of `--schedules`, downloads and uploads database files, changes the general and security settings, and turns the Data API on or off. For example:
 
 ```
 curl -k -X POST https://host/fmi/admin/api/v2/user/auth -u admin

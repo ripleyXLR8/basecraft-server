@@ -129,6 +129,14 @@ JSON, given with `--schedules`:
 | `script.account`, `password` | The account the script runs as, as in a client's login. Keep the file readable by the server's user only. |
 | `script.time_limit_minutes` | 0: none. |
 | `script.abort` | With a time limit: a run past it is aborted and its changes are not saved. |
+| `start`, `end` | `YYYY-MM-DD`: the first and last day the schedule may run. |
+| `once` | `true`: runs on `start` only, at `at` (`days` is ignored). |
+| `every_days` | 1 to 999: every N days from `start` (FileMaker Server's "every N days"). |
+| `verify.databases` | A verify schedule: the files to check (all hosted files by default), §3.2. |
+| `message.text`, `message.databases` | A message schedule, §3.3. |
+| `system_script.script`, `parameter`, `time_limit_minutes`, `abort` | A system-script schedule, §3.4. |
+
+A schedule has exactly one of `backup`, `script`, `verify`, `message` and `system_script`.
 
 Each schedule runs at most once in a minute. If the scheduler missed minutes (a long task, the computer asleep), each schedule due in them runs once when it wakes; runs missed while the server was stopped are not made up. One task runs at a time.
 
@@ -137,6 +145,22 @@ Each schedule runs at most once in a minute. If the scheduler missed minutes (a 
 The script runs like Perform Script on Server ([scripts.md](../protocol/scripts.md)): in a session of its own, logged in with the schedule's account, from the file's first layout, with the steps FileMaker Server does not run returning error 3. The records it changes are saved and announced to every client of the file, which refresh as after another user's commit. A record another user has open is not overwritten: nothing is saved and the run fails with error 301. A wrong password or a missing script fails the run.
 
 Limit: the script engine cannot be stopped mid-script, so a run past its time limit runs to its end; with `abort` its changes are then dropped.
+
+### 3.2 Verify schedules
+
+Each open or paused file named (all by default) is read under its store lock, so no commit is half in it, and goes through BaseCraft's consistency check, as a backup's verify does. Files stay open: FileMaker Server closes a file to verify it and opens it again, and can send its clients a message first. Each file's result is logged; the run fails if one fails.
+
+### 3.3 Message schedules
+
+The message is logged with the number of FileMaker Pro sessions of the files named (all by default). It is not shown in FileMaker Pro: how FileMaker Server delivers a message to a client was not captured.
+
+### 3.4 System-script schedules
+
+```
+basecraft-server --databases DIR --schedules FILE --scripts-dir DIR
+```
+
+`script` is a file name in the folder given by `--scripts-dir` (FileMaker Server's `Scripts` folder): no folder part, not starting with a dot. The program runs directly, without a shell, in that folder, with `parameter` split at white space as its arguments, and with the server's user. A run succeeds when the program exits with 0. With `time_limit_minutes` and `abort`, a program still running past the limit is stopped. Without `--scripts-dir` the run fails. Running as another user (FileMaker Server's "Run as user") is not supported.
 
 ## 4. Log
 
@@ -152,6 +176,7 @@ Schedule events go to the server's standard error and, with a logs folder, to `E
 
 - Progressive backups (§1.2).
 - Cancel a running backup; keep cancelled runs.
-- Schedules that run once on a date, or every N hours (use `every_minutes`); verify-only, system-script and message schedules.
+- Script sequences (a FileMaker script between a pre- and a post-system script); system scripts run as another user; e-mail notifications.
+- Messages shown in FileMaker Pro (§3.3).
 - Hard links for container files (they are copied on every run).
-- The Admin API and `fmsadmin` commands for backups and schedules (API-03, ADM-02).
+- The `fmsadmin` commands for backups and schedules (ADM-02). The Admin API calls are in [admin-api.md](admin-api.md) §2.6.
