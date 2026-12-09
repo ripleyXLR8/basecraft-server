@@ -11,10 +11,15 @@ use basecraft_wire::giop::{self, Message, MsgType, RequestHeader};
 use basecraft_wire::{Decoder, Encoder};
 
 fn start(idle: Duration) -> std::net::SocketAddr {
+    start_with(idle, 0)
+}
+
+fn start_with(idle: Duration, giop_fragment: usize) -> std::net::SocketAddr {
     let l = TcpListener::bind("127.0.0.1:0").unwrap_or_else(|e| panic!("{e}"));
     let addr = l.local_addr().unwrap_or_else(|e| panic!("{e}"));
     let mut c = Config::new("test-host".into(), Arc::new(Host::default()));
     c.idle_timeout = idle;
+    c.giop_fragment = giop_fragment;
     let c = Arc::new(c);
     std::thread::spawn(move || serve(l, c));
     addr
@@ -267,4 +272,45 @@ fn idle_connection_gets_close_connection() {
     let mut buf = Vec::new();
     c.s.read_to_end(&mut buf).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(buf, hex("47494f50 01020105 00000000"));
+}
+
+#[test]
+fn long_replies_go_out_in_fragments() {
+    // NET-01 B-22 with `--giop-fragment 16`: the Connect reply comes as a
+    // Reply flagged "more fragments" (flags 03) and Fragments (type 7)
+    // carrying the request_id, and joins into a normal reply.
+    let addr = start_with(Duration::from_secs(5), 16);
+    let mut c = Client::connect(addr);
+    let req = c.request_raw(fm::OBJECT_KEY, "Connect", &v1_connect_body(), false);
+    c.send(&req);
+    let mut raw = Vec::new();
+    let mut parts = 0;
+    loop {
+        let mut h = [0u8; 12];
+        c.s.read_exact(&mut h).unwrap_or_else(|e| panic!("{e}"));
+        let size = u32::from_le_bytes([h[8], h[9], h[10], h[11]]) as usize;
+        let mut body = vec![0; size];
+        c.s.read_exact(&mut body).unwrap_or_else(|e| panic!("{e}"));
+        if parts == 0 {
+            assert_eq!(&h[4..8], &[1, 2, 3, 1]);
+            assert_eq!(size, 16);
+        } else {
+            assert_eq!(h[7], 7);
+            assert_eq!(body[..4], 2u32.to_le_bytes());
+        }
+        parts += 1;
+        raw.extend_from_slice(&h);
+        raw.extend_from_slice(&body);
+        if h[6] & 2 == 0 {
+            break;
+        }
+    }
+    assert!(parts > 2);
+    let m = giop::read_message(&mut &raw[..], 1 << 20)
+        .unwrap_or_else(|e| panic!("{e}"))
+        .unwrap_or_else(|| panic!("no message"));
+    assert_eq!(connect_id(&m).1, "test-host");
+    // Short replies stay whole.
+    let m = c.is_a();
+    assert_eq!(m.data.len(), 12 + 13);
 }

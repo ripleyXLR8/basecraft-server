@@ -6,6 +6,7 @@ use std::sync::Arc;
 use basecraft_server::{Config, hosting, random_u64, serve, tls};
 
 const USAGE: &str = "usage: basecraft-server [--port N] [--bind IP] [--name NAME] [--databases DIR]                      [--tls-cert PEM --tls-key PEM | --tls-self-signed] [--https-port N] [--max-body-mb N]
+                       [--giop-fragment OCTETS]
                        [--backups DIR] [--schedules FILE]
                        [--allow-ip CIDR,...] [--deny-ip CIDR,...] [--max-clients N]
                        [--idle-minutes N] [--list-all-files] [--admin FILE]
@@ -143,6 +144,7 @@ fn main() -> ExitCode {
     let mut key: Option<PathBuf> = None;
     let mut self_signed = false;
     let mut max_body = basecraft_server::DEFAULT_MAX_BODY;
+    let mut giop_fragment = 0usize;
 
     let mut backups: Option<PathBuf> = None;
     let mut schedules: Option<PathBuf> = None;
@@ -173,6 +175,7 @@ fn main() -> ExitCode {
             ("--port", Some(v)) => v.parse().map(|p| port = p).is_ok(),
             ("--https-port", Some(v)) => v.parse().map(|p| https_port = p).is_ok(),
             ("--max-body-mb", Some(v)) => v.parse::<u64>().map(|m| max_body = m << 20).is_ok(),
+            ("--giop-fragment", Some(v)) => v.parse().map(|n| giop_fragment = n).is_ok(),
             ("--bind", Some(v)) => v.parse().map(|b| bind = b).is_ok(),
             ("--allow-ip" | "--deny-ip", Some(v)) => match basecraft_server::access::parse_list(&v)
             {
@@ -337,6 +340,7 @@ fn main() -> ExitCode {
     config.tls = tls;
     config.https_port = https_port;
     config.max_body = max_body;
+    config.giop_fragment = giop_fragment;
     let show = |l: &[basecraft_server::access::Net]| {
         l.iter()
             .map(|n| n.to_string())
