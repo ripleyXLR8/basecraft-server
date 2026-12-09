@@ -806,7 +806,9 @@ fn allowed(cfg: &Config, r: &Role, method: &str, rest: &[&str]) -> bool {
         (_, ["databases", ..] | ["clients", ..]) => r.has(Database),
         _ if r.has(Schedule) => matches!(rest, ["schedules", ..]),
         ("POST", ["schedules", "backup"]) => r.has(ScheduleBackup),
-        ("POST", ["schedules", "filemakerscript" | "scriptsequence"]) => r.has(ScheduleScript),
+        // A sequence runs system programs, as a system script does: the
+        // full schedule privilege only.
+        ("POST", ["schedules", "filemakerscript"]) => r.has(ScheduleScript),
         ("PATCH" | "DELETE", ["schedules", id]) => match schedule_kind(cfg, id) {
             Some("backup") => r.has(ScheduleBackup),
             Some("script") => r.has(ScheduleScript),
@@ -816,7 +818,8 @@ fn allowed(cfg: &Config, r: &Role, method: &str, rest: &[&str]) -> bool {
     }
 }
 
-/// `backup` or `script`: the kind of schedule `id` in the schedule file.
+/// `backup` or `script` (a FileMaker script alone; a sequence also runs
+/// system programs): the kind of schedule `id` in the schedule file.
 fn schedule_kind(cfg: &Config, id: &str) -> Option<&'static str> {
     let path = schedule_file(cfg).ok()?;
     let _one = cfg.admin_api.schedule_edit.lock();
@@ -824,7 +827,7 @@ fn schedule_kind(cfg: &Config, id: &str) -> Option<&'static str> {
     let s = j["schedules"].as_array()?.iter().find(|s| same_id(s, id))?;
     if s["backup"].is_object() {
         Some("backup")
-    } else if s["script"].is_object() || s["sequence"].is_object() {
+    } else if s["script"].is_object() {
         Some("script")
     } else {
         None

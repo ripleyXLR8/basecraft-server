@@ -820,6 +820,54 @@ fn administrator_roles() {
     let (st, j) = call(t.addr, "POST", "/schedules/backup", &ops, Some(backup));
     assert_eq!(st, 200, "{j}");
 
+    // A script-only role: no script sequence, which runs system programs.
+    let scr = json!({"name": "scr", "password": "scr pass 1", "homeFolder": "",
+                     "sched_script_pri": true});
+    let (st, j) = call(t.addr, "POST", "/server/adminrole", &root, Some(scr));
+    assert_eq!(st, 200, "{j}");
+    let (_, j) = call(
+        t.addr,
+        "POST",
+        "/user/auth",
+        &basic("scr", "scr pass 1"),
+        None,
+    );
+    let scr = format!(
+        "Bearer {}",
+        j["response"]["token"].as_str().unwrap_or_default()
+    );
+    let seq = json!({"name": "Seq", "scriptSequenceType": {
+        "resource": "file:Test.fmp12", "fmScriptName": "Add", "fmScriptAccount": "Admin",
+        "osScript": "tidy.sh"}});
+    let (st, _) = call(
+        t.addr,
+        "POST",
+        "/schedules/scriptsequence",
+        &scr,
+        Some(seq.clone()),
+    );
+    assert_eq!(st, 403);
+    let (st, j) = call(
+        t.addr,
+        "POST",
+        "/schedules/scriptsequence",
+        &root,
+        Some(seq),
+    );
+    assert_eq!(st, 200, "{j}");
+    let seq_url = format!(
+        "/schedules/{}",
+        j["response"]["schedule"]["id"].as_str().unwrap_or_default()
+    );
+    let rename = json!({"name": "Mine"});
+    assert_eq!(call(t.addr, "PATCH", &seq_url, &scr, Some(rename)).0, 403);
+    assert_eq!(call(t.addr, "DELETE", &seq_url, &scr, None).0, 403);
+    let del = json!({"names": ["scr"]});
+    assert_eq!(
+        call(t.addr, "DELETE", "/server/adminrole", &root, Some(del)).0,
+        200
+    );
+
     // Privilege taken away; a home folder elsewhere hides the files.
     let edit = json!({"id": id, "db_pri": false, "homeFolder": "filelinux:/elsewhere/"});
     assert_eq!(
