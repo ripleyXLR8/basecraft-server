@@ -13,6 +13,8 @@ These pages describe the protocol that FileMaker Pro 26 uses to work with a file
 | [notifications.md](notifications.md) | two clients: record in use, change notifications, resumption after a lost connection |
 | [schema.md](schema.md) | schema edits: uploads, `UPDATE_TABLE`, structure steps of `QUERY`, cache checks, what the host changes itself |
 | [tls.md](tls.md) | TLS on port 5003: when it starts, what the client offers, certificates, fallback to clear |
+| [https-tunnel.md](https-tunnel.md) | the HTTPS tunnel: switching it on, the WebSocket upgrade on port 443, framing of GIOP messages |
+| [client-cache.md](client-cache.md) | the persistent client cache: cold and warm opens, `COMPARE_MOD_COUNTS` for structure and records, file identity |
 | [authentication.md](authentication.md) | how account names and passwords are protected on the wire, recovered by the host and checked against the file, with test vectors |
 | this page | the layers and the session sequence, step by step |
 
