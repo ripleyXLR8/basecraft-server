@@ -30,9 +30,9 @@ The reference lists many more calls (certificates, plug-ins, standby, licences, 
 
 ## 2. What basecraft-server does
 
-### 2.1 The administrator
+### 2.1 The administrators
 
-There is one server administrator, kept in a JSON file: a name and a password hash, never the password.
+The root administrator and the administrator roles are kept in one JSON file: names and password hashes, never a password.
 
 ```
 basecraft-server admin-password --user admin --file admin.json     (password on standard input)
@@ -42,7 +42,31 @@ basecraft-server --databases DIR --admin admin.json …
 - The hash is PBKDF2-HMAC-SHA256 with a random 16-octet salt and 600 000 rounds, stored as `pbkdf2-sha256$<rounds>$<salt>$<hash>`. The comparison takes the same time whatever the name or password.
 - The password needs at least 8 characters. Neither the password nor a whole token is ever logged: the log shows a token's first 6 characters.
 - Without `--admin`, every Admin API login is refused.
-- Not yet: more than one administrator, roles, lock-out after failed logins (SEC-05).
+- `admin-password` writes the root administrator and keeps the roles already in the file.
+- **Roles** (public Claris documentation, `/server/adminrole`). Each role is an administrator of its own: a name, a password (hashed like the root's), a home folder and privileges. It logs in with `POST /user/auth` like the root administrator. The file holds them under `"roles"`: `{"id", "name", "password": <hash>, "homeFolder", "privileges": [...], "xauthGroup"}`.
+
+| Call | basecraft-server |
+|---|---|
+| `GET /server/adminrole` | the roles: `id`, `name`, `homeFolder`, `privileges`, `xauthGroup`; never a password |
+| `POST /server/adminrole` | `name`, `password` (at least 8 characters), `homeFolder` required; `db_pri`, `sched_pri`, `sched_backup_pri`, `sched_verify_pri`, `sched_script_pri`, `log_pri`; a name already used (the root's included) gets 400. Returns the roles |
+| `PATCH /server/adminrole` | `id` and the fields to change |
+| `DELETE /server/adminrole` | `names` and/or `ids` (JSON body); a role's tokens stop working at once |
+| `POST /server/rootadmin` | `newUsername`, `newPassword`, with `currentUsername` and `currentPassword`; wrong current ones: 401. The reply never carries the password (the reference's example echoes it) |
+
+The privilege names in a role's `privileges` are `DATABASE`, `SCHEDULE`, `SCHEDULE_BACKUP`, `SCHEDULE_VERIFY`, `SCHEDULE_SCRIPT` and `LOG` (only `SCHEDULE_BACKUP` appears in the reference; the others to verify).
+
+What a role may do:
+
+| Calls | Needs |
+|---|---|
+| Every `GET`, except the role list and the certificate | nothing |
+| `PATCH`, `DELETE /databases…`, `DELETE /clients/…` | `db_pri` |
+| Schedule changes | `sched_pri`; or `sched_backup_pri` for backup schedules, `sched_script_pri` for script schedules |
+| Server status, settings, roles, root administrator, certificates | the root administrator only |
+
+A role whose `homeFolder` is not empty sees only the databases whose folder (as `GET /databases` shows it, `filewin:/…` or `filelinux:…`) starts with it; the others are neither listed nor reachable by id. A refused call gets 403 with code `9`.
+
+- **Lock-out.** After 5 failed logins in a row with the same name (each within 15 minutes of the one before; `--lockout` and `--lockout-minutes` change both, as for FileMaker Pro clients, [security.md](security.md) §2.7), that name gets 401 with code `214` ("Too many login attempts"), right password or not, until 15 minutes after its last failure. Other names are not affected.
 
 ### 2.2 Transport and sessions
 
@@ -53,6 +77,8 @@ basecraft-server --databases DIR --admin admin.json …
 | Case | HTTP | `code` |
 |---|---|---|
 | Missing or wrong credentials | 401 | `212` |
+| Name locked out after failed logins | 401 | `214` |
+| A role without the privilege | 403 | `9` |
 | Missing, unknown, lapsed or ended token | 401 | `952` |
 | Body not a JSON object, value not accepted | 400 | `960` |
 | Unknown database id | 404 | `802` |
@@ -74,8 +100,9 @@ The network access settings of [security.md](security.md) (address lists, idle t
 
 ### 2.4 Databases
 
-- `GET /databases` lists the hosted files: `status` is `NORMAL` (open), `PAUSED` or `CLOSED` (spelling to verify), `clients` counts the FileMaker Pro sessions that have the file open, `enabledExtPrivileges` the extended privileges given to at least one privilege set, `folder` the database folder as a `filewin:/` or `filelinux:` path. Encrypted files are not hosted yet, so `isEncrypted` is false.
+- `GET /databases` lists the hosted files: `status` is `NORMAL` (open), `PAUSED` or `CLOSED` (spelling to verify), `clients` counts the FileMaker Pro sessions that have the file open, `enabledExtPrivileges` the extended privileges given to at least one privilege set, `folder` the database folder as a `filewin:/` or `filelinux:` path. `isEncrypted`, `hasSavedDecryptKey` and `decryptHint` describe encrypted files (SEC-04).
 - `PATCH /databases/{id}`: `OPENED`, `PAUSED`, `RESUMED` and `CLOSED` follow HOST-01's states; `FLUSHED` succeeds on an open or paused file (every commit is already on disk); `PRESNAPSHOT` gets 400. The call returns once it is done. `messageText` is logged.
+- **Encrypted files** (SEC-04, [security.md](security.md) §2.8). `OPENED` takes `key`, the encryption password, and `saveKey`: `true` writes it to the key file (`--ear-keys`, 400 without one), `false` removes it from there. Without `key` the saved password is used; with neither, or with a wrong one, the call gets 400 and the file stays closed (the reference says FileMaker Server answers 0 even for a wrong key; basecraft-server says so instead). `PATCH /databases` with `OPENED` leaves encrypted files it cannot open closed.
 - **Close.** The file stops taking commands, and every FileMaker Pro session that has it open is disconnected as in §2.5. Its Data API sessions get errors until it opens again. A session that tries to open it gets "file not found".
 - `PATCH /databases` does the same for every file and lists each one's new status. A file whose state does not allow the change is left as it is.
 - **Removal.** `DELETE /databases/{id}` needs a closed file (409 otherwise). The file moves into `Removed_by_admin/` inside the database folder, under a new name (`Name 2.fmp12`…) if that one is taken. Nothing is deleted, and nothing moves outside the database folder. The file is no longer listed or opened. Hosting it again means moving it back and restarting.
@@ -107,6 +134,19 @@ How the API fields map onto the file (field names to verify):
 - `DELETE /schedules/{id}` removes it from the file.
 - The script password is written to the file, as for a schedule written by hand, but never returned by the API.
 
-### 2.7 Not supported
+### 2.7 Certificates (SEC-02)
 
-Licences, certificates, plug-ins, standby, notifications, the other web publishing switches, uploading and downloading databases, and setting changes other than those above get 501.
+With a certificate folder (`--certs DIR`, [security.md](security.md) §3), the root administrator has:
+
+| Call | basecraft-server |
+|---|---|
+| `GET /server/certificate/info` | `certificate`: `subjectName`, `issuerName`, and (ours) `expirationDate` (UTC) and `expired` |
+| `PATCH /server/certificate/csr` | `subject`: base64 of `/CN=host/O=…/OU=…/C=…/ST=…/L=…`; `ecparam` `prime256v1` (default) or `secp384r1` (`secp521r1`: 400). Makes a key and a signing request in the folder and returns the request as `csr` (PEM). The key is not encrypted with `password` |
+| `PATCH /server/certificate/import` | `certificate`, `privateKey` (optional after a signing request made here: that key is used), `intermediateCertificates`, `expiredCertificate`. The key must fit the certificate, and an expired certificate needs `expiredCertificate: true`; otherwise 400. The certificate is presented at once, on port 5003 and the HTTPS port: a renewal is the same call. An encrypted private key gets 400 |
+| `DELETE /server/certificate/delete` | removes the imported certificate: a self-signed one is presented; 404 if there was none |
+
+Without `--certs` these calls get 409. `importcertfiles` (multipart) and the Let's Encrypt calls get 501.
+
+### 2.8 Not supported
+
+Licences, plug-ins, standby, notifications, the other web publishing switches, uploading and downloading databases, and setting changes other than those above get 501.

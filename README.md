@@ -12,7 +12,10 @@ basecraft-server --databases DIR [--bind IP] [--port 5003] [--name NAME]
                  [--max-body-mb 256] [--backups DIR] [--schedules FILE]
                  [--allow-ip CIDR,...] [--deny-ip CIDR,...] [--max-clients N]
                  [--idle-minutes N] [--list-all-files] [--admin FILE]
+                 [--certs DIR] [--ear-keys FILE] [--lockout N] [--lockout-minutes N]
 basecraft-server admin-password --user NAME --file FILE
+basecraft-server certificate request --certs DIR --subject /CN=HOST[/O=…]
+basecraft-server certificate import --certs DIR --cert PEM [--chain PEM] [--key PEM]
 basecraft-server backup --databases DIR --to DIR [--name NAME] [--keep N] [--verify] [--clone]
 ```
 
@@ -31,7 +34,9 @@ Backups ([docs/admin/backups.md](docs/admin/backups.md)): `--backups DIR` is the
 
 Network access ([docs/admin/security.md](docs/admin/security.md)): FileMaker Pro clients need an account whose privilege set has `fmapp`, Data API callers one with `fmrest`; the Hosts dialog lists only the files the account can open (`--list-all-files` lists them all). `--allow-ip` and `--deny-ip` take IPv4 and IPv6 addresses or ranges (`10.0.0.0/8`, `fe80::/10`) and apply to port 5003 and the HTTPS port; a refused client's connection is closed at once. `--max-clients` limits the FileMaker Pro clients logged in at once (others get error 812), and `--idle-minutes` disconnects idle clients whose privilege set has "Disconnect user from server when idle". For example, `--allow-ip 192.168.1.0/24 --deny-ip 192.168.1.66 --max-clients 20 --idle-minutes 60`.
 
-Admin API ([docs/admin/admin-api.md](docs/admin/admin-api.md)): `basecraft-server admin-password --user admin --file admin.json` reads a password on standard input and writes the server administrator's name and password hash; start the server with `--admin admin.json`. The FileMaker Admin API v2 at `/fmi/admin/api/v2/` on the HTTPS port then stops and starts the server, opens, closes, pauses, resumes and removes databases (a removed file moves into `Removed_by_admin` inside the database folder), lists and disconnects FileMaker Pro clients, edits and runs the schedules of `--schedules`, and turns the Data API on or off. For example:
+Security ([docs/admin/security.md](docs/admin/security.md)): after 5 wrong passwords in a row an account is locked out of that file for 15 minutes (error 214), on port 5003 and the Data API alike (`--lockout`, `--lockout-minutes`). Encrypted files open with their encryption password, saved in the key file of `--ear-keys` or given through the Admin API, and stay encrypted on disk and in backups. `--certs DIR` keeps the server certificate: `basecraft-server certificate request` makes a signing request, `certificate import` installs the issued certificate, and the running server presents a new one without a restart.
+
+Admin API ([docs/admin/admin-api.md](docs/admin/admin-api.md)): `basecraft-server admin-password --user admin --file admin.json` reads a password on standard input and writes the server administrator's name and password hash; start the server with `--admin admin.json`. The FileMaker Admin API v2 at `/fmi/admin/api/v2/` on the HTTPS port then stops and starts the server, opens, closes, pauses, resumes and removes databases (a removed file moves into `Removed_by_admin` inside the database folder), lists and disconnects FileMaker Pro clients, edits and runs the schedules of `--schedules`, turns the Data API on or off, manages administrator roles (their own passwords, home folder and privileges), opens encrypted files and imports certificates. For example:
 
 ```
 curl -k -X POST https://host/fmi/admin/api/v2/user/auth -u admin
