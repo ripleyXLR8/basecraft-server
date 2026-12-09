@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use calc::Value;
 use engine::Database;
-use fmp12::schema::{DataType, FieldKind};
+use fmp12::schema::{DataType, DateOrder, FieldKind};
 use script::Window;
 use serde_json::{Map, Value as Json, json};
 
@@ -682,15 +682,20 @@ fn split_rep(name: &str) -> (&str, u32) {
 /// layout's table occurrence.
 fn field_ref(db: &Database, home: u32, name: &str) -> R<(u32, u32, u32)> {
     let (name, rep) = split_rep(name);
-    let (to, fname) = match name.split_once("::") {
-        Some((t, f)) => (
-            db.occurrences
-                .iter()
-                .find(|o| o.name.eq_ignore_ascii_case(t))
-                .map(|o| o.id)
-                .ok_or(FIELD_MISSING)?,
-            f,
-        ),
+    // `Occurrence::Field`; the guide also shows `Table::Occurrence::Field`
+    // in portal rows: the occurrence is the part before the last `::`.
+    let (to, fname) = match name.rsplit_once("::") {
+        Some((t, f)) => {
+            let t = t.rsplit_once("::").map_or(t, |x| x.1);
+            (
+                db.occurrences
+                    .iter()
+                    .find(|o| o.name.eq_ignore_ascii_case(t))
+                    .map(|o| o.id)
+                    .ok_or(FIELD_MISSING)?,
+                f,
+            )
+        }
         None => (home, name),
     };
     let f = db
@@ -707,6 +712,8 @@ struct Cx<'a> {
     file: &'a str,
     /// `https://host`
     base: String,
+    /// `dateformats` of the request.
+    dates: u8,
 }
 
 impl Cx<'_> {
@@ -744,14 +751,95 @@ fn two(n: i64) -> String {
     format!("{n:02}")
 }
 
-fn us_date(day: i64) -> String {
-    let (y, m, d) = calc::value::civil(day);
-    format!("{}/{}/{y:04}", two(m), two(d))
-}
-
 fn us_time(secs: i64) -> String {
     let s = secs.max(0);
     format!("{}:{}:{}", two(s / 3600), two(s / 60 % 60), two(s % 60))
+}
+
+/// The `dateformats` parameter: 0 US (the default), 1 the file's locale,
+/// 2 ISO 8601 (public Claris documentation).
+fn date_formats(p: &Json) -> R<u8> {
+    match number(p, "dateformats", 0)? {
+        n @ 0..=2 => Ok(n as u8),
+        _ => Err(BAD_PARAMETER),
+    }
+}
+
+/// The order and separator dates are written in under `dateformats`.
+fn date_style(db: &Database, fmt: u8) -> (DateOrder, char) {
+    match fmt {
+        1 => (db.locale.date_order, db.locale.date_separator),
+        2 => (DateOrder::Ymd, '-'),
+        _ => (DateOrder::Mdy, '/'),
+    }
+}
+
+fn date_text(db: &Database, fmt: u8, day: i64) -> String {
+    let (order, s) = date_style(db, fmt);
+    let (y, m, d) = calc::value::civil(day);
+    match order {
+        DateOrder::Mdy => format!("{}{s}{}{s}{y:04}", two(m), two(d)),
+        DateOrder::Dmy => format!("{}{s}{}{s}{y:04}", two(d), two(m)),
+        DateOrder::Ymd => format!("{y:04}{s}{}{s}{}", two(m), two(d)),
+    }
+}
+
+fn time_text(db: &Database, fmt: u8, secs: i64) -> String {
+    let sep = if fmt == 1 {
+        db.locale.time_separator
+    } else {
+        ':'
+    };
+    us_time(secs).replace(':', &sep.to_string())
+}
+
+/// Dates of a request's text in the order of `dateformats`, rewritten as
+/// US dates (`M/D/YYYY`), which the field parser takes: every run of
+/// three numbers joined by one of `/ - .` (find operators and ranges
+/// around them are kept). An ISO timestamp's `T` becomes a space.
+fn us_dates(order: DateOrder, s: &str) -> String {
+    let c: Vec<char> = s.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < c.len() {
+        if !c[i].is_ascii_digit() || (i > 0 && c[i - 1].is_ascii_digit()) {
+            out.push(c[i]);
+            i += 1;
+            continue;
+        }
+        // Numbers joined by single separators, from i.
+        let mut groups = Vec::new();
+        let mut j = i;
+        loop {
+            let start = j;
+            while j < c.len() && c[j].is_ascii_digit() {
+                j += 1;
+            }
+            groups.push(c[start..j].iter().collect::<String>());
+            let joined = j + 1 < c.len() && "/-.".contains(c[j]) && c[j + 1].is_ascii_digit();
+            if !joined {
+                break;
+            }
+            j += 1;
+        }
+        let n: Vec<i64> = groups.iter().filter_map(|g| g.parse().ok()).collect();
+        if n.len() == 3 {
+            let (y, m, d) = match order {
+                DateOrder::Mdy => (n[2], n[0], n[1]),
+                DateOrder::Dmy => (n[2], n[1], n[0]),
+                DateOrder::Ymd => (n[0], n[1], n[2]),
+            };
+            out.push_str(&format!("{m}/{d}/{y}"));
+            if j + 1 < c.len() && c[j] == 'T' && c[j + 1].is_ascii_digit() {
+                out.push(' ');
+                j += 1;
+            }
+        } else {
+            out.extend(&c[i..j]);
+        }
+        i = j;
+    }
+    out
 }
 
 /// A value as the Data API writes it: numbers as JSON numbers, dates and
@@ -773,14 +861,20 @@ fn value_json(cx: &Cx, db: &Database, table: u32, r: usize, field: u32, rep: u32
                 .map_or(0, |x| x.id);
             cx.stream_url(table, rec, engine::rep_key(field, rep), &c.name)
         }
-        Value::Date(d) => Json::String(us_date(*d)),
-        Value::Time(t) => Json::String(us_time(calc::num::floor_stored(t).unwrap_or(0))),
+        Value::Date(d) => Json::String(date_text(db, cx.dates, *d)),
+        Value::Time(t) => Json::String(time_text(
+            db,
+            cx.dates,
+            calc::num::floor_stored(t).unwrap_or(0),
+        )),
         Value::Timestamp(t) => {
             let secs = calc::num::floor_stored(t).unwrap_or(0).rem_euclid(86_400);
+            // ponytail: ISO timestamps as `YYYY-MM-DD HH:MM:SS`, like the
+            // other formats; FileMaker Server's separator to verify.
             Json::String(format!(
                 "{} {}",
-                us_date(calc::value::ts_date(t)),
-                us_time(secs)
+                date_text(db, cx.dates, calc::value::ts_date(t)),
+                time_text(db, cx.dates, secs)
             ))
         }
         _ if dt == Some(DataType::Number) => {
@@ -953,6 +1047,21 @@ impl<'p> Scripts<'p> {
     }
 }
 
+fn data_type(db: &Database, table: u32, field: u32) -> DataType {
+    db.table(table)
+        .and_then(|x| x.field(field))
+        .map_or(DataType::Text, |f| f.data_type)
+}
+
+/// A request's text for a field of type `dt`, its dates rewritten from
+/// `dateformats` to US order.
+fn dated(db: &Database, dt: DataType, dates: u8, t: &str) -> String {
+    match dt {
+        DataType::Date | DataType::Timestamp if dates != 0 => us_dates(date_style(db, dates).0, t),
+        _ => t.to_string(),
+    }
+}
+
 fn record_index(db: &Database, table: u32, id: &str) -> R<usize> {
     let id: u32 = id.trim().parse().map_err(|_| RECORD_MISSING)?;
     db.table(table)
@@ -1057,7 +1166,7 @@ fn page(
 }
 
 /// Find requests of a `query` parameter.
-fn requests(db: &Database, sh: &Shape, p: &Json) -> R<Vec<engine::Request>> {
+fn requests(db: &Database, sh: &Shape, p: &Json, dates: u8) -> R<Vec<engine::Request>> {
     let Some(Json::Array(q)) = json_param(p, "query")? else {
         return Err(BAD_PARAMETER);
     };
@@ -1078,21 +1187,20 @@ fn requests(db: &Database, sh: &Shape, p: &Json) -> R<Vec<engine::Request>> {
             } else {
                 engine::related_key(to, f)
             };
-            r.criteria.push((key, text(v)));
+            let t = db.table_of(to).map_or(0, |t| t.id);
+            r.criteria
+                .push((key, dated(db, data_type(db, t, f), dates, &text(v))));
         }
         out.push(r);
     }
     Ok(out)
 }
 
-/// A request value as the field stores it: dates and times in US
-/// formats, numbers as typed.
-fn stored(db: &mut Database, table: u32, field: u32, v: &Json) -> String {
-    let t = text(v);
-    let dt = db
-        .table(table)
-        .and_then(|x| x.field(field))
-        .map_or(DataType::Text, |f| f.data_type);
+/// A request value as the field stores it: dates in the order of
+/// `dateformats` (`dates`), numbers as typed.
+fn stored(db: &mut Database, table: u32, field: u32, v: &Json, dates: u8) -> String {
+    let dt = data_type(db, table, field);
+    let t = dated(db, dt, dates, &text(v));
     match dt {
         DataType::Text | DataType::Container | DataType::Unknown(_) => t,
         dt => {
@@ -1102,56 +1210,283 @@ fn stored(db: &mut Database, table: u32, field: u32, v: &Json) -> String {
     }
 }
 
-/// Writes `fieldData` into record `r`; validation unless
-/// `options.entrymode` is `script`.
-fn write_fields(db: &mut Database, sh: &Shape, r: usize, p: &Json) -> R<()> {
+/// A related record of record `r` (of the layout's occurrence `home`),
+/// seen through occurrence `to`, by id: (table, index).
+fn related_record(db: &Database, home: u32, r: usize, to: u32, id: &str) -> R<(u32, usize)> {
+    let id: u32 = id.trim().parse().map_err(|_| RECORD_MISSING)?;
+    let t = db.table_of(to).ok_or(RECORD_MISSING)?.id;
+    db.related(home, r, to)
+        .into_iter()
+        .find(|&x| record_id(db, t, x).0 == id)
+        .map(|x| (t, x))
+        .ok_or(RECORD_MISSING)
+}
+
+/// A new record of `to` related to record `r`, through a relationship
+/// that allows creating records (FileMaker's last portal row).
+fn new_related(db: &mut Database, home: u32, r: usize, to: u32) -> R<(u32, usize)> {
+    let t = db.table_of(to).ok_or(RECORD_MISSING)?.id;
+    let x = db.new_related_record(home, r, to);
+    denied(db)?;
+    // ponytail: 101 when the relationship does not allow creation, as
+    // for a missing related record; FileMaker Server's code to verify.
+    x.map(|x| (t, x)).ok_or(RECORD_MISSING)
+}
+
+/// One record's changes: (table, index, made by this request, values).
+type Edit = (u32, usize, bool, Vec<(u32, String)>);
+
+fn edit_of(edits: &mut Vec<Edit>, t: u32, x: usize, new: bool) -> &mut Vec<(u32, String)> {
+    let i = match edits.iter().position(|e| (e.0, e.1) == (t, x)) {
+        Some(i) => i,
+        None => {
+            edits.push((t, x, new, Vec::new()));
+            edits.len() - 1
+        }
+    };
+    &mut edits[i].3
+}
+
+/// Writes a request into record `r` of the layout's table: `fieldData`
+/// (the table's fields; related fields `Occurrence::Field`, into the
+/// first related record, one made when there is none, or
+/// `Occurrence::Field.recordId`; `deleteRelated` `"Occurrence.recordId"`
+/// or a list of them), and `portalData` rows (with `recordId`, and
+/// `modId` checked when given: that related record; without: a new
+/// related record). Validation unless `options.entrymode` is `script`.
+/// Returns the record's index after the deletions.
+fn write_record(db: &mut Database, sh: &Shape, r: usize, p: &Json, dates: u8) -> R<usize> {
+    let main = record_id(db, sh.table, r).0;
     let fields = match p.get("fieldData") {
         Some(Json::Object(m)) => m.clone(),
-        None => Map::new(),
+        None | Some(Json::Null) => Map::new(),
+        Some(Json::String(t)) if t.trim() == "{}" => Map::new(),
         Some(_) => return Err(BAD_PARAMETER),
     };
-    let mut values = Vec::new();
+    let mut edits: Vec<Edit> = vec![(sh.table, r, true, Vec::new())];
+    let mut delete: Vec<String> = Vec::new();
     for (k, v) in &fields {
-        let (to, f, rep) = field_ref(db, sh.home, k)?;
-        // ponytail: related fields are written through portalData in
-        // FileMaker Server; neither is written here.
-        if to != sh.home {
-            return Err(FIELD_MISSING);
+        if k == "deleteRelated" {
+            match v {
+                Json::Array(a) => delete.extend(a.iter().map(text)),
+                v => delete.push(text(v)),
+            }
+            continue;
         }
-        let s = stored(db, sh.table, f, v);
-        values.push((engine::rep_key(f, rep), s));
+        // `Occurrence::Field.7`: the related record 7 (the older syntax).
+        let (to, f, rep, id) = match field_ref(db, sh.home, k) {
+            Ok((to, f, rep)) => (to, f, rep, None),
+            Err(e) => {
+                let (name, id) = k
+                    .rsplit_once('.')
+                    .filter(|(n, id)| n.contains("::") && id.parse::<u32>().is_ok())
+                    .ok_or(e)?;
+                let (to, f, rep) = field_ref(db, sh.home, name)?;
+                (to, f, rep, Some(id))
+            }
+        };
+        let (t, x, new) = if to == sh.home && id.is_none() {
+            (sh.table, r, true)
+        } else if let Some(id) = id {
+            let (t, x) = related_record(db, sh.home, r, to, id)?;
+            (t, x, false)
+        } else {
+            match db.related(sh.home, r, to).first() {
+                Some(&x) => (db.table_of(to).ok_or(FIELD_MISSING)?.id, x, false),
+                None => {
+                    let (t, x) = new_related(db, sh.home, r, to)?;
+                    (t, x, true)
+                }
+            }
+        };
+        let s = stored(db, t, f, v, dates);
+        edit_of(&mut edits, t, x, new).push((engine::rep_key(f, rep), s));
     }
-    db.set_values(sh.table, r, &values);
-    denied(db)?;
+    match p.get("portalData") {
+        None | Some(Json::Null) => {}
+        Some(Json::Object(pd)) => {
+            for (name, rows) in pd {
+                let portal = sh
+                    .portals
+                    .iter()
+                    .find(|x| {
+                        x.name == *name
+                            || x.object == *name
+                            || to_name(db, x.to).eq_ignore_ascii_case(name)
+                    })
+                    .ok_or(FIELD_MISSING)?;
+                let Json::Array(rows) = rows else {
+                    return Err(BAD_PARAMETER);
+                };
+                for row in rows {
+                    let Json::Object(row) = row else {
+                        return Err(BAD_PARAMETER);
+                    };
+                    // `recordId` and `modId`, also as `Occurrence::recordId`.
+                    let is_meta = |k: &str, m: &str| k == m || k.ends_with(&format!("::{m}"));
+                    let meta = |m: &str| {
+                        row.iter()
+                            .find(|(k, _)| is_meta(k, m))
+                            .map(|(_, v)| text(v))
+                            .filter(|v| !v.is_empty())
+                    };
+                    let (t, x, new) = match meta("recordId") {
+                        Some(id) => {
+                            let (t, x) = related_record(db, sh.home, r, portal.to, &id)?;
+                            if let Some(m) = meta("modId")
+                                && m.trim().parse::<u32>().ok() != Some(record_id(db, t, x).1)
+                            {
+                                return Err(MOD_ID);
+                            }
+                            (t, x, false)
+                        }
+                        None => {
+                            let (t, x) = new_related(db, sh.home, r, portal.to)?;
+                            (t, x, true)
+                        }
+                    };
+                    let mut values = Vec::new();
+                    for (k, v) in row {
+                        if is_meta(k, "recordId") || is_meta(k, "modId") {
+                            continue;
+                        }
+                        // Unqualified names are fields of the portal's table.
+                        let home = if k.contains("::") { sh.home } else { portal.to };
+                        let (to, f, rep) = field_ref(db, home, k)?;
+                        if db.table_of(to).map(|x| x.id) != Some(t) {
+                            return Err(FIELD_MISSING);
+                        }
+                        values.push((engine::rep_key(f, rep), stored(db, t, f, v, dates)));
+                    }
+                    edit_of(&mut edits, t, x, new).extend(values);
+                }
+            }
+        }
+        Some(_) => return Err(BAD_PARAMETER),
+    }
     let script_mode = p
         .pointer("/options/entrymode")
         .map(text)
         .is_some_and(|m| m.eq_ignore_ascii_case("script"));
-    if !script_mode && let Some(bad) = db.validate(sh.table, r).first() {
-        return Err(bad.rule.code());
+    for (i, (t, x, new, values)) in edits.iter().enumerate() {
+        // The layout's record is written even with no values (stamps);
+        // its commit is the caller's.
+        if i > 0 && values.is_empty() && !new {
+            continue;
+        }
+        db.set_values(*t, *x, values);
+        denied(db)?;
+        if !script_mode && let Some(bad) = db.validate(*t, *x).first() {
+            return Err(bad.rule.code());
+        }
+        if i > 0 && !new {
+            db.commit_record(*t, *x);
+        }
     }
-    Ok(())
+    for d in &delete {
+        let r = record_index(db, sh.table, &main.to_string())?;
+        let (name, id) = d.rsplit_once('.').ok_or(BAD_PARAMETER)?;
+        let to = sh
+            .portals
+            .iter()
+            .find(|x| x.object == name || x.name == name)
+            .map(|x| x.to)
+            .or_else(|| {
+                db.occurrences
+                    .iter()
+                    .find(|o| o.name.eq_ignore_ascii_case(name))
+                    .map(|o| o.id)
+            })
+            .ok_or(RECORD_MISSING)?;
+        let (t, x) = related_record(db, sh.home, r, to, id)?;
+        let gone = db.delete_record(t, x);
+        denied(db)?;
+        if gone.is_empty() {
+            return Err(RECORD_DENIED);
+        }
+    }
+    record_index(db, sh.table, &main.to_string())
+}
+
+/// An entry of the layout or script list, in list order.
+enum Entry {
+    Item(Json),
+    Folder(String),
+    End,
+}
+
+/// Folders nested as the Data API lists them: `{"name", "isFolder": true,
+/// "<key>": [...]}`.
+fn nest(entries: Vec<Entry>, key: &str) -> Vec<Json> {
+    let mut stack: Vec<(String, Vec<Json>)> = vec![(String::new(), Vec::new())];
+    let close = |stack: &mut Vec<(String, Vec<Json>)>| {
+        if stack.len() > 1
+            && let Some((name, items)) = stack.pop()
+            && let Some(top) = stack.last_mut()
+        {
+            top.1
+                .push(json!({"name": name, "isFolder": true, key: items}));
+        }
+    };
+    for e in entries {
+        match e {
+            Entry::Item(j) => {
+                if let Some(top) = stack.last_mut() {
+                    top.1.push(j);
+                }
+            }
+            Entry::Folder(n) => stack.push((n, Vec::new())),
+            Entry::End => close(&mut stack),
+        }
+    }
+    while stack.len() > 1 {
+        close(&mut stack);
+    }
+    stack.pop().map(|x| x.1).unwrap_or_default()
 }
 
 fn layouts_list(db: &Database) -> Json {
-    // ponytail: folders are flattened; FileMaker Server nests them.
-    let l: Vec<Json> = db
+    use fmp12::layouts::setup;
+    let entries = db
         .layouts
         .iter()
-        .filter(|l| l.table_occurrence != 0)
-        .map(|l| json!({"name": l.name, "table": to_name(db, (l.table_occurrence & 0xFFF) as u32)}))
+        .filter_map(|l| {
+            if l.flags & setup::FOLDER != 0 {
+                Some(Entry::Folder(l.name.clone()))
+            } else if l.flags & setup::FOLDER_END != 0 {
+                Some(Entry::End)
+            } else if l.is_layout() {
+                Some(Entry::Item(json!({
+                    "name": l.name,
+                    "table": to_name(db, (l.table_occurrence & 0xFFF) as u32),
+                })))
+            } else {
+                None
+            }
+        })
         .collect();
-    json!({ "layouts": l })
+    json!({ "layouts": nest(entries, "folderLayoutNames") })
 }
 
 fn scripts_list(file: &fmp12::File) -> R<Json> {
     let list = fmp12::scripts::scripts(file).map_err(|_| UNSUPPORTED)?;
-    let s: Vec<Json> = list
+    // ponytail: a folder's end is taken to be an entry with option bit 2
+    // that is not a `-` separator; to verify on a file with script folders.
+    let entries = list
         .iter()
-        .filter(|s| !s.is_folder() && !s.is_separator() && !s.name.is_empty())
-        .map(|s| json!({"name": s.name, "isFolder": false}))
+        .filter_map(|s| {
+            if s.is_folder() {
+                Some(Entry::Folder(s.name.clone()))
+            } else if s.options & 2 != 0 && s.name != "-" && !s.is_separator() {
+                Some(Entry::End)
+            } else if s.is_separator() || s.name.is_empty() {
+                None
+            } else {
+                Some(Entry::Item(json!({"name": s.name, "isFolder": false})))
+            }
+        })
         .collect();
-    Ok(json!({ "scripts": s }))
+    Ok(json!({ "scripts": nest(entries, "folderScriptNames") }))
 }
 
 fn field_meta(db: &Database, n: &Named) -> Json {
@@ -1326,6 +1661,10 @@ fn call(cfg: &Config, req: &Req, token: &str, s: &Session, rest: &[&str], p: &Js
         token,
         file: &s.file,
         base: base_url(req),
+        dates: match date_formats(p) {
+            Ok(d) => d,
+            Err(c) => return fail(c),
+        },
     };
     let done = |r: R<(u32, Json)>| match r {
         Ok((code, response)) => reply(status(code), code, response),
@@ -1362,7 +1701,7 @@ fn call(cfg: &Config, req: &Req, token: &str, s: &Session, rest: &[&str], p: &Js
             let sh = shape(db, l)?;
             let mut sc = Scripts::new(p);
             sc.run(db, file, "prerequest", &sh, &[])?;
-            let reqs = requests(db, &sh, p)?;
+            let reqs = requests(db, &sh, p, cx.dates)?;
             let found = engine::find_from(db, sh.home, &reqs).map_err(|e| u32::from(e.code()));
             let (code, j) = page(&cx, db, file, &sh, found, p, &mut sc)?;
             Ok((code, sc.into(j)))
@@ -1374,7 +1713,7 @@ fn call(cfg: &Config, req: &Req, token: &str, s: &Session, rest: &[&str], p: &Js
             let r = db.new_record(sh.table);
             denied(db)?;
             let r = r.ok_or(RECORD_DENIED)?;
-            write_fields(db, &sh, r, p)?;
+            let r = write_record(db, &sh, r, p, cx.dates)?;
             let (id, m) = record_id(db, sh.table, r);
             sc.run(db, file, "", &sh, &[r])?;
             Ok(sc.into(json!({"recordId": id.to_string(), "modId": m.to_string()})))
@@ -1390,7 +1729,7 @@ fn call(cfg: &Config, req: &Req, token: &str, s: &Session, rest: &[&str], p: &Js
             {
                 return Err(MOD_ID);
             }
-            write_fields(db, &sh, r, p)?;
+            let r = write_record(db, &sh, r, p, cx.dates)?;
             db.commit_record(sh.table, r);
             let m = record_id(db, sh.table, r).1;
             sc.run(db, file, "", &sh, &[r])?;
@@ -1505,7 +1844,7 @@ fn call(cfg: &Config, req: &Req, token: &str, s: &Session, rest: &[&str], p: &Js
                         Some(f) if f.def.global() => (t.id, f.id),
                         _ => return Err(FIELD_MISSING),
                     };
-                    let st = stored(db, tid, f, v);
+                    let st = stored(db, tid, f, v, date_formats(p)?);
                     out.push((tid, engine::rep_key(f, rep), st));
                 }
                 Ok(out)
@@ -1640,7 +1979,35 @@ mod tests {
         assert_eq!(safe_name("../../etc/passwd"), "passwd");
         assert_eq!(safe_name("..\\..\\x.png"), "x.png");
         assert_eq!(safe_name(".."), "upload");
-        assert_eq!(us_date(calc::value::day_number(2026, 3, 4)), "03/04/2026");
+        assert_eq!(us_dates(DateOrder::Ymd, "2029/1/20"), "1/20/2029");
+        assert_eq!(
+            us_dates(DateOrder::Ymd, "2026-03-04T10:05:00"),
+            "3/4/2026 10:05:00"
+        );
+        assert_eq!(
+            us_dates(DateOrder::Dmy, ">=04.03.2026...05.03.2026"),
+            ">=3/4/2026...3/5/2026"
+        );
+        assert_eq!(us_dates(DateOrder::Ymd, "1.5 or 12"), "1.5 or 12");
+        let e = |n: &str| Entry::Item(json!(n));
+        let tree = nest(
+            vec![
+                e("a"),
+                Entry::Folder("F".into()),
+                e("b"),
+                Entry::Folder("G".into()),
+                e("c"),
+                Entry::End,
+                Entry::End,
+                e("d"),
+            ],
+            "k",
+        );
+        assert_eq!(
+            json!(tree),
+            json!(["a", {"name": "F", "isFolder": true, "k": ["b",
+                {"name": "G", "isFolder": true, "k": ["c"]}]}, "d"])
+        );
         assert_eq!(us_time(13 * 3600 + 5 * 60 + 9), "13:05:09");
         assert_eq!(
             loggable("/fmi/data/vLatest/databases/T/sessions/abcdef0123456789"),

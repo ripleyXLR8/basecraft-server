@@ -15,8 +15,8 @@ Every path starts with `/fmi/data/{version}/`, where the version is `v1`, `v2` o
 | GET | `validateSession` | checks the bearer token |
 | POST | `databases/{db}/sessions` | log in |
 | DELETE | `databases/{db}/sessions/{token}` | log out |
-| GET | `databases/{db}/layouts` | layout names and their table occurrence |
-| GET | `databases/{db}/scripts` | script names |
+| GET | `databases/{db}/layouts` | layout names and their table occurrence; folders as `{"name", "isFolder": true, "folderLayoutNames": […]}` |
+| GET | `databases/{db}/scripts` | script names; folders as `{"name", "isFolder": true, "folderScriptNames": […]}` (how a script folder ends in the file to verify) |
 | GET | `databases/{db}/layouts/{layout}` (also `…/metadata`) | the layout's fields, portals and value lists |
 | GET | `databases/{db}/layouts/{layout}/records` | a range of records |
 | GET | `databases/{db}/layouts/{layout}/records/{id}` | one record |
@@ -72,7 +72,7 @@ On success the token is in `response.token` and in the `X-FM-Data-Access-Token` 
 
 **Values.**
 - Number fields are JSON numbers when their text is a number, otherwise text (`""` when empty).
-- Dates are `MM/dd/yyyy`, times `HH:mm:ss`, timestamps `MM/dd/yyyy HH:mm:ss`.
+- Dates are `MM/dd/yyyy`, times `HH:mm:ss`, timestamps `MM/dd/yyyy HH:mm:ss`, unless the request has `dateformats` (§4.1).
 - Containers are a URL (§7), `""` when empty.
 - Everything else is text.
 
@@ -112,7 +112,26 @@ Parameters, as query parameters with a leading `_` on GET (`_offset`, `_limit`, 
 - Duplicate: an empty body; the reply has the new `recordId` and `modId`.
 - Delete: no body; the reply is `{}`.
 
-Field names may carry a repetition, `Field(2)`. Values are taken as text in the US formats above. Validation options apply unless `options.entrymode` is `"script"`: a failing field gets its validation code (500 to 509). Privileges apply as in FileMaker Pro: a refused action gets the privilege error (200, 201…). An unknown field gets 102, an unknown layout 105, an unknown record 101.
+Field names may carry a repetition, `Field(2)`. Values are taken as text, dates in the order `dateformats` asks for (§4.1). Validation options apply unless `options.entrymode` is `"script"`: a failing field gets its validation code (500 to 509). Privileges apply as in FileMaker Pro: a refused action gets the privilege error (200, 201…). An unknown field gets 102, an unknown layout 105, an unknown record 101.
+
+**Related records** (public Claris documentation; FileMaker Server's error codes for the failure cases to verify):
+- `fieldData` may hold a related field, `Occurrence::Field`: the value goes to the first related record (the relationship's sort order). With none, one is made when the relationship allows creating records on that side, as FileMaker Pro does when data is typed in a portal's last row; otherwise 101. The older form `Occurrence::Field.<recordId>` writes that related record.
+- `portalData`: `{"<portal>": [row, …]}`, the portal by its object name, its occurrence's name or the related table occurrence's name; the portal must be on the layout (102 otherwise). A row with `recordId` (also written `Occurrence::recordId`) edits that related record, with an optional `modId` checked as for the record (306); a row without `recordId` creates a related record, its match fields taken from the record. Row fields are `Occurrence::Field`, or a bare name for a field of the portal's table.
+- `"deleteRelated": "Orders.7"`, or a list of these, inside `fieldData`: deletes related record 7 seen through the occurrence or portal `Orders`. A record that is not related to the edited one gets 101.
+- Creating a record takes `portalData` too: its rows become records related to the new one.
+- Related records are written, validated and committed with the record, in one save: any refusal leaves every record as it was.
+
+### 4.1 Date formats
+
+`dateformats` (body member; query parameter `dateformats` or `_dateformats` on GET) is 0 for US formats (the default), 1 for the file's locale, 2 for ISO 8601 (public Claris documentation). It applies to the dates and timestamps a request writes, to its find criteria, and to the values the reply lists:
+
+| `dateformats` | Written | Read |
+|---|---|---|
+| 0 | `MM/dd/yyyy`, `HH:mm:ss` | month, day, year |
+| 1 | the file's date order and separator, its time separator | the file's date order |
+| 2 | `yyyy-MM-dd`, `HH:mm:ss`; timestamps `yyyy-MM-dd HH:mm:ss` (separator to verify) | year, month, day, with `-`, `/` or `.`; a `T` before the time is taken |
+
+In find criteria only the dates are rewritten; operators and ranges (`>=`, `...`) stay. Other values get 960.
 
 ## 5. Scripts
 
@@ -151,10 +170,8 @@ A Data API call runs as its account on the file's shared database and saves what
 
 ## 10. Not done yet
 
-- `portalData` writes and `deleteRelated`.
-- Related fields in `fieldData`.
-- `dateformats` 1 and 2 (only the US formats are written).
-- Layout and script folders: lists are flat.
+- `options.prohibitmode` (the field's "Prohibit modification" applies as for a user).
+- Related records through more than one relationship are read, but only created through a direct one.
 - Repetitions past the first on a layout.
 - Portal sorting and filtering from the layout.
 - Display values of two-field value lists.

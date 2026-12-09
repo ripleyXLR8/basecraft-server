@@ -24,6 +24,14 @@ fn ok<T, E: std::fmt::Debug>(r: Result<T, E>) -> T {
 /// every field on the Contacts layout, script Echo, `fmrest` for the full
 /// access set and an account `api` / test123 in it.
 fn fixture(tag: &str) -> (std::path::PathBuf, Arc<Host>) {
+    fixture_with(tag, |f| f)
+}
+
+/// [`fixture`], with `extra` applied to the file before its accounts.
+fn fixture_with(
+    tag: &str,
+    extra: impl FnOnce(fmp12::File) -> fmp12::File,
+) -> (std::path::PathBuf, Arc<Host>) {
     let (dir, fx) = common::build(tag);
     let path = dir.join("Test.fmp12");
     let file = ok(fmp12::File::open(&path));
@@ -89,6 +97,7 @@ fn fixture(tag: &str) -> (std::path::PathBuf, Arc<Host>) {
         fmp12::scripts_save::save_scripts(&file, &list),
     )));
 
+    let file = extra(file);
     let sec = ok(Security::load(&file));
     let admin = ok(sec.login("Admin", "test123"));
     let full = admin.privileges().id;
@@ -580,4 +589,196 @@ fn basecraft_remote_client() {
             .iter()
             .any(|t| t.name == "Contacts" && t.records.len() == 3)
     );
+}
+
+/// The fixture plus a date field `Born` on Contacts, a table Orders
+/// (ContactId, Item) related by `Contacts::Id = Orders::ContactId` with
+/// creation allowed on the Orders side, orders Pen and Ink for Ada and
+/// Cup for Grace, and a portal `OrderRows` of `Orders::Item` on the
+/// Contacts layout.
+fn with_orders(file: fmp12::File) -> fmp12::File {
+    use fmp12::layouts::{Bounds, LayoutObject};
+    use fmp12::schema_edit::RelationshipSpec;
+    let mut ed = ok(Editor::open(&file));
+    let contacts = ed
+        .table_id("Contacts")
+        .unwrap_or_else(|| panic!("no table"));
+    let born = ok(ed.add_field(contacts, &FieldSpec::new("Born", DataType::Date)));
+    let cid = ed
+        .field_id(contacts, "Id")
+        .unwrap_or_else(|| panic!("no Id"));
+    let (orders, oto, _) = ok(ed.add_table("Orders"));
+    let ocid = ok(ed.add_field(orders, &FieldSpec::new("ContactId", DataType::Number)));
+    let item = ok(ed.add_field(orders, &FieldSpec::new("Item", DataType::Text)));
+    let cto = ed
+        .occurrence_id("Contacts")
+        .unwrap_or_else(|| panic!("no occurrence"));
+    let mut rel = RelationshipSpec::equal(cto, cid, oto, ocid);
+    rel.right_options.create = true;
+    ok(ed.add_relationship(&rel));
+    let file = ok(fmp12::File::from_bytes(ok(ed.finish())));
+    let rows = [("1", "Pen"), ("1", "Ink"), ("2", "Cup")];
+    let records = rows
+        .iter()
+        .enumerate()
+        .map(|(i, (c, it))| {
+            (
+                i as u32 + 1,
+                [(ocid, c.to_string()), (item, it.to_string())].into(),
+            )
+        })
+        .collect();
+    let file = ok(fmp12::File::from_bytes(ok(fmp12::save::save_records(
+        &file,
+        &[(orders, records)].into(),
+    ))));
+    let mut ls = ok(fmp12::layouts::layouts(&file));
+    let l = ls
+        .iter_mut()
+        .find(|l| l.name == "Contacts")
+        .unwrap_or_else(|| panic!("no layout"));
+    let first = l.objects.iter().map(|o| o.id).max().unwrap_or(0) + 1;
+    let at = |top: f64| Bounds {
+        top,
+        left: 10.0,
+        bottom: top + 20.0,
+        right: 200.0,
+    };
+    l.objects.push(LayoutObject {
+        id: first,
+        kind: 1,
+        bounds: at(60.0),
+        field: Some((l.table_occurrence, u64::from(born), 1)),
+        ..Default::default()
+    });
+    l.objects.push(LayoutObject {
+        id: first + 1,
+        name: "OrderRows".into(),
+        bounds: at(100.0),
+        portal: Some((0x10_4000 | u64::from(oto), 3, 1)),
+        ..Default::default()
+    });
+    l.objects.push(LayoutObject {
+        id: first + 2,
+        kind: 1,
+        parent: Some(first + 1),
+        bounds: at(100.0),
+        field: Some((0x10_4000 | u64::from(oto), u64::from(item), 1)),
+        ..Default::default()
+    });
+    ok(fmp12::File::from_bytes(ok(fmp12::save::save_layouts(
+        &file, &ls,
+    ))))
+}
+
+#[test]
+fn portal_writes_related_fields_dateformats() {
+    let (dir, host) = fixture_with("dataapi-portal", with_orders);
+    let (addr, _config) = serve(host, 1 << 20);
+    let h = Http { addr };
+    let (_, j) = h.json(
+        "POST",
+        &format!("{DB}/sessions"),
+        BASIC_API,
+        Some(json!({})),
+    );
+    let auth = format!(
+        "Bearer {}",
+        j["response"]["token"].as_str().unwrap_or_default()
+    );
+    let path = format!("{DB}/layouts/Contacts/records");
+    let items = |j: &Json| -> Vec<String> {
+        j["response"]["data"][0]["portalData"]["OrderRows"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .map(|r| r["Orders::Item"].as_str().unwrap_or("?").to_string())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let (_, j) = h.json("GET", &format!("{path}/1"), &auth, None);
+    assert_eq!(items(&j), ["Pen", "Ink"], "{j}");
+    let ink = j["response"]["data"][0]["portalData"]["OrderRows"][1]["recordId"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+
+    // Edit a row (recordId, modId), add a row, by the portal's name.
+    let (_, j) = h.json(
+        "PATCH",
+        &format!("{path}/1"),
+        &auth,
+        Some(json!({"portalData": {"OrderRows": [
+            {"recordId": ink, "modId": "0", "Orders::Item": "Ink 2"},
+            {"Orders::Item": "Nib"},
+        ]}})),
+    );
+    assert_eq!(code(&j), "0", "{j}");
+    let (_, j) = h.json("GET", &format!("{path}/1"), &auth, None);
+    assert_eq!(items(&j), ["Pen", "Ink 2", "Nib"], "{j}");
+    // A stale modId changes nothing.
+    let (_, j) = h.json(
+        "PATCH",
+        &format!("{path}/1"),
+        &auth,
+        Some(json!({"portalData": {"Orders": [
+            {"Orders::recordId": ink, "Orders::modId": "0", "Item": "Lost"},
+        ]}})),
+    );
+    assert_eq!(code(&j), "306", "{j}");
+    // Related fieldData goes to the first related record; deleteRelated.
+    let (_, j) = h.json(
+        "PATCH",
+        &format!("{path}/1"),
+        &auth,
+        Some(json!({"fieldData": {"Orders::Item": "Pencil", "deleteRelated": [format!("Orders.{ink}")]}})),
+    );
+    assert_eq!(code(&j), "0", "{j}");
+    let (_, j) = h.json("GET", &format!("{path}/1"), &auth, None);
+    assert_eq!(items(&j), ["Pencil", "Nib"], "{j}");
+    assert_eq!(
+        j["response"]["data"][0]["fieldData"]["Orders::Item"],
+        json!(null)
+    );
+    // A record not related to this one is not reachable.
+    let (_, j) = h.json(
+        "PATCH",
+        &format!("{path}/2"),
+        &auth,
+        Some(json!({"fieldData": {"deleteRelated": format!("OrderRows.{ink}")}})),
+    );
+    assert_eq!(code(&j), "101", "{j}");
+
+    // A new record with its portal rows.
+    let (_, j) = h.json(
+        "POST",
+        &path,
+        &auth,
+        Some(
+            json!({"fieldData": {"Name": "Edsger", "Born": "1930-05-11"}, "dateformats": 2,
+                    "portalData": {"OrderRows": [{"Item": "Chalk"}]}}),
+        ),
+    );
+    assert_eq!(code(&j), "0", "{j}");
+    let id = j["response"]["recordId"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let (_, j) = h.json("GET", &format!("{path}/{id}"), &auth, None);
+    assert_eq!(items(&j), ["Chalk"], "{j}");
+    assert_eq!(j["response"]["data"][0]["fieldData"]["Born"], "05/11/1930");
+    let (_, j) = h.json("GET", &format!("{path}/{id}?dateformats=2"), &auth, None);
+    assert_eq!(j["response"]["data"][0]["fieldData"]["Born"], "1930-05-11");
+    // Finds take dates in the same order.
+    let (_, j) = h.json(
+        "POST",
+        &format!("{DB}/layouts/Contacts/_find"),
+        &auth,
+        Some(json!({"query": [{"Born": "1930-05-01...1930-05-31"}], "dateformats": 2})),
+    );
+    assert_eq!(j["response"]["dataInfo"]["foundCount"], 1, "{j}");
+    let (s, j) = h.json("GET", &format!("{path}/{id}?dateformats=7"), &auth, None);
+    assert_eq!((s, code(&j)), (400, "960"));
+    let _ = std::fs::remove_dir_all(dir);
 }
