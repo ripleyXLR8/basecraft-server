@@ -99,13 +99,14 @@ A FileMaker Pro client counts from its first successful LOGIN until its session 
 | Option | Effect | Default |
 |---|---|---|
 | `--lockout N` | Failed logins that lock an account (0: never). | 5 |
-| `--lockout-minutes N` | How close together the failures must be, and how long the lock lasts. | 15 |
+| `--lockout-minutes N` | How close together the failures must be, and how long the lock lasts. | 5 |
 
 - Counted per file and account name (names compare ignoring case), across port 5003 (LOGIN and the file list) and the Data API: an account guessed through one door is locked at the other. Only a wrong password (or an unknown name) counts; an inactive account or a missing privilege does not.
 - After N failures in a row, each within the window of the one before, the account gets 214 ("Too many login attempts") until the window has passed since its last failure, even with the right password: its password is not checked while it is locked. A successful login clears the count. Other accounts, and the same account in other files, are not affected.
 - The file list: a file whose account is locked is left out; if that leaves none, the reply is 214. The Data API answers 401 with code 214.
 - The log says when an account is locked, never the password.
-- The figures are ours: the public Claris documentation gives none, and FileMaker Server's own counters, timing and code were not captured. What FileMaker Pro 26 shows for 214 is not checked yet.
+- The number of failures is ours: the public Claris documentation gives none, and FileMaker Server's own counters were not captured. The 5 minutes are the ones FileMaker Pro 26 names when it gets 214.
+- FileMaker Pro 26 (checked on basecraft-server with `--lockout 3`): each wrong password shows the usual "account name and password" alert and the login dialog again; the attempt after the lock shows "The account name is temporarily locked and cannot access this file. Try again in 5 minutes." and the open is abandoned, right password or not. Meanwhile another account opens the file, and once the window has passed the locked account logs in again.
 - Administrators have the same lock-out on the Admin API ([admin-api.md](admin-api.md) §2.1).
 
 ### 2.8 Encrypted files (SEC-04)
@@ -119,7 +120,7 @@ A FileMaker Pro client counts from its first successful LOGIN until its session 
 - Closing an encrypted file whose password is not saved drops the decrypted copy: it needs the password again to open.
 - Backups copy the encrypted file as it is on disk; verify and clone decrypt it in memory, and the clone is encrypted again. A backup made by `basecraft-server backup` (offline) cannot verify or clone an encrypted file: it is reported as failed, the copy is kept.
 - The password never goes to the log. The key file holds passwords in clear: keep it outside the database folder, readable by the server's account only (on Unix basecraft-server writes it with mode 600).
-- FileMaker Pro clients log in with the file's own accounts, as for any file (checked over the protocol in the tests; to check with FileMaker Pro 26).
+- FileMaker Pro clients log in with the file's own accounts, as for any file. Checked with FileMaker Pro 26 on a file encrypted by `basecraft-server tool --enableEncryption` and hosted with `--ear-keys`: login, edit and commit; after the file was closed and opened again from the server console (password from the key file) the edit was there; the saved file, copied and opened in FileMaker Pro 26 itself, asked for the encryption password and showed the same edit. The saved file holds no edited text in clear.
 
 ## 3. Server certificate (SEC-02)
 
@@ -148,4 +149,4 @@ basecraft-server certificate import --certs DIR --cert issued.pem [--chain inter
 - FileMaker Server's own message to a client disconnected for idleness (§2.6).
 - `DenyGuestAndAutoLogin`, Admin Console address restrictions (no Admin Console yet).
 - The other doors (`fmodata`, `fmxml`, `fmwebdirect`): not served.
-- Opening an encrypted file from the server console (the Admin API does it).
+- Giving an encryption password from the server console: `open` there works only for a file whose password is in the key file (the Admin API takes one).

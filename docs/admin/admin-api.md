@@ -80,7 +80,7 @@ What a role may do:
 
 A role whose `homeFolder` is not empty sees only the databases whose folder (as `GET /databases` shows it, `filewin:/…` or `filelinux:…`) starts with it; the others are neither listed nor reachable by id. A refused call gets 403 with code `9`.
 
-- **Lock-out.** After 5 failed logins in a row with the same name (each within 15 minutes of the one before; `--lockout` and `--lockout-minutes` change both, as for FileMaker Pro clients, [security.md](security.md) §2.7), that name gets 401 with code `214` ("Too many login attempts"), right password or not, until 15 minutes after its last failure. Other names are not affected.
+- **Lock-out.** After 5 failed logins in a row with the same name (each within 5 minutes of the one before; `--lockout` and `--lockout-minutes` change both, as for FileMaker Pro clients, [security.md](security.md) §2.7), that name gets 401 with code `214` ("Too many login attempts"), right password or not, until 5 minutes after its last failure. Other names are not affected.
 
 ### 2.2 Transport and sessions
 
@@ -127,7 +127,7 @@ The network access settings of [security.md](security.md) (address lists, idle t
 ### 2.5 Clients
 
 - `GET /clients` lists the FileMaker Pro sessions connected on port 5003: `id` is the connection id, `userName` the user name sent at login, `computerName` and `appVersion` come from `Connect`, `guestFiles` lists the open files with the account and privilege set of each. `fmproCount` counts them; the other counts are 0. Data API sessions are not listed.
-- `DELETE /clients/{id}` sends a GIOP CloseConnection, closes the TCP connection and ends the session: its locks go, and its connection id is refused afterwards, so it cannot resume ([notifications.md](../protocol/notifications.md) §5). With `graceTime` (seconds) this happens after that delay. FileMaker Pro may then connect again by itself, as after an idle disconnect ([security.md](security.md)).
+- `DELETE /clients/{id}` sends a GIOP CloseConnection, closes the TCP connection and ends the session: its locks go, and its connection id is refused afterwards, so it cannot resume ([notifications.md](../protocol/notifications.md) §5). With `graceTime` (seconds) this happens after that delay. FileMaker Pro 26 does connect again by itself at its next action and logs in with the account it used, so the user sees nothing (checked); FileMaker Server's own disconnection message, which would close the file in the client, was not captured.
 - `POST /clients/{id}/message` checks the text (1 to 200 characters) and the client (404 if not connected), logs the message and replies `client` `{id}`. The message is not shown in FileMaker Pro: how FileMaker Server delivers it over the back channel was not captured. The `messageText` of a disconnection is logged the same way.
 
 ### 2.6 Schedules

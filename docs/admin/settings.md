@@ -37,7 +37,7 @@ One JSON file, named with `--config FILE`, read at start. Every key is optional;
   },
   "security": {
     "requireSecureDB": false, "allowIP": [], "denyIP": [], "idleMinutes": 0, "listAllFiles": false,
-    "lockout": 5, "lockoutMinutes": 15
+    "lockout": 5, "lockoutMinutes": 5
   },
   "dataAPI": { "enabled": true },
   "logging": { "sizeMB": 40, "statsSeconds": 30, "stats": true }

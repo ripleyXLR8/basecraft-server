@@ -14,6 +14,10 @@ use std::time::{Duration, Instant};
 /// FileMaker's "Too many login attempts".
 pub const LOCKED: u16 = 214;
 
+/// Default lock length: FileMaker Pro 26 answers 214 with "try again in
+/// 5 minutes".
+pub const MINUTES: u64 = 5;
+
 pub struct Lockout {
     /// Failures that lock an account; 0 turns the lock-out off.
     pub attempts: u32,
@@ -23,10 +27,10 @@ pub struct Lockout {
 }
 
 impl Default for Lockout {
-    /// 5 failures, 15 minutes (our choice: the public Claris
-    /// documentation gives no figures).
+    /// 5 failures (our choice: the public Claris documentation gives no
+    /// figures), [`MINUTES`].
     fn default() -> Self {
-        Lockout::new(5, Duration::from_secs(15 * 60))
+        Lockout::new(5, Duration::from_secs(MINUTES * 60))
     }
 }
 
@@ -111,5 +115,12 @@ mod tests {
             assert!(!off.failed(&k));
         }
         assert!(!off.locked(&k));
+    }
+
+    #[test]
+    fn default_window_is_the_one_filemaker_pro_names() {
+        assert_eq!(Lockout::default().window, Duration::from_secs(5 * 60));
+        let st = crate::settings::Settings::default();
+        assert_eq!(st.int("security", "lockoutMinutes"), MINUTES);
     }
 }

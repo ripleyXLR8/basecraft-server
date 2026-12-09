@@ -45,7 +45,7 @@ Backups ([docs/admin/backups.md](docs/admin/backups.md)): `--backups DIR` is the
 
 Network access ([docs/admin/security.md](docs/admin/security.md)): FileMaker Pro clients need an account whose privilege set has `fmapp`, Data API callers one with `fmrest`; the Hosts dialog lists only the files the account can open (`--list-all-files` lists them all). `--allow-ip` and `--deny-ip` take IPv4 and IPv6 addresses or ranges (`10.0.0.0/8`, `fe80::/10`) and apply to port 5003 and the HTTPS port; a refused client's connection is closed at once. `--max-clients` limits the FileMaker Pro clients logged in at once (others get error 812), and `--idle-minutes` disconnects idle clients whose privilege set has "Disconnect user from server when idle". For example, `--allow-ip 192.168.1.0/24 --deny-ip 192.168.1.66 --max-clients 20 --idle-minutes 60`.
 
-Security ([docs/admin/security.md](docs/admin/security.md)): after 5 wrong passwords in a row an account is locked out of that file for 15 minutes (error 214), on port 5003 and the Data API alike (`--lockout`, `--lockout-minutes`). Encrypted files open with their encryption password, saved in the key file of `--ear-keys` or given through the Admin API, and stay encrypted on disk and in backups. `--certs DIR` keeps the server certificate: `basecraft-server certificate request` makes a signing request, `certificate import` installs the issued certificate, and the running server presents a new one without a restart.
+Security ([docs/admin/security.md](docs/admin/security.md)): after 5 wrong passwords in a row an account is locked out of that file for 5 minutes (error 214), on port 5003 and the Data API alike (`--lockout`, `--lockout-minutes`). Encrypted files open with their encryption password, saved in the key file of `--ear-keys` or given through the Admin API, and stay encrypted on disk and in backups. `--certs DIR` keeps the server certificate: `basecraft-server certificate request` makes a signing request, `certificate import` installs the issued certificate, and the running server presents a new one without a restart.
 
 File tools ([docs/admin/tools.md](docs/admin/tools.md)): `basecraft-server tool` works on closed files like FileMaker Server's developer tool: copies, compacted copies, clones, save as XML, encryption on, changed or off, account passwords, recovery, the consistency check, renaming files with their data sources, sizes. Each command that reads or changes a file needs a full-access account of the file.
 
@@ -79,7 +79,7 @@ Web admin console ([docs/admin/console.md](docs/admin/console.md)): with `--admi
 |---|---|
 | Documented | 30 of 35 milestones |
 | Implemented | 31 of 35 |
-| Verified with FileMaker Pro 26 | 19 of 35 |
+| Verified with FileMaker Pro 26 | 24 of 35 |
 
 The details, area by area, are in [docs/STATUS.md](docs/STATUS.md).
 

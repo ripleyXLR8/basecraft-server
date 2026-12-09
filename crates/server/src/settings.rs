@@ -82,7 +82,7 @@ fn defaults() -> Json {
         },
         "security": {
             "requireSecureDB": false, "allowIP": [], "denyIP": [], "idleMinutes": 0,
-            "listAllFiles": false, "lockout": 5, "lockoutMinutes": 15,
+            "listAllFiles": false, "lockout": 5, "lockoutMinutes": crate::lockout::MINUTES,
         },
         "dataAPI": {"enabled": true},
         "logging": {"sizeMB": 40, "statsSeconds": 30, "stats": true},
