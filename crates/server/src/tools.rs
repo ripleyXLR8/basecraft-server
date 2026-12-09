@@ -182,6 +182,129 @@ pub fn change_account_password(
     write_atomic(src, &out)
 }
 
+/// The author written into the account records a tool changes.
+fn author(login: &Login) -> fmstore::tables::Author<'_> {
+    fmstore::tables::Author {
+        user: &login.user,
+        account: &login.user,
+    }
+}
+
+/// `--removeAdminAccess`: a copy of `src` without the accounts whose
+/// privilege set has full access, so that nobody can change its design
+/// any more. Refused when the guest has full access, or when no active
+/// account would be left to open the copy. The source is kept. Returns
+/// the accounts removed.
+pub fn remove_admin_access(
+    src: &Path,
+    login: &Login,
+    key: Option<&str>,
+    dest: &Path,
+    force: bool,
+) -> Result<Vec<String>, String> {
+    let f = open(src, key)?;
+    full_access(&f, login)?;
+    let sec = Security::load(&f).map_err(|e| format!("accounts: {e}"))?;
+    let full =
+        |a: &&fmp12::security::Account| sec.set(a.privilege_set).is_some_and(|s| s.full_access());
+    if sec
+        .accounts
+        .iter()
+        .filter(full)
+        .any(|a| a.is_guest() && a.active)
+    {
+        return Err(
+            "the guest account has full access: give it another privilege set first".into(),
+        );
+    }
+    if !sec.accounts.iter().any(|a| a.active && !full(&a)) {
+        return Err("no active account without full access would be left to open the file".into());
+    }
+    let mut plain = f.bytes().to_vec();
+    let mut removed = Vec::new();
+    for a in sec.accounts.iter().filter(full).filter(|a| !a.is_guest()) {
+        fmstore::accounts::delete_account(&mut plain, a.id, author(login))
+            .map_err(|e| format!("account {:?}: {e:?}", a.name))?;
+        removed.push(a.name.clone());
+    }
+    let out = f.to_disk(plain).map_err(|e| e.to_string())?;
+    write_new(Some(src), dest, &out, force)?;
+    Ok(removed)
+}
+
+/// Where the file's UUID is: key `10` of `17/04/01` (16 octets).
+fn uuid_path() -> Vec<Vec<u8>> {
+    vec![vec![0x17], vec![0x04], vec![0x01]]
+}
+
+/// The file's UUID, `8-4-4-4-12` upper-case hex.
+pub fn file_uuid(bytes: &[u8]) -> Result<String, String> {
+    let v = fmstore::tree::lookup(bytes, &uuid_path(), &[0x10]).map_err(|e| e.to_string())?;
+    match fmstore::xmlcopy::uuid_text(v.as_deref()) {
+        u if u.is_empty() => Err("the file has no UUID".into()),
+        u => Ok(u),
+    }
+}
+
+/// `--resetFileUUID`: a copy of `src` with a new random file UUID (for a
+/// copy that must not pass for the original). The UUID seeds each
+/// account record's check, so every account record is written again
+/// with its check recomputed; nothing else changes. Returns the new
+/// UUID.
+pub fn reset_file_uuid(
+    src: &Path,
+    login: &Login,
+    key: Option<&str>,
+    dest: &Path,
+    force: bool,
+) -> Result<String, String> {
+    let f = open(src, key)?;
+    full_access(&f, login)?;
+    let mut plain = f.bytes().to_vec();
+    file_uuid(&plain)?;
+    let mut uuid = [0u8; 16];
+    uuid[..8].copy_from_slice(&crate::random_u64().to_be_bytes());
+    uuid[8..].copy_from_slice(&crate::random_u64().to_be_bytes());
+    // Version 4, variant 10.
+    uuid[6] = uuid[6] & 0x0F | 0x40;
+    uuid[8] = uuid[8] & 0x3F | 0x80;
+    let mut k = uuid_path();
+    k.push(vec![0x10]);
+    fmstore::update::put(
+        &mut plain,
+        fmstore::tree::ItemKey::value(k),
+        uuid.to_vec(),
+        fmstore::update::Layout::default(),
+    )
+    .map_err(|e| e.to_string())?;
+    let sec = Security::load(&f).map_err(|e| format!("accounts: {e}"))?;
+    let t = fmp12::security::Stamp::now(0);
+    let now = fmstore::accounts::SetTime {
+        year: t.year,
+        month: t.month,
+        day: t.day,
+        seconds: t.seconds,
+        micros: 0,
+    };
+    for a in &sec.accounts {
+        fmstore::accounts::change_account(
+            &mut plain,
+            a.id,
+            &fmstore::accounts::AccountChange::default(),
+            now,
+            author(login),
+        )
+        .map_err(|e| format!("account {:?}: {e:?}", a.name))?;
+    }
+    let bad = fmstore::accounts::check_tags(&plain).map_err(|e| format!("{e:?}"))?;
+    if !bad.is_empty() {
+        return Err(format!("account records {bad:?} do not check"));
+    }
+    let out = f.to_disk(plain).map_err(|e| e.to_string())?;
+    write_new(Some(src), dest, &out, force)?;
+    Ok(fmstore::xmlcopy::uuid_text(Some(&uuid)))
+}
+
 /// A file's plain image, read as it is on disk (a damaged file need not
 /// open), and the decrypted file when it is encrypted, to encrypt the
 /// result again.
@@ -454,6 +577,9 @@ pub const USAGE: &str = "usage: basecraft-server tool <command> <arguments> [opt
   --renameFiles <user> <password> -sl <files...> -rg <text> [-rt <text>] [-t folder] [-e key]
   --querySize <file> <user> <password> [-tt table [-tf field [-qi]]] [-ec] [-su bytes|kb|mb|gb] [-e key]
   --sortBySize <file> <user> <password> -tt table [-qi] [-qu n] [-ec] [-su unit] [-cf] [-e key]
+  --removeAdminAccess <file> <user> <password> [-t target] [-e key]
+  --resetFileUUID <file> <user> <password> [-t target] [-e key]
+  --uploadDatabases <host> <admin user> <admin password> -sl <files...> [-t folder] [-port N]
   every command: [-f|-force] [-q|-quiet] [-v|-verbose]; a password given as - is read from standard input";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -500,6 +626,13 @@ fn options(cmd: &str) -> Option<Vec<(&'static str, &'static str, Arity)>> {
             ("keepCaches", "k", Flag),
         ],
         "checkConsistency" => &[],
+        "removeAdminAccess" | "resetFileUUID" => &[("target_filename", "t", One)],
+        "enableKiosk" => &[],
+        "uploadDatabases" => &[
+            ("source_filelist", "sl", Many),
+            ("target_folder", "t", One),
+            ("port", "port", One),
+        ],
         "renameFiles" => &[
             ("target_folder", "t", One),
             ("source_filelist", "sl", Many),
@@ -813,6 +946,23 @@ pub fn run(a: &Args) -> Result<String, String> {
                 .collect::<Vec<_>>()
                 .join("\n"))
         }
+        "removeAdminAccess" => {
+            let src = file(0)?;
+            let dest = target(&src, "No Admin");
+            let gone = remove_admin_access(&src, &login(1)?, key, &dest, force)?;
+            Ok(format!("{}
+removed: {}", dest.display(), gone.join(", ")))
+        }
+        "resetFileUUID" => {
+            let src = file(0)?;
+            let dest = target(&src, "New UUID");
+            let u = reset_file_uuid(&src, &login(1)?, key, &dest, force)?;
+            Ok(format!("{}
+UUID {u}", dest.display()))
+        }
+        // Where FileMaker keeps the kiosk switch was not observed.
+        "enableKiosk" => Err("not supported: where a file keeps its kiosk setting is not known (docs/admin/tools.md)".into()),
+        "uploadDatabases" => upload(a),
         "querySize" | "sortBySize" => {
             let src = file(0)?;
             let f = open(&src, key)?;
@@ -821,6 +971,68 @@ pub fn run(a: &Args) -> Result<String, String> {
         }
         c => Err(format!("unknown command --{c}")),
     }
+}
+
+/// `--uploadDatabases`: sends `.fmp12` files to the basecraft-server
+/// running on this machine through its Admin API (`POST
+/// /databases/upload`), logged in as its administrator, in clear on the
+/// loopback address as `fmsadmin` does. Another host would need TLS with
+/// certificate checks the project has no root certificates for.
+fn upload(a: &Args) -> Result<String, String> {
+    let (Some(host), Some(user), Some(password)) = (a.pos.first(), a.pos.get(1), a.pos.get(2))
+    else {
+        return Err("the host, the administrator's name and password are required".into());
+    };
+    if !matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1") {
+        return Err(format!(
+            "{host}: only this machine's server (localhost) is supported"
+        ));
+    }
+    let port = match a.one("port") {
+        Some(p) => p.parse().map_err(|_| format!("-port {p:?}"))?,
+        None => 443,
+    };
+    let files: Vec<PathBuf> = a
+        .opts
+        .get("source_filelist")
+        .into_iter()
+        .flatten()
+        .flat_map(|p| expand(Path::new(p)))
+        .collect();
+    if files.is_empty() {
+        return Err("-source_filelist names no .fmp12 file".into());
+    }
+    let api = crate::fmsadmin::Api::login(port, user, password)?;
+    let r = files
+        .iter()
+        .map(|f| {
+            let data = std::fs::read(f).map_err(|e| format!("{}: {e}", f.display()))?;
+            let name = f.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            let boundary = format!("bcsrv{:016x}", crate::random_u64());
+            let dest = a.one("target_folder").unwrap_or("");
+            let mut body = Vec::new();
+            body.extend(
+                format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"uploadFile\"; filename=\"{}\"\r\nContent-Type: application/octet-stream\r\n\r\n",
+                    name.replace('"', "")
+                )
+                .bytes(),
+            );
+            body.extend(&data);
+            body.extend(
+                format!(
+                    "\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"uploadDest\"\r\n\r\n{dest}\r\n--{boundary}--\r\n"
+                )
+                .bytes(),
+            );
+            let ctype = format!("multipart/form-data; boundary={boundary}");
+            api.send("POST", "/databases/upload", &ctype, &body)
+                .map_err(|e| format!("{name}: {e}"))?;
+            Ok(format!("{name} uploaded"))
+        })
+        .collect::<Result<Vec<String>, String>>();
+    api.logout();
+    r.map(|l| l.join("\n"))
 }
 
 /// A path of `-source_filelist`: a file, or the `.fmp12` files of a folder.
@@ -915,7 +1127,8 @@ mod tests {
         assert_eq!(a.opts["source_filelist"], ["x.fmp12", "y.fmp12"]);
         assert_eq!(a.one("replace_text"), Some("z"));
         assert!(parse("--copy a -p x").is_err());
-        assert!(parse("--removeAdminAccess a").is_err());
+        assert!(parse("--enableKiosk a -t b").is_err());
+        assert!(parse("--frobnicate a").is_err());
         assert!(parse("--copy a -t").is_err());
     }
 

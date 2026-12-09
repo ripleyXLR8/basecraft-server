@@ -413,3 +413,112 @@ fn command_line() {
     assert!(tool(&["--help"], "").status.success());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn remove_admin_access_and_reset_uuid() {
+    let (dir, _) = common::build("tool-admin");
+    let src = dir.join("Test.fmp12");
+    let user = Login {
+        user: "user".into(),
+        password: "test123".into(),
+    };
+    // A file change needs the full access account and its password.
+    let to = dir.join("na.fmp12");
+    assert!(tools::remove_admin_access(&src, &user, None, &to, false).is_err());
+    assert!(tools::reset_file_uuid(&src, &user, None, &to, false).is_err());
+    assert!(!to.exists());
+
+    let gone = ok(tools::remove_admin_access(&src, &admin(), None, &to, false));
+    assert_eq!(gone, ["Admin"]);
+    let f = ok(tools::open(&to, None));
+    assert!(ok(fmstore::accounts::check_tags(f.bytes())).is_empty());
+    assert!(tools::full_access(&f, &admin()).is_err());
+    let sec = ok(fmp12::security::Security::load(&f));
+    assert!(
+        !sec.accounts
+            .iter()
+            .any(|a| sec.set(a.privilege_set).is_some_and(|s| s.full_access()))
+    );
+    // The others still log in; the records are there.
+    ok(sec.login("user", "test123"));
+    assert_eq!(table_data(&to, None), table_data(&src, None));
+    assert!(basecraft_server::backup::verify(&ok(std::fs::read(&to))));
+    // The source keeps its full access account.
+    ok(tools::full_access(&ok(tools::open(&src, None)), &admin()));
+    // Nothing left with full access to remove again: refused, since the
+    // tool needs a full access login.
+    assert!(tools::remove_admin_access(&to, &admin(), None, &dir.join("x.fmp12"), false).is_err());
+
+    // A new UUID; accounts, passwords and records unchanged.
+    let old = ok(tools::file_uuid(&ok(std::fs::read(&src))));
+    let out = ok(run(&format!(
+        "--resetFileUUID|{}|Admin|test123",
+        src.display()
+    )));
+    let to = dir.join("Test New UUID.fmp12");
+    assert!(out.starts_with(&to.display().to_string()), "{out}");
+    let f = ok(tools::open(&to, None));
+    let new = ok(tools::file_uuid(f.bytes()));
+    assert_ne!(old, new);
+    assert!(out.ends_with(&new), "{out}");
+    assert_eq!((new.len(), &new[14..15]), (36, "4"));
+    assert!(ok(fmstore::accounts::check_tags(f.bytes())).is_empty());
+    ok(tools::full_access(&f, &admin()));
+    let sec = ok(fmp12::security::Security::load(&f));
+    ok(sec.login("user", "test123"));
+    assert!(sec.login("user", "nope").is_err());
+    assert_eq!(table_data(&to, None), table_data(&src, None));
+    assert!(basecraft_server::backup::verify(&ok(std::fs::read(&to))));
+    assert_eq!(ok(tools::file_uuid(&ok(std::fs::read(&src)))), old);
+
+    // Kiosk mode: refused, nothing written.
+    assert!(run(&format!("--enableKiosk|{}|Admin|test123", src.display())).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn upload_to_the_local_server() {
+    use std::sync::Arc;
+    let (dir, _) = common::build("tool-upload");
+    let db = dir.join("db");
+    ok(std::fs::create_dir_all(&db));
+    let host = Arc::new(ok(basecraft_server::hosting::Host::open_dir(
+        &db,
+        basecraft_server::random_u64,
+    )));
+    let acct = dir.join("admin.json");
+    // A test password made up here, never logged.
+    ok(basecraft_server::admin::Account::save(
+        &acct,
+        "admin",
+        "tool upload pass",
+        1000,
+    ));
+    let mut c = basecraft_server::Config::new("up".into(), host);
+    c.admin = Some(ok(basecraft_server::admin::Account::load(&acct)));
+    let c = Arc::new(c);
+    let l = ok(std::net::TcpListener::bind("127.0.0.1:0"));
+    let port = ok(l.local_addr()).port();
+    let (cert, _) = ok(basecraft_server::tls::self_signed(vec!["localhost".into()]));
+    std::thread::spawn(move || basecraft_server::http::serve(l, Arc::new(cert), c));
+    let src = dir.join("Test.fmp12");
+    let cmd = |host: &str, pw: &str| {
+        format!(
+            "--uploadDatabases|{host}|admin|{pw}|-sl|{}|-port|{port}",
+            src.display()
+        )
+    };
+    assert!(run(&cmd("localhost", "wrong")).is_err_and(|e| e.contains("212")));
+    assert!(run(&cmd("example.com", "tool upload pass")).is_err());
+    assert_eq!(
+        ok(run(&cmd("localhost", "tool upload pass"))),
+        "Test.fmp12 uploaded"
+    );
+    assert_eq!(
+        ok(std::fs::read(db.join("Test.fmp12"))),
+        ok(std::fs::read(&src))
+    );
+    // Never over an existing file.
+    assert!(run(&cmd("127.0.0.1", "tool upload pass")).is_err_and(|e| e.contains("Test.fmp12")));
+    let _ = std::fs::remove_dir_all(&dir);
+}

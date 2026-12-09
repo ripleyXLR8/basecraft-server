@@ -40,7 +40,8 @@ One JSON file, named with `--config FILE`, read at start. Every key is optional;
     "lockout": 5, "lockoutMinutes": 5
   },
   "dataAPI": { "enabled": true },
-  "logging": { "sizeMB": 40, "statsSeconds": 30, "stats": true }
+  "logging": { "sizeMB": 40, "statsSeconds": 30, "stats": true,
+               "topCallStats": false, "clientStats": false }
 }
 ```
 
@@ -52,12 +53,15 @@ One JSON file, named with `--config FILE`, read at start. Every key is optional;
 | `general.maxProConnections` | `--max-clients` | FileMaker Pro clients logged in at once (0: no limit); a change applies at once |
 | `general.openDatabasesOnStart` | — | off: every file starts closed (open it with the Admin API or `fmsadmin open`) |
 | `general.useSchedules` | — | off: schedules do not run at their times (Run Now still works); a change applies at once |
-| `general.cacheSize`, `maxPSOS`, `onlyOpenLastOpenedDatabases`, `autostart*` | — | kept and shown; no effect |
+| `general.maxPSOS` | — | Perform Script on Server runs at once (0: none); past it a run does not start and its last error is 812 ("Exceeded host's capacity"); a change applies at once. Schedules and Data API scripts are not counted |
+| `general.onlyOpenLastOpenedDatabases` | — | with `openDatabasesOnStart`: at start, only the files open when the server last ran are opened. The list is kept beside the settings file as `<name>.open.json`, written when the open files change (not while the server is stopped, since stopping closes them all); without `--config`, or at the first start, every file opens |
+| `general.cacheSize` | — | kept, shown and logged at start; no effect: the server holds each hosted file in memory whole (BaseCraft's store), so there is no page cache to size |
+| `general.autostart*` | — | kept and shown; no effect: there is one process, started by hand (no web publishing or AI process to start) |
 | `security.allowIP`, `denyIP` | `--allow-ip`, `--deny-ip` (added to the file's lists) | [security.md](security.md) |
 | `security.idleMinutes`, `listAllFiles` | `--idle-minutes`, `--list-all-files` | [security.md](security.md) |
 | `security.lockout`, `lockoutMinutes` | `--lockout`, `--lockout-minutes` | [security.md](security.md) §2.7 |
-| `security.requireSecureDB` | — | kept and shown; no effect |
+| `security.requireSecureDB` | — | "password-protected databases only": a file is opened (at start, by the Admin API, `fmsadmin` or the console) only if every active account with full access needs a password: not the guest, not a FileMaker account with an empty password (accounts of an identity provider count as protected). Another file stays closed, with a warning in `Event.log`; a change applies to the next open |
 | `dataAPI.enabled` | — | the Data API switch of `PATCH /fmdapi/config`; a change applies at once |
-| `logging.*` | — | log size limit, `Stats.log` interval and switch ([logs.md](logs.md)) |
+| `logging.*` | — | log size limit, statistics interval, `Stats.log`, `TopCallStats.log` and `ClientStats.log` switches ([logs.md](logs.md)) |
 
 Default values are ours where the public documentation gives none (`maxFiles` 125, `cacheSize` 512, `maxPSOS` 100, log size 40 MB, statistics every 30 s).

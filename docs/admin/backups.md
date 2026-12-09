@@ -136,7 +136,7 @@ JSON, given with `--schedules`:
 | `verify.databases` | A verify schedule: the files to check (all hosted files by default), §3.2. |
 | `message.text`, `message.databases` | A message schedule, §3.3. |
 | `system_script.script`, `parameter`, `time_limit_minutes`, `abort` | A system-script schedule, §3.4. |
-| `sequence` | A script sequence, §3.5: the keys of `script`, plus `before`, `before_parameter`, `after`, `after_parameter`. |
+| `sequence.pre_script`, `pre_parameter`, `database`, `script`, `parameter`, `account`, `password`, `post_script`, `post_parameter`, `time_limit_minutes`, `abort` | A script sequence, §3.5. |
 
 A schedule has exactly one of `backup`, `script`, `verify`, `message`, `system_script` and `sequence`.
 
@@ -170,26 +170,29 @@ basecraft-server --databases DIR --schedules FILE --scripts-dir DIR
 
 ```json
 { "name": "Nightly import", "at": "02:00",
-  "sequence": { "database": "Contacts", "script": "Import", "account": "Admin", "password": "…",
-                "before": "fetch.sh", "before_parameter": "-q",
-                "after": "notify.sh", "after_parameter": "",
+  "sequence": { "pre_script": "fetch.sh", "pre_parameter": "-q",
+                "database": "Contacts", "script": "Import", "account": "Admin", "password": "…",
+                "post_script": "notify.sh", "post_parameter": "",
                 "time_limit_minutes": 30, "abort": true } }
 ```
 
-FileMaker Server's script sequence (public Claris documentation): a system script before the FileMaker script (pre-processing), the FileMaker script, then a system script after it (post-processing); at least one of `before` and `after`. The system scripts are run as in §3.4 (`--scripts-dir`, no shell, file names only), with the FileMaker script's time limit; the FileMaker script as in §3.1.
+FileMaker Server's script sequence (public Claris documentation; the Admin API's `scriptSequenceType`): a system script before the FileMaker script (pre-processing), the FileMaker script, then a system script after it (post-processing).
 
+- `pre_script` and `post_script` are file names of the scripts folder, run as in §3.4 (`--scripts-dir`, no shell, no folder part); at least one of them is required. `pre_parameter` and `post_parameter` are their arguments.
+- The FileMaker script runs as in §3.1, with the keys of `script` (`database`, `script`, `parameter`, `account`, `password`).
+- `time_limit_minutes` and `abort` apply to each part, as in §3.1 and §3.4.
 - A pre-processing script that does not exit with 0 stops the sequence: the FileMaker script and the post-processing script do not run.
 - The post-processing script runs after the FileMaker script, whatever its outcome, and must exit with 0 for the schedule to succeed (public Claris documentation).
-- The run succeeds when every part does.
+- The run succeeds when every part does; otherwise it is logged as failed.
 
 ## 4. Log
 
-Schedule events go to the server's standard error and, with a logs folder, to `Event.log` ([logs.md](logs.md)), with id 0 where FileMaker Server's id is not known:
+Schedule events go to the server's standard error and, with a logs folder, to `Event.log` ([logs.md](logs.md)), with FileMaker Server's ids for a schedule's start (148) and successful end (150), from protocol captures, and id 0 where FileMaker Server's id is not known:
 
 ```
-2026-12-04 00:00:01.250 +0100	Information	0	HOST	Schedule "Daily" running.
+2026-12-04 00:00:01.250 +0100	Information	148	HOST	Schedule "Daily" running.
 2026-12-04 00:00:01.250 +0100	Information	0	HOST	Schedule "Daily": 3 file(s) backed up to D:/Backups/Daily_2026-12-04_0000.
-2026-12-04 00:00:01.250 +0100	Information	0	HOST	Schedule "Daily" completed.
+2026-12-04 00:00:01.250 +0100	Information	150	HOST	Schedule "Daily" completed.
 ```
 
 ## 5. Not done

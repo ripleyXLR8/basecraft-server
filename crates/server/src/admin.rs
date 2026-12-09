@@ -298,7 +298,7 @@ pub struct State {
     /// A token unused this long lapses (public Claris documentation).
     pub idle: Duration,
     /// `PATCH /server/status` STOPPED: every file closed.
-    stopped: AtomicBool,
+    pub stopped: AtomicBool,
     /// `PATCH /fmdapi/config`; saved in the settings (`dataAPI.enabled`).
     data_api_off: AtomicBool,
     /// One edit of the schedule file at a time.
@@ -477,6 +477,8 @@ pub fn handle(cfg: &Config, req: &Req, local: bool) -> Reply {
             None => bad("enabled must be true or false"),
         },
         ("POST", ["server", "backup"]) => backup(cfg, &body),
+        ("DELETE", ["server", "backup"]) => ok(json!({"cancelled": cfg.host.cancel_backup()})),
+        ("POST", ["server", "verify"]) => verify_now(cfg, &body),
         ("GET", ["databases"]) => databases(cfg, role),
         ("PATCH", ["databases"]) => {
             let mut out = Vec::new();
@@ -569,29 +571,76 @@ fn change(cfg: &Config, section: &str, body: &Json) -> Reply {
     }
 }
 
-/// `POST /server/backup` (basecraft-server's own, for `fmsadmin backup`;
-/// not in FileMaker Server's Admin API): an on-demand backup into the
-/// default backup folder of every hosted file, or of `databases`, with
-/// `keep`, `clone` and `verify`.
-fn backup(cfg: &Config, b: &Json) -> Reply {
-    let Some(s) = &cfg.scheduler else {
-        return conflict("No backup folder: start with --backups DIR");
-    };
+/// The hosted files named in `databases` (all when none), or the
+/// 802 reply for the first one not hosted.
+fn named(cfg: &Config, b: &Json) -> Result<Vec<String>, Reply> {
     let only: Vec<String> = b["databases"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|v| v.as_str().map(str::to_string))
         .collect();
-    if let Some(n) = only.iter().find(|n| cfg.host.by_name(n).is_none()) {
-        return reply_text(404, NO_FILE, &format!("Database not found: {n}"), json!({}));
+    match only.iter().find(|n| cfg.host.by_name(n).is_none()) {
+        Some(n) => Err(reply_text(
+            404,
+            NO_FILE,
+            &format!("Database not found: {n}"),
+            json!({}),
+        )),
+        None => Ok(only),
+    }
+}
+
+/// `POST /server/verify` (basecraft-server's own, for `fmsadmin verify`):
+/// the consistency check of every open or paused file, or of
+/// `databases`, each read under its store lock while it stays open.
+fn verify_now(cfg: &Config, b: &Json) -> Reply {
+    let only = match named(cfg, b) {
+        Ok(o) => o,
+        Err(r) => return r,
+    };
+    let checked: Vec<String> = cfg
+        .host
+        .files
+        .iter()
+        .filter(|f| f.state() != FileState::Closed && !removed(f))
+        .filter(|f| {
+            only.is_empty()
+                || only
+                    .iter()
+                    .any(|o| cfg.host.by_name(o).is_some_and(|h| h.id == f.id))
+        })
+        .map(|f| f.name.clone())
+        .collect();
+    let failed = crate::schedule::verify_files(&cfg.host, &only);
+    ok(json!({"databases": checked, "failed": failed}))
+}
+
+/// `POST /server/backup` (basecraft-server's own, for `fmsadmin backup`;
+/// not in FileMaker Server's Admin API): an on-demand backup of every
+/// hosted file, or of `databases`, with `keep`, `clone` and `verify`,
+/// into the default backup folder or `folder` (an absolute path).
+fn backup(cfg: &Config, b: &Json) -> Reply {
+    let Some(s) = &cfg.scheduler else {
+        return conflict("No backup folder: start with --backups DIR");
+    };
+    let only = match named(cfg, b) {
+        Ok(o) => o,
+        Err(r) => return r,
+    };
+    let to = b["folder"]
+        .as_str()
+        .filter(|f| !f.trim().is_empty())
+        .map(Path::new);
+    if to.is_some_and(|t| !t.is_absolute()) {
+        return bad("folder must be an absolute path");
     }
     let opts = crate::backup::Options {
         keep: b["keep"].as_u64().unwrap_or(0) as usize,
         verify: b["verify"].as_bool().unwrap_or(false),
         clone: b["clone"].as_bool().unwrap_or(false),
     };
-    match s.backup_now(&only, opts) {
+    match s.backup_now(&only, opts, to) {
         Ok(r) => ok(json!({
             "folder": r.dir.display().to_string(),
             "databases": r.files,
@@ -689,14 +738,17 @@ fn set_server_status(cfg: &Config, body: &Json) -> Reply {
         Some("RUNNING") => false,
         _ => return bad("status must be RUNNING or STOPPED"),
     };
-    cfg.admin_api.stopped.store(stop, Ordering::Relaxed);
-    for f in cfg.host.files.iter().filter(|f| !removed(f)) {
-        if stop {
-            close(cfg, f);
-        } else if f.state() == FileState::Closed {
-            // Encrypted files without a saved password stay closed.
-            let _ = open(cfg, f, None, None);
+    if stop {
+        stop_server(cfg);
+    } else {
+        cfg.admin_api.stopped.store(false, Ordering::Relaxed);
+        for f in cfg.host.files.iter().filter(|f| !removed(f)) {
+            if f.state() == FileState::Closed {
+                // Encrypted files without a saved password stay closed.
+                let _ = open(cfg, f, None, None);
+            }
         }
+        crate::logs::event(crate::logs::INFO, 486, "Database Server started.");
     }
     eprintln!("admin api: server {}", server_status(cfg));
     ok(json!({"status": server_status(cfg)}))
@@ -704,6 +756,22 @@ fn set_server_status(cfg: &Config, body: &Json) -> Reply {
 
 fn removed(f: &Hosted) -> bool {
     f.removed.load(Ordering::Relaxed)
+}
+
+/// Stops the database server (ADM-03 stop events): 488, every file
+/// closed (140, then its close events) and its clients disconnected,
+/// 490. The process goes on (the Admin API and the console stay).
+pub fn stop_server(cfg: &Config) {
+    use crate::logs::{INFO, event};
+    cfg.admin_api.stopped.store(true, Ordering::Relaxed);
+    event(INFO, 488, "Stopping Database Server...");
+    for f in cfg.host.files.iter().filter(|f| !removed(f)) {
+        if f.state() != FileState::Closed {
+            event(INFO, 140, &format!("Closing database \"{}\"...", f.name));
+            close(cfg, f);
+        }
+    }
+    event(INFO, 490, "Database Server stopped.");
 }
 
 fn file<'a>(cfg: &'a Config, role: Option<&Role>, id: &str) -> Option<&'a Hosted> {
@@ -738,6 +806,8 @@ fn allowed(cfg: &Config, r: &Role, method: &str, rest: &[&str]) -> bool {
         (_, ["databases", ..] | ["clients", ..]) => r.has(Database),
         _ if r.has(Schedule) => matches!(rest, ["schedules", ..]),
         ("POST", ["schedules", "backup"]) => r.has(ScheduleBackup),
+        // A sequence runs system programs, as a system script does: the
+        // full schedule privilege only.
         ("POST", ["schedules", "filemakerscript"]) => r.has(ScheduleScript),
         ("PATCH" | "DELETE", ["schedules", id]) => match schedule_kind(cfg, id) {
             Some("backup") => r.has(ScheduleBackup),
@@ -748,7 +818,8 @@ fn allowed(cfg: &Config, r: &Role, method: &str, rest: &[&str]) -> bool {
     }
 }
 
-/// `backup` or `script`: the kind of schedule `id` in the schedule file.
+/// `backup` or `script` (a FileMaker script alone; a sequence also runs
+/// system programs): the kind of schedule `id` in the schedule file.
 fn schedule_kind(cfg: &Config, id: &str) -> Option<&'static str> {
     let path = schedule_file(cfg).ok()?;
     let _one = cfg.admin_api.schedule_edit.lock();
@@ -1051,7 +1122,7 @@ fn open(
             return Err((400, "No key file: start with --ear-keys FILE"));
         }
     }
-    f.act(Action::Open).map(|_| ()).ok_or(wrong)
+    cfg.host.open_file(f).map(|_| ()).ok_or(wrong)
 }
 
 /// `PATCH /databases[/{id}]`: `status` OPENED, PAUSED, RESUMED, CLOSED or
@@ -1341,7 +1412,7 @@ fn upload(cfg: &Config, req: &Req) -> Reply {
         .create_new(true)
         .open(&to)
         .and_then(|mut f| std::io::Write::write_all(&mut f, data));
-    let open = dataapi::form_part(ct, req.body, "openOnServer").is_some_and(|(_, v)| {
+    let open_now = dataapi::form_part(ct, req.body, "openOnServer").is_some_and(|(_, v)| {
         String::from_utf8_lossy(v)
             .trim()
             .eq_ignore_ascii_case("true")
@@ -1354,7 +1425,8 @@ fn upload(cfg: &Config, req: &Req) -> Reply {
             let Some(f) = cfg.host.by_name(&name) else {
                 return ok(json!({"database": {"filename": name, "id": "", "status": "CLOSED"}}));
             };
-            if open && f.act(crate::hosting::Action::Open).is_none() {
+            // As an administrator's open: maxFiles and the password rule apply.
+            if open_now && open(cfg, f, None, None).is_err() {
                 eprintln!("admin api: {name:?} not opened");
             }
             ok(
@@ -1515,14 +1587,6 @@ fn api_schedule(cfg: &Config, s: &Json) -> Json {
             "autoAbort": x["abort"].as_bool().unwrap_or(false),
         });
     }
-    let v = &s["verify"];
-    if v.is_object() {
-        o["verifyType"] = with_resource(json!({}), v);
-    }
-    let m = &s["message"];
-    if m.is_object() {
-        o["messageType"] = with_resource(json!({"messageText": m["text"]}), m);
-    }
     let q = &s["sequence"];
     if q.is_object() {
         o["scriptSequenceType"] = json!({
@@ -1530,13 +1594,21 @@ fn api_schedule(cfg: &Config, s: &Json) -> Json {
             "fmScriptName": q["script"],
             "fmScriptAccount": q["account"],
             "fmScriptParam": q["parameter"].as_str().unwrap_or(""),
-            "osScript": q["before"].as_str().unwrap_or(""),
-            "osScriptParam": q["before_parameter"].as_str().unwrap_or(""),
-            "osScript2": q["after"].as_str().unwrap_or(""),
-            "osScriptParam2": q["after_parameter"].as_str().unwrap_or(""),
+            "osScript": q["pre_script"].as_str().unwrap_or(""),
+            "osScriptParam": q["pre_parameter"].as_str().unwrap_or(""),
+            "osScript2": q["post_script"].as_str().unwrap_or(""),
+            "osScriptParam2": q["post_parameter"].as_str().unwrap_or(""),
             "timeout": q["time_limit_minutes"].as_u64().unwrap_or(0),
             "autoAbort": q["abort"].as_bool().unwrap_or(false),
         });
+    }
+    let v = &s["verify"];
+    if v.is_object() {
+        o["verifyType"] = with_resource(json!({}), v);
+    }
+    let m = &s["message"];
+    if m.is_object() {
+        o["messageType"] = with_resource(json!({"messageText": m["text"]}), m);
     }
     let y = &s["system_script"];
     if y.is_object() {
@@ -1728,14 +1800,6 @@ fn apply(s: &mut Map<String, Json>, b: &Json) -> Result<(), String> {
             o.insert("database".into(), json!(n));
         }
     }
-    let x = &b["verifyType"];
-    if x.is_object() {
-        merge(s, "verify", x, &[]);
-    }
-    let x = &b["messageType"];
-    if x.is_object() {
-        merge(s, "message", x, &[("messageText", "text")]);
-    }
     let x = &b["scriptSequenceType"];
     if x.is_object() {
         if !x["runOSScriptsAsUser"].is_null() {
@@ -1750,19 +1814,35 @@ fn apply(s: &mut Map<String, Json>, b: &Json) -> Result<(), String> {
                 ("fmScriptAccount", "account"),
                 ("fmScriptPassword", "password"),
                 ("fmScriptParam", "parameter"),
-                ("osScript", "before"),
-                ("osScriptParam", "before_parameter"),
-                ("osScript2", "after"),
-                ("osScriptParam2", "after_parameter"),
+                ("osScriptParam", "pre_parameter"),
+                ("osScriptParam2", "post_parameter"),
                 ("timeout", "time_limit_minutes"),
                 ("autoAbort", "abort"),
             ],
         );
-        if let Some(n) = resource_name(&x["resource"])
-            && let Some(Json::Object(o)) = s.get_mut("sequence")
-        {
-            o.insert("database".into(), json!(n));
+        if let Some(Json::Object(o)) = s.get_mut("sequence") {
+            o.remove("databases");
+            if let Some(n) = resource_name(&x["resource"]) {
+                o.insert("database".into(), json!(n));
+            }
+            // A full path in FileMaker Server: the scripts folder's file.
+            for (api, file) in [("osScript", "pre_script"), ("osScript2", "post_script")] {
+                match &x[api] {
+                    Json::Null => {}
+                    v => {
+                        o.insert(file.into(), json!(resource_name(v).unwrap_or_default()));
+                    }
+                }
+            }
         }
+    }
+    let x = &b["verifyType"];
+    if x.is_object() {
+        merge(s, "verify", x, &[]);
+    }
+    let x = &b["messageType"];
+    if x.is_object() {
+        merge(s, "message", x, &[("messageText", "text")]);
     }
     let x = &b["systemScriptType"];
     if x.is_object() {
@@ -1789,9 +1869,9 @@ fn kind_key(kind: &str) -> Option<&'static str> {
     Some(match kind {
         "backup" => "backupType",
         "filemakerscript" => "filemakerScriptType",
+        "scriptsequence" => "scriptSequenceType",
         "message" => "messageType",
         "systemscript" => "systemScriptType",
-        "scriptsequence" => "scriptSequenceType",
         "verify" => "verifyType",
         _ => return None,
     })

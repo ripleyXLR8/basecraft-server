@@ -1117,6 +1117,15 @@ fn perform_script(
     }
     let owner = s.owner;
     let run = move |host: &Host, f: &Hosted| {
+        // `general.maxPSOS` (ADM-01): past it the script does not run and
+        // its last error is 812, "Exceeded host's capacity".
+        let Some(_counted) = host.start_psos() else {
+            eprintln!("  perform script on server refused: maxPSOS reached");
+            return Some(crate::scripts::Ran {
+                error: u32::from(err::HOST_FULL),
+                ..Default::default()
+            });
+        };
         let ran = crate::scripts::run(f, owner, &account, &password, &req);
         eprintln!(
             "  server script {} ended: error {}, result {:?}, {} record(s) changed",
@@ -2554,6 +2563,12 @@ mod tests {
         assert_eq!(std::mem::take(&mut s.back), [idx, done.clone()].concat());
         t.run(&mut s, 0x1E, &psos(4, "", true));
         assert_eq!(std::mem::take(&mut s.back), done);
+        // maxPSOS (ADM-01): 0 refuses every run with 812; nothing runs.
+        t.host.set_max_psos(0);
+        let r = t.run(&mut s, 0x1E, &psos(2, "1", true));
+        assert_eq!(reply(&r), (String::new(), 812, Some(0)));
+        assert_eq!(std::mem::take(&mut s.back), done);
+        t.host.set_max_psos(1);
         // No wait: an empty reply at once; the script runs on its own.
         let r = t.run(&mut s, 0x1E, &psos(2, "2", false));
         assert_eq!(r, [0; 10]);

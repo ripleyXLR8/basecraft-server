@@ -490,7 +490,20 @@ fn schedules_round_trip_through_the_file() {
         (200, Some("Check copy")),
         "{j}"
     );
-    // A script sequence: system scripts around a FileMaker script.
+    // A script sequence (HOST-03): FileMaker Server's full paths keep
+    // their file name; the password is never shown.
+    assert_eq!(
+        call(
+            t.addr,
+            "POST",
+            "/schedules/scriptsequence",
+            &tok,
+            Some(json!({"name": "Seq", "scriptSequenceType": {"resource": "file:Test.fmp12"}}))
+        )
+        .0,
+        400,
+        "neither osScript nor osScript2"
+    );
     assert_eq!(
         call(
             t.addr,
@@ -500,15 +513,39 @@ fn schedules_round_trip_through_the_file() {
             Some(json!({"name": "Seq"}))
         )
         .0,
-        400
+        400,
+        "no scriptSequenceType"
     );
     let (st, j) = call(
         t.addr,
         "POST",
         "/schedules/scriptsequence",
         &tok,
+        Some(json!({"name": "Seq", "scriptSequenceType": {
+            "resource": "file:Test.fmp12", "fmScriptName": "Add", "fmScriptAccount": "Admin",
+            "fmScriptPassword": "test123",
+            "osScript": "filelinux:/opt/FileMaker/FileMaker Server/Data/Scripts/pre.sh",
+            "osScriptParam": "-a", "timeout": 3, "autoAbort": true}})),
+    );
+    assert_eq!(st, 200, "{j}");
+    let q = &j["response"]["schedule"]["scriptSequenceType"];
+    assert_eq!(
+        (
+            q["resource"].as_str(),
+            q["osScript"].as_str(),
+            q["osScript2"].as_str()
+        ),
+        (Some("Test.fmp12"), Some("pre.sh"), Some(""))
+    );
+    assert!(q["fmScriptPassword"].is_null() && !j.to_string().contains("test123"));
+    assert!(ok(std::fs::read_to_string(&file)).contains("\"pre_script\": \"pre.sh\""));
+    let (st, j) = call(
+        t.addr,
+        "POST",
+        "/schedules/scriptsequence",
+        &tok,
         Some(
-            json!({"name": "Seq", "weeklyType": {"daysOfTheWeek": ["MON"], "startTimeStamp": "2027-01-04T02:00:00"},
+            json!({"name": "Seq3", "weeklyType": {"daysOfTheWeek": ["MON"], "startTimeStamp": "2027-01-04T02:00:00"},
             "scriptSequenceType": {"resource": "Test", "fmScriptName": "Nightly", "fmScriptAccount": "Admin",
                 "fmScriptPassword": "test123", "osScript": "before.sh", "osScriptParam": "-v",
                 "osScript2": "after.sh", "timeout": 5, "autoAbort": true}}),
@@ -555,7 +592,7 @@ fn schedules_round_trip_through_the_file() {
     assert_eq!(call(t.addr, "DELETE", "/schedules/2", &tok, None).0, 200);
     assert_eq!(call(t.addr, "GET", "/schedules/2", &tok, None).0, 404);
     assert!(!ok(std::fs::read_to_string(&file)).contains("Clean"));
-    assert_eq!(loaded(&t).len(), 7);
+    assert_eq!(loaded(&t).len(), 8);
     let _ = std::fs::remove_dir_all(&t.dir);
     let _ = std::fs::remove_dir_all(&backups);
     let _ = std::fs::remove_file(&file);
@@ -857,6 +894,54 @@ fn administrator_roles() {
     let backup = json!({"name": "B", "startTimeStamp": "2026-12-09 03:00:00", "backupType": {"resourceType": "ALL_DB", "maxBackups": 1}});
     let (st, j) = call(t.addr, "POST", "/schedules/backup", &ops, Some(backup));
     assert_eq!(st, 200, "{j}");
+
+    // A script-only role: no script sequence, which runs system programs.
+    let scr = json!({"name": "scr", "password": "scr pass 1", "homeFolder": "",
+                     "sched_script_pri": true});
+    let (st, j) = call(t.addr, "POST", "/server/adminrole", &root, Some(scr));
+    assert_eq!(st, 200, "{j}");
+    let (_, j) = call(
+        t.addr,
+        "POST",
+        "/user/auth",
+        &basic("scr", "scr pass 1"),
+        None,
+    );
+    let scr = format!(
+        "Bearer {}",
+        j["response"]["token"].as_str().unwrap_or_default()
+    );
+    let seq = json!({"name": "Seq", "scriptSequenceType": {
+        "resource": "file:Test.fmp12", "fmScriptName": "Add", "fmScriptAccount": "Admin",
+        "osScript": "tidy.sh"}});
+    let (st, _) = call(
+        t.addr,
+        "POST",
+        "/schedules/scriptsequence",
+        &scr,
+        Some(seq.clone()),
+    );
+    assert_eq!(st, 403);
+    let (st, j) = call(
+        t.addr,
+        "POST",
+        "/schedules/scriptsequence",
+        &root,
+        Some(seq),
+    );
+    assert_eq!(st, 200, "{j}");
+    let seq_url = format!(
+        "/schedules/{}",
+        j["response"]["schedule"]["id"].as_str().unwrap_or_default()
+    );
+    let rename = json!({"name": "Mine"});
+    assert_eq!(call(t.addr, "PATCH", &seq_url, &scr, Some(rename)).0, 403);
+    assert_eq!(call(t.addr, "DELETE", &seq_url, &scr, None).0, 403);
+    let del = json!({"names": ["scr"]});
+    assert_eq!(
+        call(t.addr, "DELETE", "/server/adminrole", &root, Some(del)).0,
+        200
+    );
 
     // Privilege taken away; a home folder elsewhere hides the files.
     let edit = json!({"id": id, "db_pri": false, "homeFolder": "filelinux:/elsewhere/"});

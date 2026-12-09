@@ -22,6 +22,8 @@ The `Logs` folder holds, among others:
 4. the server's host name;
 5. the message; quoted values in straight double quotes, client addresses in `[ ]`.
 
+`TopCallStats.log` has a header line, then one line per call among the 25 longest of each interval, 12 tab-separated columns: time of the sample, the call's start and end in seconds since the server started, total elapsed (µs), operation, target, network bytes in and out, elapsed, wait and I/O time (µs), client name. `ClientStats.log` has a header line, then one line per client per interval, 9 columns: time, network bytes in and out, remote calls, remote calls in progress, elapsed, wait and I/O time (µs), client name.
+
 `Stats.log` has a header line, then 18 tab-separated columns: time, network KB/s in and out, disk KB/s read and written, cache hit %, cache unsaved %, FileMaker Pro clients, open databases, ODBC/JDBC, WebDirect and Custom Web Publishing clients, remote calls per second, remote calls in progress, elapsed, wait and I/O time per call (µs), FileMaker Go clients.
 
 When a file reaches the size limit it is renamed `<name>-old.log` and a new one is started.
@@ -33,8 +35,10 @@ Event numbers seen (messages in our words):
 | Access | 638 | a client opens a connection (computer, address, product) |
 | Access | 94 / 98 | a client opens / closes a database as an account |
 | Access | 22 | a client closes its connection |
-| Event | 162, 120, 74, 166, 613, 936, 606, 434, 968, 1259, 468, 472, 178 | start-up: version, host name, maximum files, cache size, maximum FileMaker Pro connections, maximum server scripts, database folder, backup folder, open at start, only last opened, file list filtering, schedules, log size |
+| Event | 162, 120, 74, 166, 613, 936, 606, 434, 968, 1259, 468, 472, 178, 492, 597, 1003, 1004 | start-up: version, host name, maximum files, cache size, maximum FileMaker Pro connections, maximum server scripts, database folder, backup folder, open at start, only last opened, file list filtering, schedules, log size, statistics interval, statistics, client statistics, top call statistics |
 | Event | 486 | Database Server started |
+| Event | 488, 140, 490 | stopping the Database Server, closing a database, Database Server stopped |
+| Event | 148, 150 | a schedule runs, a schedule has run |
 | Event | 418, 184 | opening a database, database opened |
 | Event | 737, 738, 739, 740, 741 | an administrator opens, closes, pauses, resumes, closes for verification a database |
 | Event | 168, 422, 426 | database closed, paused, resumed |
@@ -45,6 +49,10 @@ Event numbers seen (messages in our words):
 - `--logs DIR` (or `server.logs` in the settings, [settings.md](settings.md)) names the logs folder, made if missing. Without it, lines go to standard error only; with it, to standard error and the files.
 - `Event.log`: the start-up block (§1 numbers, our wording), file events (open at start, administrator actions), backups and schedules (number 0 where FileMaker Server's is not known), setting changes (0).
 - `Access.log`: 638, 94, 98 (for each file still open when the session ends) and 22. A client is named `user (computer) [address]`.
-- `Stats.log`: header and one sample every `logging.statsSeconds` (30 s by default) when `logging.stats` is on; only FileMaker Pro clients and open databases are measured, the other columns are 0 (cache hit 100).
+- `Stats.log`: header and one sample every `logging.statsSeconds` (30 s by default) when `logging.stats` is on. Measured: network KB/s in and out, FileMaker Pro clients, open databases, remote calls per second, remote calls in progress, elapsed time per call (µs), over FileMaker Pro's calls on port 5003. Not measured: disk KB/s, wait and I/O time (0: the store does not time its locks and reads), cache hit % (100: hosted files are held in memory whole) and cache unsaved % (0: each commit is written at once); ODBC/JDBC, WebDirect, Custom Web Publishing and FileMaker Go clients are 0 (not served).
+- `TopCallStats.log` (`logging.topCallStats`, off by default): the 25 longest calls finished in each interval, longest first. Operation is the call's GIOP operation (`Perform`, `Connect`, `Tickle`…), target the files the session has open; wait and I/O time 0.
+- `ClientStats.log` (`logging.clientStats`, off by default): one line per client that made or had a call in progress in the interval; wait and I/O time 0.
+- A client is named `user (computer) [address]` in both.
+- Stop events: stopping the server (Admin API `PATCH /server/status` `STOPPED`, `fmsadmin stop server`, the console's `quit`) logs 488, then 140 and the close events of each open file, then 490; starting it again logs 486. `quit` then ends the process. A process stopped from outside (a signal) logs nothing: catching signals needs code this project does not have.
 - Rotation: past `logging.sizeMB` (40 MB by default) the file becomes `<name>-old.log`, replacing an older one.
-- Not written: `TopCallStats.log`, `ClientStats.log`, the Data API and web publishing logs; stop events (the process is stopped from outside).
+- Not written: the Data API and web publishing logs.

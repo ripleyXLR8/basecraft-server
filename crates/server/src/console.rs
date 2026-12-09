@@ -8,7 +8,7 @@ use crate::hosting::{Action, FileState, Hosted};
 use crate::schedule::event;
 
 const HELP: &str = "commands: list | open|close|pause|resume FILE|all | rescan \
-                    | backup | cancel | run SCHEDULE | reload";
+                    | backup | cancel | run SCHEDULE | reload | quit";
 
 /// Runs one console line; the text to show.
 pub fn command(cfg: &Arc<Config>, line: &str) -> String {
@@ -40,6 +40,7 @@ pub fn command(cfg: &Arc<Config>, line: &str) -> String {
             .map(|f| {
                 let done = match action {
                     Action::Close => crate::admin::close(cfg, f),
+                    Action::Open => cfg.host.open_file(f).is_some(),
                     a => f.act(a).is_some(),
                 };
                 let state = state(f.state());
@@ -76,7 +77,7 @@ pub fn command(cfg: &Arc<Config>, line: &str) -> String {
                 // On its own thread, so `cancel` can be typed meanwhile.
                 let s = s.clone();
                 std::thread::spawn(move || {
-                    match s.backup_now(&[], crate::backup::Options::default()) {
+                    match s.backup_now(&[], crate::backup::Options::default(), None) {
                         Ok(r) => event(
                             "Information",
                             0,
@@ -92,6 +93,11 @@ pub fn command(cfg: &Arc<Config>, line: &str) -> String {
             Some(s) if s.run_named(name) => String::new(),
             _ => format!("no schedule {name:?}"),
         },
+        // The process ends after the stop events (spawn's loop).
+        ("quit", "") => {
+            crate::admin::stop_server(cfg);
+            QUIT.into()
+        }
         ("reload", "") => {
             if let Some(s) = sched {
                 s.reload();
@@ -114,7 +120,10 @@ fn state(s: FileState) -> &'static str {
     }
 }
 
-/// Reads console lines until standard input ends.
+const QUIT: &str = "server stopped";
+
+/// Reads console lines until standard input ends; `quit` ends the
+/// process once the files are closed.
 pub fn spawn(cfg: Arc<Config>) {
     std::thread::spawn(move || {
         for line in std::io::stdin().lines() {
@@ -122,6 +131,9 @@ pub fn spawn(cfg: Arc<Config>) {
             let out = command(&cfg, &line);
             if !out.is_empty() {
                 eprintln!("{out}");
+            }
+            if out == QUIT {
+                std::process::exit(0);
             }
         }
     });

@@ -242,7 +242,77 @@ fn script_schedule_edits_records() {
         .map_or(0, |st| st.all_records(&table).len());
     assert_eq!(n, 4);
     // A backup schedule without a folder fails, an on-demand backup too.
-    assert!(s.backup_now(&[], Default::default()).is_err());
+    assert!(s.backup_now(&[], Default::default(), None).is_err());
     let _ = std::fs::remove_file(&file);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// HOST-03: a script sequence runs its program before, the FileMaker
+/// script, then its program after; a failing program before stops it.
+#[test]
+fn script_sequence_schedule() {
+    let (dir, host, table) = fixture("bk-seq");
+    let scripts = dir.with_extension("scripts");
+    let _ = std::fs::remove_dir_all(&scripts);
+    ok(std::fs::create_dir_all(&scripts));
+    #[cfg(windows)]
+    let (pre, post, fail) = (
+        ("pre.cmd", "@echo %1> pre.txt\r\n"),
+        ("post.cmd", "@echo %1> post.txt\r\n"),
+        ("fail.cmd", "@exit /b 1\r\n"),
+    );
+    #[cfg(not(windows))]
+    let (pre, post, fail) = (
+        ("pre.sh", "#!/bin/sh\necho \"$1\" > pre.txt\n"),
+        ("post.sh", "#!/bin/sh\necho \"$1\" > post.txt\n"),
+        ("fail.sh", "#!/bin/sh\nexit 1\n"),
+    );
+    for (name, body) in [pre, post, fail] {
+        ok(std::fs::write(scripts.join(name), body));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            ok(std::fs::set_permissions(
+                scripts.join(name),
+                std::fs::Permissions::from_mode(0o700),
+            ));
+        }
+    }
+    let file = dir.with_extension("json");
+    let text = format!(
+        r#"{{"schedules": [
+            {{"name": "Seq", "sequence": {{"pre_script": "{}", "pre_parameter": "one",
+                "database": "Test", "script": "Add", "parameter": "~",
+                "account": "Admin", "password": "test123",
+                "post_script": "{}", "post_parameter": "two"}}}},
+            {{"name": "Seq fails", "sequence": {{"pre_script": "{}",
+                "database": "Test", "script": "Add", "account": "Admin", "password": "test123",
+                "post_script": "{}"}}}}
+        ]}}"#,
+        pre.0, post.0, fail.0, post.0
+    );
+    ok(std::fs::write(&file, text));
+    let mut s = Scheduler::new(host.clone(), Some(file.clone()), None);
+    s.scripts_dir = Some(scripts.clone());
+    s.reload();
+    let count = || {
+        host.files[0]
+            .store
+            .lock()
+            .map_or(0, |st| st.all_records(&table).len())
+    };
+    assert!(s.run_named("Seq"));
+    assert_eq!(count(), 4);
+    let read = |n: &str| std::fs::read_to_string(scripts.join(n)).unwrap_or_default();
+    assert_eq!(read("pre.txt").trim(), "one");
+    assert_eq!(read("post.txt").trim(), "two");
+    // The program before fails: no script, no program after.
+    ok(std::fs::remove_file(scripts.join("post.txt")));
+    let list = ok(s.schedules.lock().map(|l| l.clone()));
+    assert!(!s.run(&list[1]));
+    assert_eq!(count(), 4);
+    assert!(!scripts.join("post.txt").exists());
+    let _ = std::fs::remove_file(&file);
+    let _ = std::fs::remove_dir_all(&scripts);
     let _ = std::fs::remove_dir_all(&dir);
 }

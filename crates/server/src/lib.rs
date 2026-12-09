@@ -102,6 +102,8 @@ pub struct Config {
     pub settings_file: Option<std::path::PathBuf>,
     /// The server certificate (SEC-02), replaced through the Admin API.
     pub certs: Option<Arc<certs::Certs>>,
+    /// Remote call counters for the statistics logs (ADM-03).
+    pub meter: logs::Meter,
 }
 
 impl Config {
@@ -129,6 +131,7 @@ impl Config {
             settings: Mutex::default(),
             settings_file: None,
             certs: None,
+            meter: logs::Meter::default(),
         }
     }
 
@@ -158,6 +161,11 @@ impl Config {
             std::sync::atomic::Ordering::Relaxed,
         );
         self.admin_api.set_data_api(s.flag("dataAPI", "enabled"));
+        self.host.set_max_psos(s.int("general", "maxPSOS") as usize);
+        self.host.require_password.store(
+            s.flag("security", "requireSecureDB"),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         if let Some(sch) = &self.scheduler {
             sch.paused.store(
                 !s.flag("general", "useSchedules"),
@@ -482,6 +490,14 @@ impl Connection {
             body.remaining()
         );
         let start = std::time::Instant::now();
+        // Before `Connect` names the session, the connection's address.
+        let peer = self.peer.to_string();
+        let who = |s: &perform::Session| {
+            let at = if s.peer.is_empty() { &peer } else { &s.peer };
+            logs::client(&s.user, &s.machine, at)
+        };
+        let begun_as = who(&lock(&self.session));
+        self.config.meter.begin(&begun_as);
         let (status, out) = if h.object_key != fm::OBJECT_KEY {
             // NET-01 B-11, whatever the operation.
             exception("OBJECT_NOT_EXIST", 0x4F4D_0001)
@@ -503,13 +519,36 @@ impl Connection {
         if took.as_millis() >= 500 {
             eprintln!("{} slow reply id={}: {took:?}", self.peer, h.request_id);
         }
-        Ok(h.response_expected.then(|| {
+        let reply = h.response_expected.then(|| {
             let r = giop::encode_reply(msg.header.minor, h.request_id, status, &out);
             match self.config.giop_fragment {
                 0 => r,
                 n => giop::fragment(&r, n),
             }
-        }))
+        });
+        let (client, target) = {
+            let s = lock(&self.session);
+            let names: Vec<String> = s
+                .files()
+                .iter()
+                .filter_map(|(id, _)| self.config.host.by_id(*id).map(|f| f.name.clone()))
+                .collect();
+            (who(&s), names.join(", "))
+        };
+        self.config.meter.end(
+            &begun_as,
+            logs::Call {
+                start: start.saturating_duration_since(self.config.meter.started),
+                elapsed: took,
+                operation: h.operation.to_string(),
+                target,
+                // The GIOP header is 12 octets.
+                bytes_in: msg.data.len() as u64 + 12,
+                bytes_out: reply.as_ref().map_or(0, |r| r.len() as u64),
+                client,
+            },
+        );
+        Ok(reply)
     }
 
     fn dispatch(&mut self, h: &RequestHeader, d: &mut Decoder) -> basecraft_wire::Result<Reply> {

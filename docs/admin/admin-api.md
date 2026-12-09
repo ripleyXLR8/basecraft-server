@@ -107,9 +107,11 @@ A role whose `homeFolder` is not empty sees only the databases whose folder (as 
 | `GET /server/status` | `RUNNING` or `STOPPED` |
 | `PATCH /server/status` | `STOPPED` closes every file and disconnects their clients; `RUNNING` opens every file again. While stopped, `OPENED` gets 409 |
 | `GET`, `PATCH /server/config/general` | the `general` section of the settings ([settings.md](settings.md)): `cacheSize`, `maxFiles`, `maxProConnections` (0 for no limit), `maxPSOS`, the start-up switches, `useSchedules`. A `PATCH` checks every value against its bounds (one out of bounds or an unknown field: 400, code `960`, nothing changed), saves the settings file and answers the whole section. `maxProConnections` (`--max-clients`) applies at once to new logins; `useSchedules` false stops schedules from running at their times (Run Now still works; 409 when the server has no schedules); the rest apply at the next start |
-| `GET`, `PATCH /server/config/security` | `requireSecureDB` (saved; no effect yet) |
+| `GET`, `PATCH /server/config/security` | `requireSecureDB`: password-protected databases only ([settings.md](settings.md)); applies to the next open |
 | `GET`, `PATCH /fmdapi/config` | `enabled`, saved in the settings. Turned off, every Data API call gets HTTP 503 with code `3` (FileMaker Server's reply to verify) |
-| `POST /server/backup` | basecraft-server's own, not in FileMaker Server's API (used by `fmsadmin backup`): backs up now into the default backup folder every hosted file, or those of `databases`, with `keep`, `clone`, `verify`; answers `folder`, `databases` and `failed` |
+| `POST /server/backup` | basecraft-server's own, not in FileMaker Server's API (used by `fmsadmin backup`): backs up now into the default backup folder, or `folder` (an absolute path), every hosted file, or those of `databases`, with `keep`, `clone`, `verify`; answers `folder`, `databases` and `failed` |
+| `DELETE /server/backup` | ours (`fmsadmin cancel backup`): cancels the running backup; answers `cancelled` (false when none runs) |
+| `POST /server/verify` | ours (`fmsadmin verify`): the consistency check of each open or paused file, or those of `databases`; answers `databases` (checked) and `failed` |
 
 The network access settings of [security.md](security.md) (address lists, idle time) are in the settings file's `security` section, read at start: their Admin API calls' fields are not in the public documentation.
 
@@ -151,15 +153,15 @@ How the API fields (§1.3) map onto the file:
 | `verifyType` | `verify` |
 | `messageType.messageText` | `message.text` |
 | `systemScriptType.osScript`, `osScriptParam`, `timeout`, `autoAbort` | `system_script.script`, `parameter`, `time_limit_minutes`, `abort` |
-| `scriptSequenceType.resource`, `fmScriptName`, `fmScriptAccount`, `fmScriptPassword`, `fmScriptParam`, `osScript`, `osScriptParam`, `osScript2`, `osScriptParam2`, `timeout`, `autoAbort` | `sequence.database`, `script`, `account`, `password`, `parameter`, `before`, `before_parameter`, `after`, `after_parameter`, `time_limit_minutes`, `abort` ([backups.md](backups.md) §3.5) |
+| `scriptSequenceType.resource`, `fmScriptName`, `fmScriptAccount`, `fmScriptPassword`, `fmScriptParam`, `osScript`, `osScriptParam`, `osScript2`, `osScriptParam2`, `timeout`, `autoAbort` | `sequence.database`, `script`, `account`, `password`, `parameter`, `pre_script` (the file name: the last part of the path), `pre_parameter`, `post_script` (likewise), `post_parameter`, `time_limit_minutes`, `abort` ([backups.md](backups.md) §3.5) |
 
-- `POST /schedules/backup`, `filemakerscript`, `message`, `scriptsequence`, `systemscript` and `verify` create a schedule; the task object of the kind is required (400). Another kind gets 404. A script sequence needs `osScript` or `osScript2` (400 otherwise); `osScript2` and `osScriptParam2` are the post-processing script and its parameter, as the API reference names them.
+- `POST /schedules/backup`, `filemakerscript`, `message`, `scriptsequence`, `systemscript` and `verify` create a schedule; the task object of the kind is required (400), and a script sequence needs `osScript` or `osScript2` (400); another kind 404. `osScript` and `osScriptParam` are the pre-processing script and its parameter, `osScript2` and `osScriptParam2` the post-processing ones, as the API reference names them.
 - `POST /schedules?source={id}` duplicates a schedule under the name `<name> copy` (FileMaker Server's name to verify).
 - `PATCH /schedules/{id}` changes the fields given; a timing object replaces the whole timing. With `"status": "RUNNING"` it then runs the schedule at once and returns when it ends.
 - `DELETE /schedules/{id}` removes it from the file.
 - Replies give `status` `IDLE` and `lastError` 0; `lastRun` and `nextRun` are not given. The script password is written to the file but never returned.
-- `systemScriptType.runOSScriptsAsUser` and `scriptSequenceType.runOSScriptsAsUser` get 400: system scripts run as the server's user ([backups.md](backups.md) §3.4).
-- Script sequences run system scripts: an administrator role needs the general schedule privilege to create or change one, not only the script schedule privilege. `verifyType.messageText` and `timeDelay` and `sendEmail` are ignored.
+- `runOSScriptsAsUser` (system scripts and script sequences) gets 400: system scripts run as the server's user ([backups.md](backups.md) §3.4).
+- Script sequences run system scripts: an administrator role needs the general schedule privilege to create, change or delete one, not only the script schedule privilege. `verifyType.messageText` and `timeDelay` and `sendEmail` are ignored.
 
 ### 2.7 Certificates (SEC-02)
 
