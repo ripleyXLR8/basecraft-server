@@ -99,6 +99,16 @@ pub enum Task {
         /// Past the time limit, the program is stopped.
         abort: bool,
     },
+    /// A script sequence: a system script of the scripts folder before
+    /// (pre-processing), then a FileMaker script (a [`Task::Script`]),
+    /// then a system script after (post-processing). Each system script
+    /// is (file name, parameter) and runs with the FileMaker script's
+    /// time limit. A failing pre-processing script stops the sequence.
+    Sequence {
+        script: Box<Task>,
+        before: Option<(String, String)>,
+        after: Option<(String, String)>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -250,7 +260,26 @@ pub fn parse(text: &str) -> Result<Vec<Schedule>, String> {
                 .ok_or_else(|| err("every_days is not 1 to 999"))? as u32,
         };
         let text = |o: &Json, k: &str| o[k].as_str().map(str::to_string);
-        let kinds = ["backup", "script", "verify", "message", "system_script"];
+        let kinds = [
+            "backup",
+            "script",
+            "verify",
+            "message",
+            "system_script",
+            "sequence",
+        ];
+        let fm_script = |x: &Json, what: &str| -> Result<Task, String> {
+            Ok(Task::Script {
+                database: text(x, "database")
+                    .ok_or_else(|| err(&format!("{what}: no database")))?,
+                script: text(x, "script").ok_or_else(|| err(&format!("{what}: no script")))?,
+                parameter: text(x, "parameter").unwrap_or_default(),
+                account: text(x, "account").ok_or_else(|| err(&format!("{what}: no account")))?,
+                password: text(x, "password").unwrap_or_default(),
+                time_limit: x["time_limit_minutes"].as_u64().unwrap_or(0) as u32,
+                abort: x["abort"].as_bool().unwrap_or(false),
+            })
+        };
         let given: Vec<&str> = kinds.into_iter().filter(|k| !s[*k].is_null()).collect();
         let task = match (given.as_slice(), &s["backup"], &s["script"]) {
             (["verify"], ..) => Task::Verify {
@@ -299,18 +328,34 @@ pub fn parse(text: &str) -> Result<Vec<Schedule>, String> {
                     options,
                 }
             }
-            ([_], Json::Null, x @ Json::Object(_)) => Task::Script {
-                database: text(x, "database").ok_or_else(|| err("script: no database"))?,
-                script: text(x, "script").ok_or_else(|| err("script: no script"))?,
-                parameter: text(x, "parameter").unwrap_or_default(),
-                account: text(x, "account").ok_or_else(|| err("script: no account"))?,
-                password: text(x, "password").unwrap_or_default(),
-                time_limit: x["time_limit_minutes"].as_u64().unwrap_or(0) as u32,
-                abort: x["abort"].as_bool().unwrap_or(false),
-            },
+            (["sequence"], ..) => {
+                let x = &s["sequence"];
+                let system = |k: &str| -> Result<Option<(String, String)>, String> {
+                    match text(x, k).filter(|n| !n.is_empty()) {
+                        None => Ok(None),
+                        Some(n) if safe_script_name(&n) => Ok(Some((
+                            n,
+                            text(x, &format!("{k}_parameter")).unwrap_or_default(),
+                        ))),
+                        Some(_) => Err(err(&format!(
+                            "sequence: {k} is a file name of the scripts folder"
+                        ))),
+                    }
+                };
+                let (before, after) = (system("before")?, system("after")?);
+                if before.is_none() && after.is_none() {
+                    return Err(err("sequence: needs a before or an after system script"));
+                }
+                Task::Sequence {
+                    script: Box::new(fm_script(x, "sequence")?),
+                    before,
+                    after,
+                }
+            }
+            ([_], Json::Null, x @ Json::Object(_)) => fm_script(x, "script")?,
             _ => {
                 return Err(err(
-                    "needs exactly one of \"backup\", \"script\", \"verify\", \"message\" and \"system_script\"",
+                    "needs exactly one of \"backup\", \"script\", \"verify\", \"message\", \"system_script\" and \"sequence\"",
                 ));
             }
         };
@@ -616,6 +661,76 @@ impl Scheduler {
     }
 
     /// Runs one schedule and logs how it went; true when it succeeded.
+    /// Runs a program of the scripts folder for schedule `name`; true when
+    /// it exits with 0.
+    fn system(
+        &self,
+        name: &str,
+        script: &str,
+        parameter: &str,
+        time_limit: u32,
+        abort: bool,
+    ) -> bool {
+        let r = match &self.scripts_dir {
+            Some(dir) => run_system(dir, script, parameter, time_limit, abort),
+            None => Err("no scripts folder: start with --scripts-dir DIR".into()),
+        };
+        match r {
+            Ok(code) => {
+                event(
+                    if code == 0 { "Information" } else { "Error" },
+                    0,
+                    &format!("Schedule \"{name}\": system script {script:?} exited with {code}."),
+                );
+                code == 0
+            }
+            Err(e) => {
+                event(
+                    "Error",
+                    0,
+                    &format!("Schedule \"{name}\": system script {script:?}: {e}"),
+                );
+                false
+            }
+        }
+    }
+
+    /// Runs a [`Task::Script`] for schedule `name`; true when its last
+    /// error is 0.
+    fn fm_script(&self, name: &str, task: &Task) -> bool {
+        let Task::Script { script, .. } = task else {
+            return false;
+        };
+        match run_script(&self.host, task) {
+            Ok((result, error)) => {
+                event(
+                    "Information",
+                    0,
+                    &format!(
+                        "Schedule \"{name}\": script {script:?} ended, error {error}, result {result:?}."
+                    ),
+                );
+                error == 0
+            }
+            Err(TIME_LIMIT) => {
+                event(
+                    "Warning",
+                    0,
+                    &format!("Schedule \"{name}\" aborted: time limit reached, changes not saved."),
+                );
+                false
+            }
+            Err(e) => {
+                event(
+                    "Error",
+                    0,
+                    &format!("Schedule \"{name}\": script {script:?} not run, error {e}."),
+                );
+                false
+            }
+        }
+    }
+
     pub fn run(&self, s: &Schedule) -> bool {
         let _one = self.running.lock();
         event(
@@ -683,68 +798,33 @@ impl Scheduler {
                 parameter,
                 time_limit,
                 abort,
+            } => self.system(&s.name, script, parameter, *time_limit, *abort),
+            Task::Script { .. } => self.fm_script(&s.name, &s.task),
+            Task::Sequence {
+                script,
+                before,
+                after,
             } => {
-                let r = match &self.scripts_dir {
-                    Some(dir) => run_system(dir, script, parameter, *time_limit, *abort),
-                    None => Err("no scripts folder: start with --scripts-dir DIR".into()),
+                let (limit, abort) = match script.as_ref() {
+                    Task::Script {
+                        time_limit, abort, ..
+                    } => (*time_limit, *abort),
+                    _ => (0, false),
                 };
-                match r {
-                    Ok(code) => {
-                        event(
-                            if code == 0 { "Information" } else { "Error" },
-                            0,
-                            &format!(
-                                "Schedule \"{}\": system script {script:?} exited with {code}.",
-                                s.name
-                            ),
-                        );
-                        code == 0
-                    }
-                    Err(e) => {
-                        event(
-                            "Error",
-                            0,
-                            &format!("Schedule \"{}\": system script {script:?}: {e}", s.name),
-                        );
-                        false
-                    }
+                let pre = before
+                    .as_ref()
+                    .is_none_or(|(n, p)| self.system(&s.name, n, p, limit, abort));
+                // The FileMaker script, then the post-processing script,
+                // which must end with 0 for the schedule to succeed
+                // (public Claris documentation).
+                pre && {
+                    let fm = self.fm_script(&s.name, script);
+                    let post = after
+                        .as_ref()
+                        .is_none_or(|(n, p)| self.system(&s.name, n, p, limit, abort));
+                    fm && post
                 }
             }
-            Task::Script { script, .. } => match run_script(&self.host, &s.task) {
-                Ok((result, error)) => {
-                    event(
-                        "Information",
-                        0,
-                        &format!(
-                            "Schedule \"{}\": script {script:?} ended, error {error}, result {result:?}.",
-                            s.name
-                        ),
-                    );
-                    error == 0
-                }
-                Err(TIME_LIMIT) => {
-                    event(
-                        "Warning",
-                        0,
-                        &format!(
-                            "Schedule \"{}\" aborted: time limit reached, changes not saved.",
-                            s.name
-                        ),
-                    );
-                    false
-                }
-                Err(e) => {
-                    event(
-                        "Error",
-                        0,
-                        &format!(
-                            "Schedule \"{}\": script {script:?} not run, error {e}.",
-                            s.name
-                        ),
-                    );
-                    false
-                }
-            },
         };
         event(
             "Information",
@@ -939,6 +1019,76 @@ mod tests {
         assert_eq!(out.trim(), "a b");
         assert!(run_system(&dir, "../s.cmd", "", 0, false).is_err());
         assert!(run_system(&dir, "missing", "", 0, false).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn script_sequence() {
+        let dir = std::env::temp_dir().join(format!("bcsrv-sequence-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        #[cfg(windows)]
+        let script = |out: &str, code: u8| {
+            (
+                format!("{out}.cmd"),
+                format!("@echo %1> {out}.txt\r\n@exit /b {code}\r\n"),
+            )
+        };
+        #[cfg(not(windows))]
+        let script = |out: &str, code: u8| {
+            (
+                format!("{out}.sh"),
+                format!("#!/bin/sh\necho \"$1\" > {out}.txt\nexit {code}\n"),
+            )
+        };
+        for (name, body) in [script("pre", 0), script("post", 0), script("bad", 1)] {
+            assert!(std::fs::write(dir.join(&name), body).is_ok());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(
+                    dir.join(&name),
+                    std::fs::Permissions::from_mode(0o700),
+                );
+            }
+        }
+        let ext = if cfg!(windows) { "cmd" } else { "sh" };
+        let file = |before: &str| {
+            format!(
+                r#"{{"schedules": [{{"name": "Seq", "sequence": {{"database": "Nope", "script": "S",
+                "account": "a", "before": "{before}.{ext}", "before_parameter": "x",
+                "after": "post.{ext}", "after_parameter": "y"}}}}]}}"#
+            )
+        };
+        let list = parse(&file("pre")).unwrap_or_default();
+        let Some(Task::Sequence {
+            script,
+            before,
+            after,
+        }) = list.first().map(|s| s.task.clone())
+        else {
+            panic!("not a sequence: {list:?}");
+        };
+        assert!(matches!(*script, Task::Script { .. }));
+        assert_eq!(before, Some((format!("pre.{ext}"), "x".into())));
+        assert_eq!(after, Some((format!("post.{ext}"), "y".into())));
+        assert!(parse(r#"{"schedules": [{"name": "S", "sequence": {"database": "D", "script": "S", "account": "a"}}]}"#).is_err());
+        assert!(parse(r#"{"schedules": [{"name": "S", "sequence": {"database": "D", "script": "S", "account": "a", "before": "../x"}}]}"#).is_err());
+
+        let host = Arc::new(Host::default());
+        let mut sched = Scheduler::new(host, None, None);
+        sched.scripts_dir = Some(dir.clone());
+        let read = |n: &str| std::fs::read_to_string(dir.join(n)).unwrap_or_default();
+        // The FileMaker script's file is not hosted: the sequence fails,
+        // but the post-processing script still runs.
+        assert!(!sched.run(&list[0]));
+        assert_eq!(read("pre.txt").trim(), "x");
+        assert_eq!(read("post.txt").trim(), "y");
+        // A failing pre-processing script stops the sequence.
+        let _ = std::fs::remove_file(dir.join("post.txt"));
+        let bad = parse(&file("bad")).unwrap_or_default();
+        assert!(!sched.run(&bad[0]));
+        assert!(!dir.join("post.txt").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
