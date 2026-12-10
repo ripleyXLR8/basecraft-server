@@ -89,6 +89,7 @@ fn start(tag: &str, idle: Duration) -> T {
     let _ = std::fs::remove_dir_all(&certs);
     c.certs = Some(ok(basecraft_server::certs::Certs::open(
         Some(certs),
+        None,
         vec!["self.local".into()],
     )));
     let backups = dir.with_extension("backups");
@@ -1011,9 +1012,12 @@ fn certificate_calls() {
             .contains("CERTIFICATE REQUEST")
     );
     let dir = t.dir.with_extension("certs");
-    let key = ok(rcgen::KeyPair::from_pem(&ok(std::fs::read_to_string(
-        dir.join("request.key"),
-    ))));
+    // The request's key is encrypted with the folder's secret.
+    let secret = ok(std::fs::read_to_string(dir.join("server.secret")));
+    let sealed = ok(std::fs::read_to_string(dir.join("request.key")));
+    let key = ok(rcgen::KeyPair::try_from(&ok(
+        basecraft_server::certs::pem_key(&sealed, Some(secret.trim())),
+    )));
     let mut p = ok(rcgen::CertificateParams::new(vec![
         "host.example".to_string(),
     ]));
@@ -1021,7 +1025,37 @@ fn certificate_calls() {
     p.distinguished_name
         .push(rcgen::DnType::CommonName, "host.example");
     let pem = ok(p.self_signed(&key)).pem();
-    let other = ok(rcgen::KeyPair::generate()).serialize_pem();
+    let other_key = ok(rcgen::KeyPair::generate());
+    let other = other_key.serialize_pem();
+    // An encrypted key with its password; a wrong one gets 400.
+    let mut p2 = ok(rcgen::CertificateParams::new(vec![
+        "enc.example".to_string(),
+    ]));
+    p2.distinguished_name = rcgen::DistinguishedName::new();
+    p2.distinguished_name
+        .push(rcgen::DnType::CommonName, "enc.example");
+    let enc_pem = ok(p2.self_signed(&other_key)).pem();
+    let enc_key = ok(basecraft_server::certs::seal(
+        &rustls::pki_types::PrivateKeyDer::Pkcs8(other_key.serialize_der().into()),
+        "test pass 1",
+    ));
+    for (pw, want) in [("not it", 400), ("test pass 1", 200)] {
+        let b = json!({"certificate": enc_pem, "privateKey": enc_key, "password": pw});
+        let (st, j) = call(
+            t.addr,
+            "PATCH",
+            "/server/certificate/import",
+            &root,
+            Some(b),
+        );
+        assert_eq!(st, want, "{j}");
+        assert!(!j.to_string().contains(pw));
+    }
+    let (_, j) = call(t.addr, "GET", "/server/certificate/info", &root, None);
+    assert_eq!(
+        j["response"]["certificate"]["subjectName"],
+        "CN=enc.example"
+    );
     let bad = json!({"certificate": pem, "privateKey": other});
     assert_eq!(
         call(

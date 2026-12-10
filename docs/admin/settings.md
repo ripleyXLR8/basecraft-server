@@ -26,7 +26,7 @@ One JSON file, named with `--config FILE`, read at start. Every key is optional;
     "name": null, "bind": "0.0.0.0", "port": 5003, "httpsPort": 443,
     "databases": "D:/Databases", "backups": "D:/Backups", "schedules": "D:/schedules.json",
     "scriptsDir": null, "admin": "D:/admin.json", "logs": "D:/Logs",
-    "earKeys": null, "certs": null, "additionalDatabases": [],
+    "earKeys": null, "certs": null, "certsSecret": null, "additionalDatabases": [],
     "progressive": null, "progressiveMinutes": 5, "giopFragment": 0,
     "tlsCert": null, "tlsKey": null, "tlsSelfSigned": false, "maxBodyMB": 256
   },
@@ -40,6 +40,9 @@ One JSON file, named with `--config FILE`, read at start. Every key is optional;
     "lockout": 5, "lockoutMinutes": 5
   },
   "dataAPI": { "enabled": true },
+  "email": { "notifications": false, "smtpServer": null, "smtpPort": 25,
+             "smtpSecurity": "none", "smtpAuth": "none", "smtpUser": null, "smtpPassword": null,
+             "from": null, "replyTo": null, "to": null },
   "logging": { "sizeMB": 40, "statsSeconds": 30, "stats": true,
                "topCallStats": false, "clientStats": false }
 }
@@ -47,7 +50,7 @@ One JSON file, named with `--config FILE`, read at start. Every key is optional;
 
 | Setting | Command line | Effect |
 |---|---|---|
-| `server.*` | `--name`, `--bind`, `--port`, `--https-port`, `--databases`, `--backups`, `--schedules`, `--scripts-dir` (`scriptsDir`), `--ear-keys` (`earKeys`), `--certs`, `--progressive`, `--progressive-minutes`, `--giop-fragment`, `--admin`, `--logs`, `--tls-cert`, `--tls-key`, `--tls-self-signed`, `--https-tunnel` (`httpsTunnel`), `--max-body-mb` | as the options |
+| `server.*` | `--name`, `--bind`, `--port`, `--https-port`, `--databases`, `--backups`, `--schedules`, `--scripts-dir` (`scriptsDir`), `--ear-keys` (`earKeys`), `--certs`, `--certs-secret` (`certsSecret`), `--progressive`, `--progressive-minutes`, `--giop-fragment`, `--admin`, `--logs`, `--tls-cert`, `--tls-key`, `--tls-self-signed`, `--https-tunnel` (`httpsTunnel`), `--max-body-mb` | as the options |
 | `server.additionalDatabases` | further `--databases` (the first one sets `server.databases`) | additional database folders (HOST-01) |
 | `general.maxFiles` | — | files past this number (in name order) are not hosted |
 | `general.maxProConnections` | `--max-clients` | FileMaker Pro clients logged in at once (0: no limit); a change applies at once |
@@ -62,6 +65,7 @@ One JSON file, named with `--config FILE`, read at start. Every key is optional;
 | `security.lockout`, `lockoutMinutes` | `--lockout`, `--lockout-minutes` | [security.md](security.md) §2.7 |
 | `security.requireSecureDB` | — | "password-protected databases only": a file is opened (at start, by the Admin API, `fmsadmin` or the console) only if every active account with full access needs a password: not the guest, not a FileMaker account with an empty password (accounts of an identity provider count as protected). Another file stays closed, with a warning in `Event.log`; a change applies to the next open |
 | `dataAPI.enabled` | — | the Data API switch of `PATCH /fmdapi/config`; a change applies at once |
+| `email.*` | — | e-mail notifications of schedules ([backups.md](backups.md) §3.6): `smtpServer` (none: no e-mail), `smtpPort` (25 becomes 465 with `smtpSecurity` `ssl`, 587 with `tls`), `smtpSecurity` `none`/`ssl`/`tls`, `smtpAuth` `none`/`plain`/`login`, `smtpUser`, `smtpPassword` (never logged), `from`, `replyTo`, `to` (addresses separated by commas), `notifications` (failed schedules also mail `to`); read at start |
 | `logging.*` | — | log size limit, statistics interval, `Stats.log`, `TopCallStats.log` and `ClientStats.log` switches ([logs.md](logs.md)) |
 
 Default values are ours where the public documentation gives none (`maxFiles` 125, `cacheSize` 512, `maxPSOS` 100, log size 40 MB, statistics every 30 s).

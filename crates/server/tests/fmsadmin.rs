@@ -189,6 +189,7 @@ fn fmsadmin_more_commands() {
     c.scheduler = Some(s);
     c.certs = Some(ok(basecraft_server::certs::Certs::open(
         Some(certs.clone()),
+        None,
         vec!["localhost".into()],
     )));
     let config = Arc::new(c);

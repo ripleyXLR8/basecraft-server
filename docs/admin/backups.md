@@ -30,6 +30,7 @@ What FileMaker Server 26 does, from the public Claris documentation and a runnin
 - **State.** A new schedule is enabled if its next run time is valid; schedules can be disabled, duplicated, renamed, edited, deleted, saved to a file and loaded from one, and any schedule can be run at once ("Run Now").
 - **Script schedules.** Run a script of a hosted file as an account, with an optional parameter, and a time limit with the choice to abort the schedule when the limit is reached or the server stops.
 - **Status.** While a schedule runs, its status reads "Running", then "Succeeded" or "Failed"; the details go to `Event.log`.
+- **E-mail.** A schedule may "Send email notification" to a list of addresses (separated by commas): they are told of every run, completed or failed. The server's own notification settings (SMTP server, port, authentication, SSL on port 465 or TLS with STARTTLS on port 587, user, password, From, Reply-To and To addresses, Errors only / Errors and warnings) are shared by every schedule; when they are on, a failed schedule sends a second message to the server's To addresses.
 
 ### 1.4 Event log
 
@@ -137,6 +138,7 @@ JSON, given with `--schedules`:
 | `message.text`, `message.databases` | A message schedule, §3.3. |
 | `system_script.script`, `parameter`, `time_limit_minutes`, `abort` | A system-script schedule, §3.4. |
 | `sequence.pre_script`, `pre_parameter`, `database`, `script`, `parameter`, `account`, `password`, `post_script`, `post_parameter`, `time_limit_minutes`, `abort` | A script sequence, §3.5. |
+| `send_email` | Addresses told of every run (a list, or text separated by commas), §3.6. Admin API `sendEmail`. |
 
 A schedule has exactly one of `backup`, `script`, `verify`, `message`, `system_script` and `sequence`.
 
@@ -185,6 +187,17 @@ FileMaker Server's script sequence (public Claris documentation; the Admin API's
 - The post-processing script runs after the FileMaker script, whatever its outcome, and must exit with 0 for the schedule to succeed (public Claris documentation).
 - The run succeeds when every part does; otherwise it is logged as failed.
 
+### 3.6 E-mail notifications
+
+With an SMTP server in the settings (section `email`, [settings.md](settings.md)), a schedule with `send_email` mails its addresses after each run: subject `FileMaker Server HOST: schedule "NAME" completed` (or `failed`), a short text with the time. With `email.notifications` on, a failed schedule also mails `email.to`, in a second message. Without an SMTP server, `send_email` only logs a warning. A message that cannot be sent is logged as an error; the schedule's result does not change.
+
+The client is basecraft-server's own, small SMTP client:
+
+- `smtpSecurity` `ssl`: TLS from the start (port 465 by default); `tls`: STARTTLS (port 587 by default); `none`: in clear (port 25). The server's certificate is checked against the Mozilla root certificates (webpki-roots) and the server name.
+- `smtpAuth` `plain` (AUTH PLAIN) or `login` (AUTH LOGIN), with `smtpUser` and `smtpPassword`; `none`: no authentication. Authentication needs `ssl` or `tls`: the password is never sent in clear. FileMaker Server's CRAM-MD5 is not offered.
+- The password is read from the settings file only: keep that file readable by the server's account. It never goes to the log, nor into an error message.
+- Messages are plain text (UTF-8); one SMTP session per message.
+
 ## 4. Log
 
 Schedule events go to the server's standard error and, with a logs folder, to `Event.log` ([logs.md](logs.md)), with FileMaker Server's ids for a schedule's start (148) and successful end (150), from protocol captures, and id 0 where FileMaker Server's id is not known:
@@ -199,7 +212,7 @@ Schedule events go to the server's standard error and, with a logs folder, to `E
 
 - Progressive backups copy whole changed files, not the changed blocks (§6).
 - Keep cancelled runs (a cancelled run's folder is removed).
-- System scripts run as another user; e-mail notifications.
+- System scripts run as another user; e-mail with OAuth 2.0 (Microsoft, Google) and CRAM-MD5; e-mail for server events other than schedules, and the "Errors and warnings" level.
 - Messages shown in FileMaker Pro (§3.3).
 - Hard links for container files (they are copied on every run).
 - The `fmsadmin` commands for backups and schedules (ADM-02). The Admin API calls are in [admin-api.md](admin-api.md) §2.6.

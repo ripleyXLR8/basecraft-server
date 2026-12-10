@@ -34,6 +34,12 @@ sha2 = "0.11.3"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 # Self-signed certificate for --tls-self-signed (SEC-02).
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+# Password-protected private keys (SEC-02): PKCS #8 encryption (PBES2).
+pkcs8 = { version = "0.11.0", default-features = false, features = ["encryption", "pem"] }
+# `tool --renameFiles -regex` (ADM-04).
+regex = { version = "1.13.2", default-features = false, features = ["std", "unicode"] }
+# Root certificates for the SMTP client's TLS (HOST-03).
+webpki-roots = "1.0.12"
 
 [dev-dependencies]
 # BaseCraft's Data API client (File › Open Remote), same pin: tested

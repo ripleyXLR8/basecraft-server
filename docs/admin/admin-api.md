@@ -161,7 +161,7 @@ How the API fields (§1.3) map onto the file:
 - `DELETE /schedules/{id}` removes it from the file.
 - Replies give `status` `IDLE` and `lastError` 0; `lastRun` and `nextRun` are not given. The script password is written to the file but never returned.
 - `runOSScriptsAsUser` (system scripts and script sequences) gets 400: system scripts run as the server's user ([backups.md](backups.md) §3.4).
-- Script sequences run system scripts: an administrator role needs the general schedule privilege to create, change or delete one, not only the script schedule privilege. `verifyType.messageText` and `timeDelay` and `sendEmail` are ignored.
+- Script sequences run system scripts: an administrator role needs the general schedule privilege to create, change or delete one, not only the script schedule privilege. `verifyType.messageText` and `timeDelay` are ignored. `sendEmail` (addresses separated by commas) is the schedule file's `send_email` ([backups.md](backups.md) §3.6).
 
 ### 2.7 Certificates (SEC-02)
 
@@ -170,8 +170,8 @@ With a certificate folder (`--certs DIR`, [security.md](security.md) §3), the r
 | Call | basecraft-server |
 |---|---|
 | `GET /server/certificate/info` | `certificate`: `subjectName`, `issuerName`, and (ours) `expirationDate` (UTC) and `expired` |
-| `PATCH /server/certificate/csr` | `subject`: base64 of `/CN=host/O=…/OU=…/C=…/ST=…/L=…`; `ecparam` `prime256v1` (default) or `secp384r1` (`secp521r1`: 400). Makes a key and a signing request in the folder and returns the request as `csr` (PEM). The key is not encrypted with `password` |
-| `PATCH /server/certificate/import` | `certificate`, `privateKey` (optional after a signing request made here: that key is used), `intermediateCertificates`, `expiredCertificate`. The key must fit the certificate, and an expired certificate needs `expiredCertificate: true`; otherwise 400. The certificate is presented at once, on port 5003 and the HTTPS port: a renewal is the same call. An encrypted private key gets 400 |
+| `PATCH /server/certificate/csr` | `subject`: base64 of `/CN=host/O=…/OU=…/C=…/ST=…/L=…`; `ecparam` `prime256v1` (default) or `secp384r1` (`secp521r1`: 400). Makes a key and a signing request in the folder and returns the request as `csr` (PEM). The key is stored encrypted with the server's secret ([security.md](security.md) §3), not with `password` |
+| `PATCH /server/certificate/import` | `certificate`, `privateKey` (optional after a signing request made here: that key is used), `password` (of an encrypted `privateKey`, PKCS #8), `intermediateCertificates`, `expiredCertificate`. The key must fit the certificate, and an expired certificate needs `expiredCertificate: true`; otherwise 400. The certificate is presented at once, on port 5003 and the HTTPS port: a renewal is the same call. An encrypted private key without its password, or with a wrong one, gets 400; the password is never logged |
 | `DELETE /server/certificate/delete` | removes the imported certificate: a self-signed one is presented; 404 if there was none |
 
 Without `--certs` these calls get 409. `importcertfiles` (multipart) and the Let's Encrypt calls get 501.

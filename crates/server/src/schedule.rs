@@ -134,6 +134,9 @@ pub struct Schedule {
     /// Every N days from `start` (0 or 1: every day of `days`).
     pub every_days: u32,
     pub task: Task,
+    /// "Send email notification" (`send_email`): told of every run,
+    /// completed or failed.
+    pub email: Vec<String>,
 }
 
 impl Schedule {
@@ -360,6 +363,16 @@ pub fn parse(text: &str) -> Result<Vec<Schedule>, String> {
                 ));
             }
         };
+        let email = match &s["send_email"] {
+            Json::Null => Vec::new(),
+            Json::String(t) => crate::mail::addresses(t),
+            Json::Array(l) => l
+                .iter()
+                .filter_map(Json::as_str)
+                .flat_map(crate::mail::addresses)
+                .collect(),
+            _ => return Err(err("send_email is not a list of addresses")),
+        };
         out.push(Schedule {
             enabled: s["enabled"].as_bool().unwrap_or(true),
             name,
@@ -372,6 +385,7 @@ pub fn parse(text: &str) -> Result<Vec<Schedule>, String> {
             once,
             every_days,
             task,
+            email,
         });
     }
     Ok(out)
@@ -578,6 +592,8 @@ pub struct Scheduler {
     pub paused: std::sync::atomic::AtomicBool,
     /// One task at a time.
     running: Mutex<()>,
+    /// The SMTP server for e-mail notifications (settings `email`).
+    pub mail: Option<crate::mail::Smtp>,
 }
 
 impl Scheduler {
@@ -590,6 +606,52 @@ impl Scheduler {
             scripts_dir: None,
             paused: Default::default(),
             running: Mutex::new(()),
+            mail: None,
+        }
+    }
+
+    /// Mails how schedule `s` went: to its own addresses, and when it
+    /// failed to the server's notification addresses too (FileMaker
+    /// Server sends two messages then, public Claris documentation).
+    fn notify(&self, s: &Schedule, ok: bool) {
+        let Some(m) = &self.mail else {
+            if !s.email.is_empty() {
+                event(
+                    "Warning",
+                    0,
+                    &format!("Schedule \"{}\": no SMTP server for its e-mail.", s.name),
+                );
+            }
+            return;
+        };
+        let host = crate::logs::host_name();
+        let how = if ok { "completed" } else { "failed" };
+        let subject = format!("FileMaker Server {host}: schedule \"{}\" {how}", s.name);
+        let body = format!(
+            "Schedule \"{}\" {how} on {host} at {}.
+
+See Event.log for details.
+",
+            s.name,
+            crate::logs::stamp(SystemTime::now(), ::calc::functions::utc_offset_secs()),
+        );
+        let mut lists = vec![&s.email];
+        if !ok && m.notify {
+            lists.push(&m.to);
+        }
+        for to in lists.into_iter().filter(|l| !l.is_empty()) {
+            match m.send(to, &subject, &body) {
+                Ok(()) => event(
+                    "Information",
+                    0,
+                    &format!("Schedule \"{}\": e-mail sent to {}.", s.name, to.join(", ")),
+                ),
+                Err(e) => event(
+                    "Error",
+                    0,
+                    &format!("Schedule \"{}\": e-mail not sent: {e}", s.name),
+                ),
+            }
         }
     }
 
@@ -760,6 +822,8 @@ impl Scheduler {
                 if ok { "completed" } else { "failed" }
             ),
         );
+        drop(_one);
+        self.notify(s, ok);
         ok
     }
 

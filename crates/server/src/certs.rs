@@ -3,9 +3,17 @@
 //! certificate folder (`--certs DIR`), replaced while the server runs.
 //!
 //! - `server.pem`: the certificate, then its intermediates; `server.key`:
-//!   its private key (PKCS #8 PEM).
+//!   its private key, encrypted (PKCS #8 "ENCRYPTED PRIVATE KEY",
+//!   PBES2 with PBKDF2-HMAC-SHA256 and AES-256-CBC) with the server's
+//!   secret.
 //! - `request.csr`, `request.key`: the last certificate signing request
-//!   and its key; a certificate imported without a key uses that one.
+//!   and its key (encrypted likewise); a certificate imported without a
+//!   key uses that one.
+//! - The secret: `server.secret` in the folder unless `--certs-secret
+//!   FILE` puts it elsewhere; 32 random octets in hexadecimal, made at
+//!   the first import or request, owner-only on Unix. Like the key file
+//!   of encrypted databases (SEC-04), it is best kept outside the folder.
+//!   An unencrypted `server.key` written by hand is still read.
 //!
 //! Without a certificate in the folder the server presents a self-signed
 //! one, as FileMaker Server presents its default certificate. Importing a
@@ -19,6 +27,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::SystemTime;
 
+use pkcs8::der::EncodePem;
+use pkcs8::der::asn1::OctetString;
+use pkcs8::{
+    EncryptedPrivateKeyInfoOwned, EncryptedPrivateKeyInfoRef, LineEnding, SecretDocument,
+    pkcs5::pbes2,
+};
 use rustls::ServerConfig;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -29,10 +43,17 @@ pub const CERT: &str = "server.pem";
 pub const KEY: &str = "server.key";
 pub const REQUEST: &str = "request.csr";
 pub const REQUEST_KEY: &str = "request.key";
+pub const SECRET: &str = "server.secret";
+/// PBKDF2 rounds for keys sealed with the secret: the secret is 256
+/// random bits, so the rounds add little.
+const ROUNDS: u32 = 10_000;
+const ENCRYPTED: &str = "ENCRYPTED PRIVATE KEY";
 
 /// The certificate presented now, and where it is kept.
 pub struct Certs {
     dir: Option<PathBuf>,
+    /// The secret the folder's keys are encrypted with.
+    secret: Option<PathBuf>,
     /// Names of the self-signed certificate.
     names: Vec<String>,
     current: RwLock<Arc<CertifiedKey>>,
@@ -97,11 +118,73 @@ fn pem_chain(pem: &str) -> Result<Vec<CertificateDer<'static>>, String> {
         .map_err(|e| format!("certificate: {e}"))
 }
 
-fn pem_key(pem: &str) -> Result<PrivateKeyDer<'static>, String> {
-    if pem.contains("ENCRYPTED PRIVATE KEY") {
-        return Err("encrypted private keys are not supported: give the key unencrypted".into());
+/// A private key, PEM; an encrypted one (PKCS #8) with `password`.
+/// The password never goes into an error.
+pub fn pem_key(pem: &str, password: Option<&str>) -> Result<PrivateKeyDer<'static>, String> {
+    let (begin, end) = (
+        format!("-----BEGIN {ENCRYPTED}-----"),
+        format!("-----END {ENCRYPTED}-----"),
+    );
+    let (Some(b), Some(e)) = (pem.find(&begin), pem.find(&end)) else {
+        return PrivateKeyDer::from_pem_slice(pem.as_bytes())
+            .map_err(|e| format!("private key: {e}"));
+    };
+    let pw = password
+        .filter(|p| !p.is_empty())
+        .ok_or("the private key is encrypted: give its password")?;
+    let block = pem.get(b..e + end.len()).ok_or("private key: bad PEM")?;
+    let (_, doc) = SecretDocument::from_pem(block).map_err(|e| format!("private key: {e}"))?;
+    let der = EncryptedPrivateKeyInfoRef::try_from(doc.as_bytes())
+        .map_err(|e| format!("private key: {e}"))?
+        .decrypt(pw)
+        .map_err(|_| "the private key could not be decrypted: wrong password")?;
+    PrivateKeyDer::try_from(der.as_bytes())
+        .map(|k| k.clone_key())
+        .map_err(|e| format!("private key: {e}"))
+}
+
+/// `key` encrypted with `password` as PKCS #8 PEM (PBES2,
+/// PBKDF2-HMAC-SHA256, AES-256-CBC). The plaintext is the key's DER as
+/// given (PKCS #8, SEC 1 or PKCS #1), which [`pem_key`] reads back.
+pub fn seal(key: &PrivateKeyDer<'_>, password: &str) -> Result<String, String> {
+    let (mut salt, mut iv) = ([0u8; 16], [0u8; 16]);
+    let rng = provider().secure_random;
+    rng.fill(&mut salt)
+        .and_then(|()| rng.fill(&mut iv))
+        .map_err(|_| "no random numbers")?;
+    let params = pbes2::Parameters::generate_pbkdf2_sha256_aes256cbc(ROUNDS, &salt, iv)
+        .map_err(|e| e.to_string())?;
+    let data = params
+        .encrypt(password, key.secret_der())
+        .map_err(|e| e.to_string())?;
+    EncryptedPrivateKeyInfoOwned {
+        encryption_algorithm: params.into(),
+        encrypted_data: OctetString::new(data).map_err(|e| e.to_string())?,
     }
-    PrivateKeyDer::from_pem_slice(pem.as_bytes()).map_err(|e| format!("private key: {e}"))
+    .to_pem(LineEnding::LF)
+    .map_err(|e| e.to_string())
+}
+
+/// The secret in `path`; with `create`, a new one when there is none.
+fn secret(path: &Path, create: bool) -> Result<Option<String>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(t) => Ok(Some(t.trim().to_string())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound && create => {
+            let mut r = [0u8; 32];
+            provider()
+                .secure_random
+                .fill(&mut r)
+                .map_err(|_| "no random numbers")?;
+            let hex: String = r.iter().map(|b| format!("{b:02x}")).collect();
+            if let Some(d) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+                std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+            }
+            write_private(path, &hex).map_err(|e| format!("{}: {e}", path.display()))?;
+            Ok(Some(hex))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
 }
 
 /// Writes `text` to `path`, readable by its owner only on Unix.
@@ -118,10 +201,15 @@ fn write_private(path: &Path, text: &str) -> io::Result<()> {
 
 impl Certs {
     /// The certificate of `dir` if it holds one, else a new self-signed
-    /// one for `names`.
-    pub fn open(dir: Option<PathBuf>, names: Vec<String>) -> io::Result<Arc<Certs>> {
+    /// one for `names`. `secret`: where the secret is, if not in `dir`.
+    pub fn open(
+        dir: Option<PathBuf>,
+        secret: Option<PathBuf>,
+        names: Vec<String>,
+    ) -> io::Result<Arc<Certs>> {
         let c = Certs {
             current: RwLock::new(Arc::new(self_signed(&names)?)),
+            secret: secret.or_else(|| dir.as_ref().map(|d| d.join(SECRET))),
             dir,
             names,
             seen: Mutex::default(),
@@ -138,11 +226,12 @@ impl Certs {
                 .map_err(|e| io::Error::other(format!("{}: {e}", p.display())))
         };
         let ck = certified(pem_chain(&read(cert)?).map_err(io::Error::other)?, {
-            pem_key(&read(key)?).map_err(io::Error::other)?
+            pem_key(&read(key)?, None).map_err(io::Error::other)?
         })
         .map_err(io::Error::other)?;
         Ok(Arc::new(Certs {
             dir: None,
+            secret: None,
             names: Vec::new(),
             current: RwLock::new(Arc::new(ck)),
             seen: Mutex::default(),
@@ -151,6 +240,21 @@ impl Certs {
 
     pub fn dir(&self) -> Option<&Path> {
         self.dir.as_deref()
+    }
+
+    /// The secret; with `create`, made when missing.
+    fn secret(&self, create: bool) -> Result<Option<String>, String> {
+        match &self.secret {
+            Some(p) => secret(p, create),
+            None => Ok(None),
+        }
+    }
+
+    /// A signing request in the folder ([`request`]), its key encrypted
+    /// with the secret.
+    pub fn request(&self, subject: &str, curve: Option<&str>) -> Result<String, String> {
+        let dir = self.dir.as_ref().ok_or("no certificate folder")?;
+        request(dir, self.secret.as_deref(), subject, curve)
     }
 
     fn set(&self, ck: CertifiedKey) {
@@ -180,7 +284,10 @@ impl Certs {
         let text = |n| std::fs::read_to_string(dir.join(n)).map_err(|e| e.to_string());
         let ck = text(CERT)
             .and_then(|t| pem_chain(&t))
-            .and_then(|c| certified(c, pem_key(&text(KEY)?)?))
+            .and_then(|c| {
+                let s = self.secret(false)?;
+                certified(c, pem_key(&text(KEY)?, s.as_deref())?)
+            })
             .map_err(|e| io::Error::other(format!("{}: {e}", cert.display())))?;
         if let Some(i) = ck.cert.first().and_then(|c| info(c)) {
             eprintln!(
@@ -221,11 +328,13 @@ impl Certs {
     /// Imports a certificate (and its intermediates) with its key, or
     /// with the key of the last signing request: checked, written to the
     /// folder, presented at once. An expired certificate is refused
-    /// unless `allow_expired`.
+    /// unless `allow_expired`. `password` opens an encrypted key; the key
+    /// is written encrypted with the server's secret.
     pub fn import(
         &self,
         cert: &str,
         key: Option<&str>,
+        password: Option<&str>,
         intermediates: Option<&str>,
         allow_expired: bool,
     ) -> Result<Info, String> {
@@ -233,7 +342,17 @@ impl Certs {
             .dir
             .as_ref()
             .ok_or("no certificate folder: start with --certs DIR")?;
-        let (ck, chain, key_pem) = check(dir, cert, key, intermediates, allow_expired)?;
+        let s = self.secret(true)?.ok_or("no secret")?;
+        let key = match key.filter(|k| !k.trim().is_empty()) {
+            Some(k) => pem_key(k, password)?,
+            None => {
+                let t = std::fs::read_to_string(dir.join(REQUEST_KEY))
+                    .map_err(|_| "no private key, and no signing request made here")?;
+                pem_key(&t, Some(&s))?
+            }
+        };
+        let key_pem = seal(&key, &s)?;
+        let (ck, chain) = check(cert, key, intermediates, allow_expired)?;
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         let i = ck
             .cert
@@ -265,25 +384,19 @@ impl Certs {
     }
 }
 
-/// The certificate, the PEM to write and the key, checked (`import`).
+/// The certificate and the PEM to write, checked (`import`).
 fn check(
-    dir: &Path,
     cert: &str,
-    key: Option<&str>,
+    key: PrivateKeyDer<'static>,
     intermediates: Option<&str>,
     allow_expired: bool,
-) -> Result<(CertifiedKey, String, String), String> {
-    let key_pem = match key.filter(|k| !k.trim().is_empty()) {
-        Some(k) => k.to_string(),
-        None => std::fs::read_to_string(dir.join(REQUEST_KEY))
-            .map_err(|_| "no private key, and no signing request made here")?,
-    };
+) -> Result<(CertifiedKey, String), String> {
     let mut chain_pem = cert.trim().to_string() + "\n";
     if let Some(i) = intermediates.filter(|i| !i.trim().is_empty()) {
         chain_pem += i.trim();
         chain_pem += "\n";
     }
-    let ck = certified(pem_chain(&chain_pem)?, pem_key(&key_pem)?)?;
+    let ck = certified(pem_chain(&chain_pem)?, key)?;
     let i = ck
         .cert
         .first()
@@ -292,14 +405,20 @@ fn check(
     if i.expired && !allow_expired {
         return Err(format!("the certificate expired on {} UTC", i.not_after));
     }
-    Ok((ck, chain_pem, key_pem))
+    Ok((ck, chain_pem))
 }
 
 /// A certificate signing request for `subject` (`/CN=host/O=…/C=…`,
 /// FileMaker Server's form), with a new elliptic-curve key
 /// (`prime256v1`, the default, or `secp384r1`). The key and the request
-/// go to `dir`; returns the request as PEM.
-pub fn request(dir: &Path, subject: &str, curve: Option<&str>) -> Result<String, String> {
+/// go to `dir`, the key encrypted with the secret (`secret`, else the
+/// one of `dir`; made when missing); returns the request as PEM.
+pub fn request(
+    dir: &Path,
+    secret_file: Option<&Path>,
+    subject: &str,
+    curve: Option<&str>,
+) -> Result<String, String> {
     let alg = match curve.unwrap_or("prime256v1") {
         "prime256v1" => &rcgen::PKCS_ECDSA_P256_SHA256,
         "secp384r1" => &rcgen::PKCS_ECDSA_P384_SHA384,
@@ -344,7 +463,10 @@ pub fn request(dir: &Path, subject: &str, curve: Option<&str>) -> Result<String,
         .and_then(|c| c.pem())
         .map_err(|e| e.to_string())?;
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    write_private(&dir.join(REQUEST_KEY), &key.serialize_pem()).map_err(|e| e.to_string())?;
+    let path = secret_file.map_or_else(|| dir.join(SECRET), Path::to_path_buf);
+    let s = secret(&path, true)?.ok_or("no secret")?;
+    let sealed = seal(&PrivateKeyDer::Pkcs8(key.serialize_der().into()), &s)?;
+    write_private(&dir.join(REQUEST_KEY), &sealed).map_err(|e| e.to_string())?;
     std::fs::write(dir.join(REQUEST), &csr).map_err(|e| e.to_string())?;
     Ok(csr)
 }
@@ -353,20 +475,23 @@ pub fn request(dir: &Path, subject: &str, curve: Option<&str>) -> Result<String,
 /// up within a minute (`basecraft-server certificate import`).
 pub fn import_files(
     dir: &Path,
+    secret: Option<&Path>,
     cert: &str,
     key: Option<&str>,
+    password: Option<&str>,
     intermediates: Option<&str>,
     allow_expired: bool,
 ) -> Result<Info, String> {
     let c = Certs {
         dir: Some(dir.to_path_buf()),
+        secret: Some(secret.map_or_else(|| dir.join(SECRET), Path::to_path_buf)),
         names: Vec::new(),
         current: RwLock::new(Arc::new(
             self_signed(&["localhost".into()]).map_err(|e| e.to_string())?,
         )),
         seen: Mutex::default(),
     };
-    c.import(cert, key, intermediates, allow_expired)
+    c.import(cert, key, password, intermediates, allow_expired)
 }
 
 /// A TLS configuration presenting `certs`' certificate, which may change.
@@ -570,27 +695,40 @@ mod tests {
     #[test]
     fn request_import_renew_delete() {
         let d = dir("flow");
-        let certs = ok(Certs::open(Some(d.clone()), vec!["self.local".into()]));
+        let certs = ok(Certs::open(
+            Some(d.clone()),
+            None,
+            vec!["self.local".into()],
+        ));
         assert_eq!(current_subject(&certs), "CN=self.local");
-        assert!(request(&d, "/O=No Name", None).is_err());
-        assert!(request(&d, "/CN=host.example", Some("secp521r1")).is_err());
-        let csr = ok(request(&d, "/CN=host.example/O=Test Org/C=FR", None));
+        assert!(request(&d, None, "/O=No Name", None).is_err());
+        assert!(request(&d, None, "/CN=host.example", Some("secp521r1")).is_err());
+        let csr = ok(request(&d, None, "/CN=host.example/O=Test Org/C=FR", None));
         assert!(csr.starts_with("-----BEGIN CERTIFICATE REQUEST-----"));
         // The certificate authority signs it: here, the request's key.
-        let key = ok(rcgen::KeyPair::from_pem(&ok(std::fs::read_to_string(
-            d.join(REQUEST_KEY),
-        ))));
+        // Encrypted with the folder's secret.
+        let sealed = ok(std::fs::read_to_string(d.join(REQUEST_KEY)));
+        assert!(sealed.starts_with("-----BEGIN ENCRYPTED PRIVATE KEY-----"));
+        let s = ok(secret(&d.join(SECRET), false)).unwrap_or_default();
+        let key = ok(rcgen::KeyPair::try_from(&ok(pem_key(&sealed, Some(&s)))));
         let other = ok(rcgen::KeyPair::generate());
         let mismatched = certs.import(
             &cert_for(&key, "host.example", false),
             Some(&other.serialize_pem()),
             None,
+            None,
             false,
         );
         assert!(mismatched.is_err());
         let expired = cert_for(&key, "host.example", true);
-        assert!(certs.import(&expired, None, None, false).is_err());
-        let i = ok(certs.import(&cert_for(&key, "host.example", false), None, None, false));
+        assert!(certs.import(&expired, None, None, None, false).is_err());
+        let i = ok(certs.import(
+            &cert_for(&key, "host.example", false),
+            None,
+            None,
+            None,
+            false,
+        ));
         assert_eq!(i.subject, "CN=host.example, O=Test Org");
         assert_eq!(current_subject(&certs), "CN=host.example, O=Test Org");
         assert!(d.join(CERT).exists() && d.join(KEY).exists());
@@ -599,6 +737,7 @@ mod tests {
         let chain = cert_for(&ca, "Test CA", false);
         ok(certs.import(
             &cert_for(&key, "host2.example", false),
+            None,
             None,
             Some(&chain),
             false,
@@ -609,13 +748,19 @@ mod tests {
             2
         );
         // Next start: the folder's certificate.
-        let again = ok(Certs::open(Some(d.clone()), vec!["self.local".into()]));
+        let again = ok(Certs::open(
+            Some(d.clone()),
+            None,
+            vec!["self.local".into()],
+        ));
         assert_eq!(current_subject(&again), "CN=host2.example, O=Test Org");
         // Written by the command line while running: picked up on reload.
         std::thread::sleep(std::time::Duration::from_millis(20));
         ok(import_files(
             &d,
+            None,
             &cert_for(&key, "host3.example", false),
+            None,
             None,
             None,
             false,
@@ -626,5 +771,65 @@ mod tests {
         assert_eq!(current_subject(&again), "CN=self.local");
         assert!(again.delete().is_err());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// An encrypted PKCS #8 key imported with its password: stored
+    /// encrypted with the server's secret (never in clear), read back at
+    /// the next start; a wrong or missing password is a clean error.
+    #[test]
+    fn encrypted_key_round_trip() {
+        let d = dir("enc");
+        let secret_file = dir("enc-secret").join("cert.secret");
+        let certs = ok(Certs::open(
+            Some(d.clone()),
+            Some(secret_file.clone()),
+            vec!["self.local".into()],
+        ));
+        let key = ok(rcgen::KeyPair::generate());
+        let der = PrivateKeyDer::Pkcs8(key.serialize_der().into());
+        let pw = "test-only pässword";
+        let enc = ok(seal(&der, pw));
+        assert!(enc.starts_with("-----BEGIN ENCRYPTED PRIVATE KEY-----"));
+        // Decrypted: the same key.
+        assert_eq!(ok(pem_key(&enc, Some(pw))).secret_der(), der.secret_der());
+        let cert = cert_for(&key, "enc.example", false);
+        for bad in [None, Some(""), Some("wrong password")] {
+            let e = certs
+                .import(&cert, Some(&enc), bad, None, false)
+                .err()
+                .unwrap_or_default();
+            assert!(e.contains("password"), "{e}");
+            assert!(!e.contains(pw));
+        }
+        assert!(!d.join(KEY).exists());
+        // With text around the PEM block, as some tools write it.
+        let framed = format!(
+            "Bag Attributes
+{enc}"
+        );
+        ok(certs.import(&cert, Some(&framed), Some(pw), None, false));
+        assert_eq!(current_subject(&certs), "CN=enc.example, O=Test Org");
+        let stored = ok(std::fs::read_to_string(d.join(KEY)));
+        assert!(stored.starts_with("-----BEGIN ENCRYPTED PRIVATE KEY-----"));
+        assert_ne!(stored, enc, "sealed again with the secret");
+        assert!(secret_file.exists() && !d.join(SECRET).exists());
+        let s = ok(secret(&secret_file, false)).unwrap_or_default();
+        assert_eq!(s.len(), 64);
+        assert_eq!(
+            ok(pem_key(&stored, Some(&s))).secret_der(),
+            der.secret_der()
+        );
+        assert!(pem_key(&stored, Some(pw)).is_err());
+        // Next start: read with the secret.
+        let again = ok(Certs::open(
+            Some(d.clone()),
+            Some(secret_file.clone()),
+            vec!["self.local".into()],
+        ));
+        assert_eq!(current_subject(&again), "CN=enc.example, O=Test Org");
+        // Without the secret the key cannot be read.
+        assert!(Certs::open(Some(d.clone()), None, vec!["x".into()]).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::remove_dir_all(secret_file.parent().unwrap_or(&d));
     }
 }

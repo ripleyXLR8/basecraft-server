@@ -56,9 +56,9 @@ Copies of an encrypted file stay encrypted with the same password (new page IVs)
 
 ### 2.3 Renaming files
 
-`--renameFiles <user> <password> -sl <files or folders> -rg <text> [-rt <text>] [-t <folder>]`: every `.fmp12` file listed (a folder gives its `.fmp12` files) is written into the target folder under its name with `-rg` replaced by `-rt` (in the name without its extension). In each file, the external data sources whose paths name a file of the set, with or without `.fmp12`, in any case, are changed to the new name; variable paths (`$$path`) are left alone. Two files may not end up with the same name. The originals are not removed.
+`--renameFiles <user> <password> -sl <files or folders> -rg <regex> [-rt <text>] [-t <folder>]`: every `.fmp12` file listed (a folder gives its `.fmp12` files) is written into the target folder under its name with every match of the regular expression `-rg` replaced by `-rt` (in the name without its extension). In each file, the external data sources whose paths name a file of the set, with or without `.fmp12`, in any case, are changed to the new name; variable paths (`$$path`) are left alone. Two files may not end up with the same name. The originals are not removed.
 
-`-rg` is matched as plain text, not as a regular expression: a regular expression engine would be a new dependency.
+`-rg` is a regular expression (the Rust `regex` crate's syntax: no look-around nor back-references); text without special characters matches itself, as before. `-rt` may name groups: `$1`, `${name}`; `$$` is a literal `$`. An invalid expression is reported as an error and nothing is written.
 
 Every command that changes a file (`--enableEncryption`, `--removeEncryption`, `--changeAccountPassword`, `--removeAdminAccess`, `--resetFileUUID`, `--renameFiles`) needs the name and password of one of its full access accounts, given by the user; `--removeAdminAccess` and `--resetFileUUID` write a copy, so the original stays as it was. The default target names of these two are ours.
 
