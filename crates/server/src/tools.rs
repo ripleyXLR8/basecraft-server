@@ -463,8 +463,9 @@ pub fn show_size(n: u64, unit: &str) -> Result<String, String> {
     Ok(format!("{:.2}", n as f64 / div as f64))
 }
 
-/// `--renameFiles`: each file's name with `find` replaced by `replace`
-/// (literal text, in the name without its extension), written into
+/// `--renameFiles`: each file's name with every match of the regular
+/// expression `find` replaced by `replace` (`$1`, `${name}`: groups; in
+/// the name without its extension), written into
 /// `target`; the data sources of every file that named another file of
 /// the set follow. Returns (old name, new name).
 pub fn rename_files(
@@ -479,6 +480,7 @@ pub fn rename_files(
     if find.is_empty() {
         return Err("-regex is required".into());
     }
+    let re = regex::Regex::new(find).map_err(|e| format!("-regex {find:?}: {e}"))?;
     let mut renames: BTreeMap<String, String> = BTreeMap::new();
     let mut work = Vec::new();
     for p in files {
@@ -487,7 +489,7 @@ pub fn rename_files(
             .map(|n| n.to_string_lossy().into_owned())
             .ok_or_else(|| format!("{}: not a file", p.display()))?;
         let stem = name.strip_suffix(".fmp12").unwrap_or(&name);
-        let new_stem = stem.replace(find, replace);
+        let new_stem = re.replace_all(stem, replace).into_owned();
         if new_stem.is_empty() || new_stem.contains(['/', '\\', ':']) {
             return Err(format!("{name}: the new name {new_stem:?} is not valid"));
         }
@@ -574,7 +576,7 @@ pub const USAGE: &str = "usage: basecraft-server tool <command> <arguments> [opt
   --recover <file> [-t target] [-e key] [-g rebuild|datablocks|asis] [-i now|later|false]
             [-skipSchema] [-skipStructure] [-keepCaches]
   --checkConsistency <file> [-e key]
-  --renameFiles <user> <password> -sl <files...> -rg <text> [-rt <text>] [-t folder] [-e key]
+  --renameFiles <user> <password> -sl <files...> -rg <regex> [-rt <text>] [-t folder] [-e key]
   --querySize <file> <user> <password> [-tt table [-tf field [-qi]]] [-ec] [-su bytes|kb|mb|gb] [-e key]
   --sortBySize <file> <user> <password> -tt table [-qi] [-qu n] [-ec] [-su unit] [-cf] [-e key]
   --removeAdminAccess <file> <user> <password> [-t target] [-e key]

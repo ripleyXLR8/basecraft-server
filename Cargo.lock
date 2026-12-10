@@ -148,6 +148,7 @@ dependencies = [
  "pbkdf2",
  "pkcs8",
  "rcgen",
+ "regex",
  "remote",
  "rustls",
  "script",

@@ -350,6 +350,35 @@ fn rename_files() {
     // Nothing was written.
     assert_eq!(ok(std::fs::read(&a)), before);
     assert!(!dir.join("abbbb.fmp12").exists());
+    // A regular expression, with a group in the replacement; plain text
+    // still matches itself.
+    let v = dir.join("Sales 2025 v12.fmp12");
+    ok(std::fs::copy(&src, &v));
+    let re_out = dir.join("re");
+    let done = ok(tools::rename_files(
+        std::slice::from_ref(&v),
+        &admin(),
+        None,
+        r"^(\w+) (\d{4}) v\d+$",
+        "$1-$2",
+        &re_out,
+        false,
+    ));
+    assert_eq!(done[0].1, "Sales-2025.fmp12");
+    let done = ok(tools::rename_files(
+        std::slice::from_ref(&v),
+        &admin(),
+        None,
+        "[0-9]",
+        "#",
+        &re_out,
+        false,
+    ));
+    assert_eq!(done[0].1, "Sales #### v##.fmp12");
+    // An invalid expression is an error, and nothing is written.
+    let r = tools::rename_files(&[v], &admin(), None, "(unclosed", "x", &re_out, true);
+    assert!(r.as_ref().is_err_and(|e| e.contains("-regex")), "{r:?}");
+    assert_eq!(ok(std::fs::read_dir(&re_out)).count(), 2);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

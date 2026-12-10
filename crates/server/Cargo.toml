@@ -36,6 +36,8 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 # Password-protected private keys (SEC-02): PKCS #8 encryption (PBES2).
 pkcs8 = { version = "0.11.0", default-features = false, features = ["encryption", "pem"] }
+# `tool --renameFiles -regex` (ADM-04).
+regex = { version = "1.13.2", default-features = false, features = ["std", "unicode"] }
 
 [dev-dependencies]
 # BaseCraft's Data API client (File › Open Remote), same pin: tested
