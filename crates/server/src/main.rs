@@ -18,11 +18,12 @@ const USAGE: &str = "usage: basecraft-server [--port N] [--bind IP] [--name NAME
                        [--config FILE] [--logs DIR]
        basecraft-server fmsadmin COMMAND ...   (basecraft-server fmsadmin help)
                        [--ear-keys FILE] [--lockout N] [--lockout-minutes N]
-                       [--certs DIR]
+                       [--certs DIR [--certs-secret FILE]]
        basecraft-server admin-password --user NAME --file FILE   (password read from standard input)
        basecraft-server backup --databases DIR --to DIR [--name NAME] [--keep N] [--verify] [--clone]
-       basecraft-server certificate request --certs DIR --subject /CN=HOST[/O=..] [--curve prime256v1|secp384r1]
-       basecraft-server certificate import --certs DIR --cert PEM [--key PEM] [--chain PEM] [--allow-expired]
+       basecraft-server certificate request --certs DIR [--certs-secret FILE] --subject /CN=HOST[/O=..] [--curve prime256v1|secp384r1]
+       basecraft-server certificate import --certs DIR [--certs-secret FILE] --cert PEM [--key PEM] [--chain PEM] [--allow-expired]
+                       (an encrypted --key: its password is read from standard input)
        basecraft-server tool --<command> ...   (file tools: basecraft-server tool --help)";
 
 /// `backup`: the files of a database folder as they are on disk.
@@ -102,7 +103,7 @@ fn backup_cmd(args: impl Iterator<Item = String>) -> ExitCode {
 fn certificate_cmd(args: impl Iterator<Item = String>) -> ExitCode {
     let mut args = args;
     let what = args.next().unwrap_or_default();
-    let (mut dir, mut subject, mut curve) = (None, None, None);
+    let (mut dir, mut subject, mut curve, mut secret) = (None, None, None, None);
     let (mut cert, mut key, mut chain, mut expired) = (None, None, None, false);
     while let Some(a) = args.next() {
         if a == "--allow-expired" {
@@ -112,6 +113,7 @@ fn certificate_cmd(args: impl Iterator<Item = String>) -> ExitCode {
         let v = args.next();
         match (a.as_str(), v) {
             ("--certs", Some(v)) => dir = Some(PathBuf::from(v)),
+            ("--certs-secret", Some(v)) => secret = Some(PathBuf::from(v)),
             ("--subject", Some(v)) => subject = Some(v),
             ("--curve", Some(v)) => curve = Some(v),
             ("--cert", Some(v)) => cert = Some(PathBuf::from(v)),
@@ -129,23 +131,43 @@ fn certificate_cmd(args: impl Iterator<Item = String>) -> ExitCode {
     };
     let r = match (what.as_str(), dir) {
         ("request", Some(d)) => match subject {
-            Some(s) => basecraft_server::certs::request(&d, &s, curve.as_deref()).map(|csr| {
-                println!("{csr}");
-                format!(
-                    "request written to {}; its key to {}",
-                    d.join(basecraft_server::certs::REQUEST).display(),
-                    d.join(basecraft_server::certs::REQUEST_KEY).display()
+            Some(s) => {
+                basecraft_server::certs::request(&d, secret.as_deref(), &s, curve.as_deref()).map(
+                    |csr| {
+                        println!("{csr}");
+                        format!(
+                            "request written to {}; its key to {}",
+                            d.join(basecraft_server::certs::REQUEST).display(),
+                            d.join(basecraft_server::certs::REQUEST_KEY).display()
+                        )
+                    },
                 )
-            }),
+            }
             None => Err("--subject is needed".into()),
         },
         ("import", Some(d)) => (|| {
             let cert = read(cert)?.ok_or("--cert is needed")?;
             let (key, chain) = (read(key)?, read(chain)?);
+            // An encrypted key: its password from standard input, so it
+            // is not seen in the process list.
+            let mut password = None;
+            if key
+                .as_deref()
+                .is_some_and(|k| k.contains("ENCRYPTED PRIVATE KEY"))
+            {
+                eprintln!("password of the private key:");
+                let mut line = String::new();
+                std::io::stdin()
+                    .read_line(&mut line)
+                    .map_err(|e| e.to_string())?;
+                password = Some(line.trim_end_matches(['\r', '\n']).to_string());
+            }
             let i = basecraft_server::certs::import_files(
                 &d,
+                secret.as_deref(),
                 &cert,
                 key.as_deref(),
+                password.as_deref(),
                 chain.as_deref(),
                 expired,
             )?;
@@ -273,6 +295,7 @@ fn apply_args(st: &mut Settings, mut args: impl Iterator<Item = String>) -> Resu
             "--lockout" => ("security", "lockout", num(&v)?),
             "--lockout-minutes" => ("security", "lockoutMinutes", num(&v)?),
             "--certs" => ("server", "certs", json!(v)),
+            "--certs-secret" => ("server", "certsSecret", json!(v)),
             "--ear-keys" => ("server", "earKeys", json!(v)),
             "--allow-ip" | "--deny-ip" => {
                 basecraft_server::access::parse_list(&v).map_err(|e| format!("{a}: {e}"))?;
@@ -470,7 +493,7 @@ fn main() -> ExitCode {
         if !bind.is_unspecified() {
             names.push(bind.to_string());
         }
-        match basecraft_server::certs::Certs::open(Some(dir), names) {
+        match basecraft_server::certs::Certs::open(Some(dir), path("certsSecret"), names) {
             Ok(c) => {
                 c.watch();
                 certs = Some(c);

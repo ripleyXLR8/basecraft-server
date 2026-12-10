@@ -129,20 +129,23 @@ A FileMaker Pro client counts from its first successful LOGIN until its session 
 | `--tls-cert PEM --tls-key PEM` | A fixed certificate and key. |
 | `--tls-self-signed` | A new self-signed certificate at each start. |
 | `--certs DIR` | The certificate folder: TLS with the folder's certificate, or a self-signed one until a certificate is imported. Replaces the two options above. |
+| `--certs-secret FILE` | Where the secret the folder's keys are encrypted with is kept (default: `server.secret` in the folder). |
 
-The folder holds `server.pem` (the certificate, then its intermediates), `server.key` (its key, PKCS #8 PEM, unencrypted), and after a request `request.csr` and `request.key`. On Unix, keys are written with mode 600.
+The folder holds `server.pem` (the certificate, then its intermediates), `server.key` (its key), and after a request `request.csr` and `request.key`. Both keys are written encrypted with the server's secret, as PKCS #8 `ENCRYPTED PRIVATE KEY` PEM (PBES2: PBKDF2-HMAC-SHA256, AES-256-CBC). The secret is 32 random octets in hexadecimal, made at the first request or import. Like the key file of encrypted databases (§2.8), keep it outside the folder (`--certs-secret`) and readable by the server's account only; on Unix, keys and the secret are written with mode 600. An unencrypted `server.key` put there by hand is still read.
 
 ```
 basecraft-server certificate request --certs DIR --subject "/CN=fms.example.com/O=Example/C=FR"
     (prints the request; send it to a certificate authority)
 basecraft-server certificate import --certs DIR --cert issued.pem [--chain intermediates.pem] [--key key.pem]
+    (an encrypted key.pem: its password is read from standard input)
 ```
 
 - A request makes a new elliptic-curve key (`--curve prime256v1`, the default, or `secp384r1`); the host name of `CN` is also the request's subject alternative name. FileMaker Server's requests use RSA keys, which rcgen with the ring provider cannot make.
 - An import checks that the key fits the certificate (the request's key when `--key` is not given) and that the certificate has not expired (`--allow-expired` to force), then writes the folder.
+- A password-protected key (PKCS #8 `ENCRYPTED PRIVATE KEY`, as `openssl pkcs8 -topk8 -v2 aes-256-cbc` writes it) is imported with its password: standard input for the command line, `password` for the Admin API, `--keyfilepass` for `fmsadmin` (public Claris documentation). A wrong or missing password is refused with a message; the password is never logged nor written: the key is stored encrypted with the server's secret instead. Older PEM encryption (`Proc-Type: 4,ENCRYPTED`) is not read.
 - The running server presents the new certificate on port 5003 and the HTTPS port without a restart: at once when it comes through the Admin API ([admin-api.md](admin-api.md) §2.7), within a minute when `server.pem` changes on disk (the command line, or a renewal tool writing there). Connections already open keep the old one.
 - FileMaker Pro stays in TLS only with a certificate Windows trusts for the host name it was given (NET-14, [tls.md](../protocol/tls.md)).
-- Not done: keys protected by a password (PKCS #8 encryption needs a crate we do not use), RSA keys, the multipart import, Let's Encrypt.
+- Not done: RSA keys made by a request, the multipart import, Let's Encrypt.
 
 ## 4. Not done
 

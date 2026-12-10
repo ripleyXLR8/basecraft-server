@@ -21,7 +21,7 @@ From the public Claris documentation of FileMaker Server's `fmsadmin` (`fmsadmin
 | `delete schedule ID` | `DELETE /schedules/{id}` |
 | `list plugins`, `plugin list` | an empty list: basecraft-server runs no server plug-ins (HOST-05) |
 | `certificate create SUBJECT` | `PATCH /server/certificate/csr`: prints the signing request; its key stays in the certificate folder ([security.md](security.md)) |
-| `certificate import CERT [--keyfile KEY] [--intermediateCA CHAIN]` | `PATCH /server/certificate/import` with the files' PEM text |
+| `certificate import CERT [--keyfile KEY [--keyfilepass PASSWORD]] [--intermediateCA CHAIN]` | `PATCH /server/certificate/import` with the files' PEM text, and the encrypted key's password as `password` |
 | `certificate delete`, `certificate info` | `DELETE /server/certificate/delete` (a self-signed certificate is presented again), `GET /server/certificate/info` |
 | `get serverconfig` | `GET /server/config/general`, as `Name = value` |
 | `set serverconfig NAME=VALUE...` | `PATCH /server/config/general` |
@@ -33,4 +33,4 @@ Names for `get|set serverconfig`: `CacheSize`, `HostedFiles`, `ProConnections`, 
 
 On an error the command prints `Error: <code> (<text>)` with the Admin API's code (212 wrong login, 802 no such database, 960 bad value) and exits with status 1. Command words are case-insensitive.
 
-Not supported: `resetpw`, `--keyfilepass` (an encrypted private key needs a crate the project does not use), plug-in install, enable and disable (no server plug-ins), and the commands for web publishing, standby servers and licences; `-y` is accepted and ignored (nothing asks for confirmation).
+Not supported: `resetpw`, plug-in install, enable and disable (no server plug-ins), and the commands for web publishing, standby servers and licences; `-y` is accepted and ignored (nothing asks for confirmation).

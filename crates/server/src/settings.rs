@@ -34,6 +34,7 @@ const SPEC: &[(&str, &str, Kind)] = &[
     ("server", "giopFragment", Kind::Int(0, 1 << 30)),
     ("server", "earKeys", Kind::Text),
     ("server", "certs", Kind::Text),
+    ("server", "certsSecret", Kind::Text),
     ("server", "admin", Kind::Text),
     ("server", "logs", Kind::Text),
     ("server", "tlsCert", Kind::Text),
@@ -70,7 +71,7 @@ fn defaults() -> Json {
     json!({
         "server": {
             "name": null, "bind": "0.0.0.0", "port": 5003, "httpsPort": 443,
-            "databases": null, "backups": null, "schedules": null, "scriptsDir": null, "earKeys": null, "certs": null,
+            "databases": null, "backups": null, "schedules": null, "scriptsDir": null, "earKeys": null, "certs": null, "certsSecret": null,
             "additionalDatabases": [], "progressive": null, "progressiveMinutes": 5,
             "giopFragment": 0,
             "admin": null,

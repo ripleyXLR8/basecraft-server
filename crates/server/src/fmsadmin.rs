@@ -27,7 +27,7 @@ commands:
   run|enable|disable|delete schedule ID
   list plugins | plugin list        server plug-ins (none: not supported)
   certificate create SUBJECT        signing request, e.g. /CN=host.example.com
-  certificate import CERT [--keyfile KEY] [--intermediateCA CHAIN]
+  certificate import CERT [--keyfile KEY [--keyfilepass PASSWORD]] [--intermediateCA CHAIN]
   certificate delete | certificate info
   get serverconfig                  the general settings
   set serverconfig NAME=VALUE...    change general settings
@@ -61,6 +61,8 @@ pub struct Opts {
     pub dest: Option<String>,
     pub client: Option<String>,
     pub keyfile: Option<String>,
+    /// The private key's password (`--keyfilepass`); never printed.
+    pub keyfilepass: Option<String>,
     pub chain: Option<String>,
 }
 
@@ -83,6 +85,7 @@ pub fn parse(args: &[String]) -> Result<(Opts, Vec<String>), String> {
             "-d" | "--dest" => o.dest = Some(val()?),
             "-c" | "--client" => o.client = Some(val()?),
             "--keyfile" => o.keyfile = Some(val()?),
+            "--keyfilepass" => o.keyfilepass = Some(val()?),
             "--intermediateCA" | "--intermediateca" => o.chain = Some(val()?),
             "-k" | "--keep" => o.keep = val()?.parse().map_err(|_| "-k needs a number")?,
             "--port" => o.port = Some(val()?.parse().map_err(|_| "--port needs a port")?),
@@ -593,6 +596,9 @@ fn command(api: &Api, o: &Opts, w: &[String], out: &mut String) -> Result<(), St
             let mut body = json!({"certificate": read(&w[2])?});
             if let Some(k) = &o.keyfile {
                 body["privateKey"] = json!(read(k)?);
+            }
+            if let Some(p) = &o.keyfilepass {
+                body["password"] = json!(p);
             }
             if let Some(c) = &o.chain {
                 body["intermediateCertificates"] = json!(read(c)?);

@@ -2003,14 +2003,13 @@ fn certificate(cfg: &Config, method: &str, op: &str, b: &Json) -> Reply {
                 .as_str()
                 .and_then(dataapi::base64_decode)
                 .and_then(|s| String::from_utf8(s).ok());
-            let (Some(subject), Some(dir)) = (subject, certs.dir()) else {
+            let Some(subject) = subject else {
                 return bad("subject must be the base64 of /CN=…/O=…");
             };
-            match crate::certs::request(dir, &subject, b["ecparam"].as_str()) {
+            match certs.request(&subject, b["ecparam"].as_str()) {
                 Ok(csr) => {
-                    // ponytail: the key is not encrypted with `password`
-                    // (PKCS #8 encryption needs a crate we do not have);
-                    // the folder's permissions protect it.
+                    // The key is encrypted with the server's secret, not
+                    // with `password`: the import needs no password then.
                     eprintln!("admin api: certificate signing request for {subject:?}");
                     ok(json!({"csr": csr}))
                 }
@@ -2024,6 +2023,7 @@ fn certificate(cfg: &Config, method: &str, op: &str, b: &Json) -> Reply {
             let r = certs.import(
                 cert,
                 b["privateKey"].as_str(),
+                b["password"].as_str(),
                 b["intermediateCertificates"].as_str(),
                 b["expiredCertificate"].as_bool().unwrap_or(false),
             );

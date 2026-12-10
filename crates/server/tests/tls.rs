@@ -135,7 +135,11 @@ fn certificate_replaced_while_running() {
     use basecraft_server::certs::{self, Certs};
     let dir = std::env::temp_dir().join(format!("bcsrv-tls-swap-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let store = ok(Certs::open(Some(dir.clone()), vec!["self.local".into()]));
+    let store = ok(Certs::open(
+        Some(dir.clone()),
+        None,
+        vec!["self.local".into()],
+    ));
     let l = ok(TcpListener::bind("127.0.0.1:0"));
     let addr: SocketAddr = ok(l.local_addr());
     let mut c = Config::new("tls-host".into(), Arc::new(Host::default()));
@@ -183,9 +187,9 @@ fn certificate_replaced_while_running() {
     let (a, a_key) = make("a.example");
     let (b, b_key) = make("b.example");
     assert!(!trusts(&a), "the self-signed certificate first");
-    ok(store.import(&a, Some(&a_key), None, false));
+    ok(store.import(&a, Some(&a_key), None, None, false));
     assert!(trusts(&a));
-    ok(store.import(&b, Some(&b_key), None, false));
+    ok(store.import(&b, Some(&b_key), None, None, false));
     assert!(trusts(&b) && !trusts(&a));
     let _ = std::fs::remove_dir_all(&dir);
 }
