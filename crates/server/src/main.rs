@@ -575,6 +575,14 @@ fn main() -> ExitCode {
     if backups.is_some() || schedules.is_some() {
         let mut s = basecraft_server::schedule::Scheduler::new(host.clone(), schedules, backups);
         s.scripts_dir = scripts_dir;
+        // E-mail notifications (HOST-03); the password is never logged.
+        match basecraft_server::mail::Smtp::from_settings(&st) {
+            Ok(m) => s.mail = m,
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::FAILURE;
+            }
+        }
         // general.useSchedules off: loaded but paused (the Admin API turns it on).
         s.paused = (!st.flag("general", "useSchedules")).into();
         let s = Arc::new(s);

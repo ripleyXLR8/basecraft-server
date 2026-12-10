@@ -161,7 +161,7 @@ How the API fields (§1.3) map onto the file:
 - `DELETE /schedules/{id}` removes it from the file.
 - Replies give `status` `IDLE` and `lastError` 0; `lastRun` and `nextRun` are not given. The script password is written to the file but never returned.
 - `runOSScriptsAsUser` (system scripts and script sequences) gets 400: system scripts run as the server's user ([backups.md](backups.md) §3.4).
-- Script sequences run system scripts: an administrator role needs the general schedule privilege to create, change or delete one, not only the script schedule privilege. `verifyType.messageText` and `timeDelay` and `sendEmail` are ignored.
+- Script sequences run system scripts: an administrator role needs the general schedule privilege to create, change or delete one, not only the script schedule privilege. `verifyType.messageText` and `timeDelay` are ignored. `sendEmail` (addresses separated by commas) is the schedule file's `send_email` ([backups.md](backups.md) §3.6).
 
 ### 2.7 Certificates (SEC-02)
 

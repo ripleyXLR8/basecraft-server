@@ -1528,6 +1528,10 @@ fn api_schedule(cfg: &Config, s: &Json) -> Json {
         "status": "IDLE",
         "lastError": 0,
     });
+    if let Some(l) = s["send_email"].as_array().filter(|l| !l.is_empty()) {
+        let l: Vec<&str> = l.iter().filter_map(Json::as_str).collect();
+        o["sendEmail"] = json!(l.join(","));
+    }
     let mut timing = json!({"startTimeStamp": start});
     if let Some(e) = s["end"].as_str() {
         timing["endDate"] = json!(e);
@@ -1700,6 +1704,20 @@ fn apply(s: &mut Map<String, Json>, b: &Json) -> Result<(), String> {
         if !b[k].is_null() {
             s.insert(k.into(), b[k].clone());
         }
+    }
+    // E-mail notification addresses (HOST-03): text separated by commas.
+    match &b["sendEmail"] {
+        Json::Null => {}
+        Json::String(t) if t.trim().is_empty() => {
+            s.remove("send_email");
+        }
+        Json::String(t) => {
+            s.insert("send_email".into(), json!(crate::mail::addresses(t)));
+        }
+        Json::Array(l) => {
+            s.insert("send_email".into(), Json::Array(l.clone()));
+        }
+        _ => return Err("sendEmail is a list of e-mail addresses".into()),
     }
     for kind in ["onceType", "weeklyType", "everyndaysType"] {
         let t = &b[kind];
@@ -2075,7 +2093,7 @@ mod tests {
         let mut s = Map::new();
         // The shapes of the public Admin API reference.
         let b = json!({
-            "name": "Nightly", "enabled": false,
+            "name": "Nightly", "enabled": false, "sendEmail": "ops@example.com, boss@example.com",
             "weeklyType": {"daysOfTheWeek": ["MON", "FRI"], "startTimeStamp": "2026-12-04T02:30:00",
                 "endDate": "2027-01-31",
                 "repeatTask": {"repeatFrequency": 2, "repeatInterval": "HOURS", "endTime": "06:30:00"}},
@@ -2098,6 +2116,7 @@ mod tests {
         let parsed = crate::schedule::parse(&text).unwrap_or_default();
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].days, 0b100010);
+        assert_eq!(parsed[0].email, ["ops@example.com", "boss@example.com"]);
         let cfg = Config::new("t".into(), Default::default());
         let back = api_schedule(&cfg, &file["schedules"][0]);
         let w = &back["weeklyType"];
@@ -2107,6 +2126,7 @@ mod tests {
         assert_eq!(w["repeatTask"]["repeatFrequency"], 2);
         assert_eq!(back["backupType"]["maxBackups"], 3);
         assert_eq!(back["backupType"]["resourceType"], "SINGLE_DB");
+        assert_eq!(back["sendEmail"], "ops@example.com,boss@example.com");
 
         // Once, every N days, and the other kinds.
         let mut s = Map::new();

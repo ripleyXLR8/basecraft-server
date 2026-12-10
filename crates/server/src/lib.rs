@@ -17,6 +17,7 @@ pub mod hosting;
 pub mod http;
 pub mod lockout;
 pub mod logs;
+pub mod mail;
 pub mod notify;
 pub mod odata;
 pub mod perform;

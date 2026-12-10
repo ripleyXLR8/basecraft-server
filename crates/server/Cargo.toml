@@ -38,6 +38,8 @@ rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"]
 pkcs8 = { version = "0.11.0", default-features = false, features = ["encryption", "pem"] }
 # `tool --renameFiles -regex` (ADM-04).
 regex = { version = "1.13.2", default-features = false, features = ["std", "unicode"] }
+# Root certificates for the SMTP client's TLS (HOST-03).
+webpki-roots = "1.0.12"
 
 [dev-dependencies]
 # BaseCraft's Data API client (File › Open Remote), same pin: tested
