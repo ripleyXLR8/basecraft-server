@@ -33,6 +33,9 @@ commands:
   set serverconfig NAME=VALUE...    change general settings
   start|stop|restart server         open or close every hosted file
   status [file NAME | client ID]    the server, a file or a client
+  resetpw [-u NEWUSER] [-p NEWPASSWORD]
+                                    new Admin Console password, written to the
+                                    administrator file (--admin or --config)
   help
 options:
   -u USER       the server administrator (asked when missing)
@@ -45,7 +48,8 @@ options:
   -d FOLDER     backup folder (absolute path)
   -c ID         the client a message is for
   --port N      the server's HTTPS port (default 443, or from --config)
-  --config FILE the server's settings file";
+  --config FILE the server's settings file
+  --admin FILE  the server administrator file (resetpw)";
 
 #[derive(Default)]
 pub struct Opts {
@@ -64,6 +68,9 @@ pub struct Opts {
     /// The private key's password (`--keyfilepass`); never printed.
     pub keyfilepass: Option<String>,
     pub chain: Option<String>,
+    /// The server administrator file (`--admin`, or `server.admin` of
+    /// `--config`), for `resetpw`.
+    pub admin: Option<std::path::PathBuf>,
 }
 
 /// Splits options from the command words.
@@ -92,7 +99,9 @@ pub fn parse(args: &[String]) -> Result<(Opts, Vec<String>), String> {
             "--config" => {
                 let s = Settings::load(val()?.as_ref())?;
                 o.port = o.port.or(Some(s.int("server", "httpsPort") as u16));
+                o.admin = o.admin.take().or(s.text("server", "admin").map(Into::into));
             }
+            "--admin" => o.admin = Some(val()?.into()),
             x if x.starts_with('-') && x.len() > 1 => return Err(format!("unknown option {x}")),
             _ => words.push(keyword(a, words.len())),
         }
@@ -148,14 +157,19 @@ pub fn main(args: &[String]) -> ExitCode {
         println!("{HELP}");
         return ExitCode::SUCCESS;
     }
-    if o.user.is_none() {
+    let reset = words[0] == "resetpw";
+    if o.user.is_none() && !reset {
         o.user = ask("username");
     }
     if o.password.is_none() {
-        o.password = ask("password");
+        o.password = ask(if reset { "new password" } else { "password" });
     }
     let mut out = String::new();
-    let r = run(&o, &words, &mut out);
+    let r = if reset {
+        resetpw(&o, &mut out)
+    } else {
+        run(&o, &words, &mut out)
+    };
     print!("{out}");
     match r {
         Ok(()) => ExitCode::SUCCESS,
@@ -267,6 +281,43 @@ impl Api {
             let _ = self.call("DELETE", &format!("/user/auth/{t}"), None);
         }
     }
+}
+
+/// `resetpw` (public Claris documentation: resets the Admin Console
+/// password). FileMaker Server asks for the PIN set at installation;
+/// here the right to write the administrator file on this machine stands
+/// in for it. The new password (`-p`) replaces the root administrator's,
+/// under the name of `-u` or the current one; roles stay. A running
+/// server takes it at its next Admin API login.
+pub fn resetpw(o: &Opts, out: &mut String) -> Result<(), String> {
+    let path = o
+        .admin
+        .as_deref()
+        .ok_or("resetpw needs the administrator file: --admin FILE or --config FILE")?;
+    let password = o.password.as_deref().unwrap_or_default();
+    if password.chars().count() < 8 {
+        return Err("the password needs at least 8 characters".into());
+    }
+    let old = crate::admin::Account::load(path)?;
+    let user = o.user.clone().unwrap_or_else(|| old.user());
+    if user.is_empty() {
+        return Err("the user name cannot be empty".into());
+    }
+    // As for the Admin API's root administrator change: a role's name
+    // would make the login ambiguous.
+    if old
+        .roles()
+        .iter()
+        .any(|r| r.name.eq_ignore_ascii_case(&user))
+    {
+        return Err(format!("{user} is the name of an administrator role"));
+    }
+    crate::admin::Account::save(path, &user, password, old.rounds())?;
+    out.push_str(&format!(
+        "Admin Console password reset for {user}
+"
+    ));
+    Ok(())
 }
 
 /// Runs one command; what it prints goes to `out`.
@@ -763,5 +814,52 @@ mod tests {
         assert_eq!(b64(b"ab"), "YWI=");
         assert_eq!(b64(b"abc"), "YWJj");
         assert_eq!(pct("see you & bye"), "see%20you%20%26%20bye");
+    }
+
+    /// ADM-02: `resetpw` writes a new root password into the
+    /// administrator file; a running server's account takes it at the
+    /// next login, roles and hash rounds kept.
+    #[test]
+    fn resetpw_replaces_the_root_password() {
+        use crate::admin::{Account, Who};
+        let path = std::env::temp_dir().join(format!("bcs-resetpw-{}.json", std::process::id()));
+        let ok = |r: Result<(), String>| r.unwrap_or_else(|e| panic!("{e}"));
+        ok(Account::save(&path, "admin", "first secret", 1000));
+        let running = Account::load(&path).unwrap_or_else(|e| panic!("{e}"));
+        let mut o = Opts {
+            password: Some("short".into()),
+            ..Opts::default()
+        };
+        let mut out = String::new();
+        assert!(resetpw(&o, &mut out).is_err(), "no file given");
+        o.admin = Some(path.clone());
+        assert!(resetpw(&o, &mut out).is_err(), "too short");
+        o.password = Some("second secret".into());
+        ok(resetpw(&o, &mut out));
+        assert_eq!(
+            out,
+            "Admin Console password reset for admin
+"
+        );
+        assert_eq!(running.check("admin", "first secret"), None);
+        assert_eq!(running.check("admin", "second secret"), Some(Who::Root));
+        assert_eq!(running.rounds(), 1000);
+        // A new name with -u.
+        o.user = Some("root".into());
+        ok(resetpw(&o, &mut out));
+        assert_eq!(running.check("root", "second secret"), Some(Who::Root));
+        // An empty name and a role's name are refused; the file stays.
+        let t = std::fs::read_to_string(&path).unwrap_or_default();
+        let mut j: Json = serde_json::from_str(&t).unwrap_or_default();
+        let hash = crate::admin::hash_password("role secret", 1000).unwrap_or_default();
+        j["roles"] = json!([{"id": 1, "name": "Ops", "password": hash}]);
+        let t = j.to_string();
+        ok(std::fs::write(&path, &t).map_err(|e| e.to_string()));
+        o.user = Some(String::new());
+        assert!(resetpw(&o, &mut out).is_err(), "empty user");
+        o.user = Some("ops".into());
+        assert!(resetpw(&o, &mut out).is_err(), "a role's name");
+        assert_eq!(std::fs::read_to_string(&path).unwrap_or_default(), t);
+        let _ = std::fs::remove_file(&path);
     }
 }

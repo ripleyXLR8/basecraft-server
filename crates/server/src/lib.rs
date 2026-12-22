@@ -167,6 +167,10 @@ impl Config {
             s.flag("security", "requireSecureDB"),
             std::sync::atomic::Ordering::Relaxed,
         );
+        self.host.deny_guest.store(
+            s.flag("security", "denyGuestAndAutoLogin"),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         if let Some(sch) = &self.scheduler {
             sch.paused.store(
                 !s.flag("general", "useSchedules"),

@@ -444,6 +444,12 @@ pub(crate) fn login_with(
 
 fn databases(cfg: &Config, req: &Req) -> Reply {
     let creds = basic(req);
+    // With guest and automatic login denied, filtered names need
+    // credentials (SEC-01).
+    let deny = cfg
+        .host
+        .deny_guest
+        .load(std::sync::atomic::Ordering::Relaxed);
     let names: Vec<Json> = cfg
         .host
         .files
@@ -452,9 +458,10 @@ fn databases(cfg: &Config, req: &Req) -> Reply {
         .filter(|f| {
             // "Filter databases" off (SEC-01): every file.
             cfg.host.list_all_files
-                || creds
-                    .as_ref()
-                    .is_none_or(|(a, p)| check_login(cfg, &f.name, a, p).is_ok())
+                || match &creds {
+                    Some((a, p)) => check_login(cfg, &f.name, a, p).is_ok(),
+                    None => !deny,
+                }
         })
         .map(|f| json!({"name": stem(&f.name)}))
         .collect();
@@ -830,6 +837,11 @@ fn time_text(db: &Database, fmt: u8, secs: i64) -> String {
 /// three numbers joined by one of `/ - .` (find operators and ranges
 /// around them are kept). An ISO timestamp's `T` becomes a space.
 fn us_dates(order: DateOrder, s: &str) -> String {
+    dates_as(order, (DateOrder::Mdy, '/'), s)
+}
+
+/// [`us_dates`] into another order and separator (`to`).
+fn dates_as(order: DateOrder, to: (DateOrder, char), s: &str) -> String {
     let c: Vec<char> = s.chars().collect();
     let mut out = String::new();
     let mut i = 0;
@@ -861,7 +873,12 @@ fn us_dates(order: DateOrder, s: &str) -> String {
                 DateOrder::Dmy => (n[2], n[1], n[0]),
                 DateOrder::Ymd => (n[0], n[1], n[2]),
             };
-            out.push_str(&format!("{m}/{d}/{y}"));
+            let s = to.1;
+            out.push_str(&match to.0 {
+                DateOrder::Mdy => format!("{m}{s}{d}{s}{y}"),
+                DateOrder::Dmy => format!("{d}{s}{m}{s}{y}"),
+                DateOrder::Ymd => format!("{y}{s}{m}{s}{d}"),
+            });
             if j + 1 < c.len() && c[j] == 'T' && c[j + 1].is_ascii_digit() {
                 out.push(' ');
                 j += 1;
@@ -1094,6 +1111,24 @@ fn dated(db: &Database, dt: DataType, dates: u8, t: &str) -> String {
     }
 }
 
+/// A find criterion for a field of type `dt`, its dates rewritten from
+/// `dateformats` (US by default) to the order of the active locale, the
+/// one the engine reads criteria in.
+fn find_dated(db: &Database, dt: DataType, dates: u8, t: &str) -> String {
+    let el = db.active_locale();
+    let order = match el.date_order {
+        fmlocale::DateOrder::Mdy => DateOrder::Mdy,
+        fmlocale::DateOrder::Dmy => DateOrder::Dmy,
+        fmlocale::DateOrder::Ymd => DateOrder::Ymd,
+    };
+    match dt {
+        DataType::Date | DataType::Timestamp => {
+            dates_as(date_style(db, dates).0, (order, el.date_sep), t)
+        }
+        _ => t.to_string(),
+    }
+}
+
 fn record_index(db: &Database, table: u32, id: &str) -> R<usize> {
     let id: u32 = id.trim().parse().map_err(|_| RECORD_MISSING)?;
     db.table(table)
@@ -1221,7 +1256,7 @@ fn requests(db: &Database, sh: &Shape, p: &Json, dates: u8) -> R<Vec<engine::Req
             };
             let t = db.table_of(to).map_or(0, |t| t.id);
             r.criteria
-                .push((key, dated(db, data_type(db, t, f), dates, &text(v))));
+                .push((key, find_dated(db, data_type(db, t, f), dates, &text(v))));
         }
         out.push(r);
     }

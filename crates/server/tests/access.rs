@@ -160,6 +160,16 @@ fn data_api_login_refusals() {
         .1
     };
     assert_eq!(dbs(web)["response"]["databases"], serde_json::json!([]));
+    // Without credentials: every file, unless guest and automatic login
+    // are denied.
+    let anon = |addr| get(addr, "GET", "/fmi/data/vLatest/databases", "none").1;
+    let test = serde_json::json!([{"name": "Test"}]);
+    assert_eq!(anon(web)["response"]["databases"], test);
+    let h = host("sec01-api-deny");
+    h.deny_guest
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let (_, deny) = start(h, Access::default());
+    assert_eq!(anon(deny)["response"]["databases"], serde_json::json!([]));
     let mut h = host("sec01-api-all");
     let Some(m) = Arc::get_mut(&mut h) else {
         panic!("shared host")

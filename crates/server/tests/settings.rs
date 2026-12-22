@@ -1,5 +1,6 @@
-//! ADM-01: settings that act on the hosted files: password-protected
-//! databases only, the files open when the server last ran.
+//! ADM-01 and SEC-01: settings that act on the hosted files:
+//! password-protected databases only, no automatic login, the files open
+//! when the server last ran.
 
 mod common;
 
@@ -62,5 +63,22 @@ fn password_protected_only_and_last_opened() {
     assert_eq!(host.open_names().len(), 3);
     assert_eq!(hosting::read_open_list(&dir.join("missing.json")), None);
     let _ = std::fs::remove_file(&list);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// SEC-01: `denyGuestAndAutoLogin` does not admit a file that logs in by
+/// itself.
+#[test]
+fn deny_auto_login() {
+    let (dir, _) = common::build("sec01-auto");
+    let host = ok(Host::open_dir(&dir, basecraft_server::random_u64));
+    let f = host.by_name("Test").unwrap_or_else(|| panic!("Test"));
+    ok(f.store.lock()).security.auto_login = Some(("Admin".into(), String::new()));
+    assert!(host.admits(f));
+    host.deny_guest.store(true, Ordering::Relaxed);
+    // (Checked on the loaded file: opening reads it from disk again.)
+    assert!(!host.admits(f));
+    ok(f.store.lock()).security.auto_login = None;
+    assert!(host.admits(f));
     let _ = std::fs::remove_dir_all(&dir);
 }

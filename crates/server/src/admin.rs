@@ -35,7 +35,10 @@ const NO_PRIVILEGE: u32 = 9;
 /// password, kept in the file of `--admin`.
 pub struct Account {
     path: PathBuf,
-    admins: Mutex<Admins>,
+    /// The file's text as last read, and what it holds: the file is read
+    /// again at each login, so that a change made beside the running
+    /// server (`fmsadmin resetpw`, ADM-02) applies at once.
+    admins: Mutex<(String, Admins)>,
 }
 
 #[derive(Clone)]
@@ -198,12 +201,15 @@ impl Admins {
     }
 }
 
-fn write_atomic(path: &Path, j: &Json) -> Result<(), String> {
+/// Writes `j` to `path` through a temporary file; returns the text
+/// written.
+fn write_atomic(path: &Path, j: &Json) -> Result<String, String> {
     let text = serde_json::to_string_pretty(j).map_err(|e| e.to_string())? + "\n";
     let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, text)
+    std::fs::write(&tmp, &text)
         .and_then(|()| std::fs::rename(&tmp, path))
-        .map_err(|e| format!("{}: {e}", path.display()))
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(text)
 }
 
 impl Account {
@@ -211,18 +217,22 @@ impl Account {
     /// "roles": [...]}`.
     pub fn load(path: &Path) -> Result<Account, String> {
         let t = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let j: Json = serde_json::from_str(&t).map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(Account {
+            path: path.to_path_buf(),
+            admins: Mutex::new((t.clone(), Self::parse(path, &t)?)),
+        })
+    }
+
+    fn parse(path: &Path, t: &str) -> Result<Admins, String> {
+        let j: Json = serde_json::from_str(t).map_err(|e| format!("{}: {e}", path.display()))?;
         let roles: Option<Vec<Role>> = j["roles"].as_array().map_or(Some(Vec::new()), |a| {
             a.iter().map(Role::from_json).collect()
         });
         match (j["user"].as_str(), j["password"].as_str(), roles) {
-            (Some(u), Some(h), Some(roles)) if !u.is_empty() && is_hash(h) => Ok(Account {
-                path: path.to_path_buf(),
-                admins: Mutex::new(Admins {
-                    user: u.to_string(),
-                    hash: h.to_string(),
-                    roles,
-                }),
+            (Some(u), Some(h), Some(roles)) if !u.is_empty() && is_hash(h) => Ok(Admins {
+                user: u.to_string(),
+                hash: h.to_string(),
+                roles,
             }),
             _ => Err(format!(
                 "{}: needs \"user\" and a \"password\" hash made by `basecraft-server admin-password`; each role an id, a name and a password hash",
@@ -241,11 +251,26 @@ impl Account {
             .unwrap_or_else(|| json!({}));
         j["user"] = json!(user);
         j["password"] = json!(hash_password(password, rounds)?);
-        write_atomic(path, &j)
+        write_atomic(path, &j).map(drop)
     }
 
     fn admins(&self) -> Admins {
-        guard(&self.admins).clone()
+        guard(&self.admins).1.clone()
+    }
+
+    /// Reads the file again if its text changed (a file that no longer
+    /// reads is ignored, logged).
+    fn refresh(&self) {
+        let Ok(t) = std::fs::read_to_string(&self.path) else {
+            return;
+        };
+        let mut g = guard(&self.admins);
+        if g.0 != t {
+            match Self::parse(&self.path, &t) {
+                Ok(a) => *g = (t, a),
+                Err(e) => eprintln!("admin: {e}"),
+            }
+        }
     }
 
     /// The root administrator's name.
@@ -263,6 +288,7 @@ impl Account {
 
     /// Who `user` and `password` sign in as, if anyone.
     pub fn check(&self, user: &str, password: &str) -> Option<Who> {
+        self.refresh();
         let a = self.admins();
         // The root hash is computed whatever the name, so that a wrong
         // name takes as long as a wrong password.
@@ -274,18 +300,21 @@ impl Account {
         verify(&r.hash, password).then_some(Who::Role(r.id))
     }
 
-    /// Applies `edit` and writes the file; nothing changes if it fails.
+    /// Applies `edit` to the file as it stands now (a change made beside
+    /// the running server, such as `fmsadmin resetpw`, is kept) and
+    /// writes it; nothing changes if it fails.
     fn edit(&self, edit: impl FnOnce(&mut Admins) -> Result<(), String>) -> Result<(), String> {
+        self.refresh();
         let mut g = guard(&self.admins);
-        let mut a = g.clone();
+        let mut a = g.1.clone();
         edit(&mut a)?;
-        write_atomic(&self.path, &a.to_json())?;
-        *g = a;
+        *g = (write_atomic(&self.path, &a.to_json())?, a);
         Ok(())
     }
 
-    fn rounds(&self) -> u32 {
-        rounds_of(&guard(&self.admins).hash).unwrap_or(ROUNDS)
+    /// The PBKDF2 rounds of the root administrator's hash.
+    pub(crate) fn rounds(&self) -> u32 {
+        rounds_of(&guard(&self.admins).1.hash).unwrap_or(ROUNDS)
     }
 }
 
@@ -451,21 +480,17 @@ pub fn handle(cfg: &Config, req: &Req, local: bool) -> Reply {
                 change(cfg, "general", &body)
             }
         }
-        ("GET", ["server", "config", "security"]) => ok(json!({
-            "requireSecureDB": settings_of(cfg, "security")["requireSecureDB"],
-        })),
+        ("GET", ["server", "config", "security"]) => ok(security_settings(cfg)),
         ("PATCH", ["server", "config", "security"]) => {
-            match body
-                .as_object()
-                .map(|o| o.keys().all(|k| k == "requireSecureDB"))
-            {
+            match body.as_object().map(|o| {
+                o.keys()
+                    .all(|k| k == "requireSecureDB" || k == "denyGuestAndAutoLogin")
+            }) {
                 Some(true) => match change(cfg, "security", &body) {
-                    r if r.status == 200 => ok(json!({
-                        "requireSecureDB": settings_of(cfg, "security")["requireSecureDB"],
-                    })),
+                    r if r.status == 200 => ok(security_settings(cfg)),
                     r => r,
                 },
-                _ => bad("only requireSecureDB can be set"),
+                _ => bad("only requireSecureDB and denyGuestAndAutoLogin can be set"),
             }
         }
         ("GET", ["fmdapi", "config"]) => ok(json!({"enabled": cfg.admin_api.data_api_enabled()})),
@@ -562,6 +587,15 @@ fn settings_of(cfg: &Config, section: &str) -> Json {
         .lock()
         .map(|s| s.section(section))
         .unwrap_or_default()
+}
+
+/// The settings `GET` and `PATCH /server/config/security` show.
+fn security_settings(cfg: &Config) -> Json {
+    let s = settings_of(cfg, "security");
+    json!({
+        "requireSecureDB": s["requireSecureDB"],
+        "denyGuestAndAutoLogin": s["denyGuestAndAutoLogin"],
+    })
 }
 
 fn change(cfg: &Config, section: &str, body: &Json) -> Reply {
@@ -2149,6 +2183,26 @@ mod tests {
             "runOSScriptsAsUser": {"osScriptAccount": "a", "osScriptPassword": "b"}}});
         assert!(apply(&mut s, &b).is_err());
         assert!(apply(&mut Map::new(), &json!({"onceType": {}})).is_err());
+    }
+
+    /// An edit made through a running account (a role change) starts
+    /// from the file as it is now, so it keeps a root password written
+    /// beside the server (`fmsadmin resetpw`).
+    #[test]
+    fn edit_keeps_a_reset_made_beside_the_server() {
+        let path = std::env::temp_dir().join(format!("bcs-edit-{}.json", std::process::id()));
+        let ok = |r: Result<(), String>| r.unwrap_or_else(|e| panic!("{e}"));
+        ok(Account::save(&path, "admin", "first secret", 1000));
+        let running = Account::load(&path).unwrap_or_else(|e| panic!("{e}"));
+        ok(Account::save(&path, "admin", "second secret", 1000));
+        ok(running.edit(|a| {
+            a.roles.clear();
+            Ok(())
+        }));
+        let fresh = Account::load(&path).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(fresh.check("admin", "second secret"), Some(Who::Root));
+        assert_eq!(running.check("admin", "second secret"), Some(Who::Root));
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

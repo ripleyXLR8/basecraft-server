@@ -27,10 +27,13 @@ From the public Claris documentation of FileMaker Server's `fmsadmin` (`fmsadmin
 | `set serverconfig NAME=VALUE...` | `PATCH /server/config/general` |
 | `start server`, `stop server`, `restart server` | `PATCH /server/status` |
 | `status`, `status file NAME`, `status client ID` | the server's, a file's or a client's state |
+| `resetpw [-u NEWUSER] [-p NEWPASSWORD]` | none: works with the server stopped or running (below) |
 | `help` | |
 
 Names for `get|set serverconfig`: `CacheSize`, `HostedFiles`, `ProConnections`, `ScriptSessions`, `OnlyOpenLastOpenedDatabases`, `UseSchedules`, or the Admin API names ([settings.md](settings.md)), in any case. `StartupRestorationEnabled` (startup restoration after an unexpected shutdown) is not supported; opening the hosted files at start is `openDatabasesOnStart`, by its Admin API name only. Values: numbers, `true`/`false` (`on`/`off`).
 
 On an error the command prints `Error: <code> (<text>)` with the Admin API's code (212 wrong login, 802 no such database, 960 bad value) and exits with status 1. Command words are case-insensitive.
 
-Not supported: `resetpw`, plug-in install, enable and disable (no server plug-ins), and the commands for web publishing, standby servers and licences; `-y` is accepted and ignored (nothing asks for confirmation).
+`resetpw` resets the Admin Console password, as in the public Claris documentation. FileMaker Server asks for the PIN chosen at installation; basecraft-server has no PIN, and the right to write the administrator file on the server machine stands in for it. The file is `--admin FILE`, or `server.admin` of `--config FILE`. The new password (`-p`, or asked on standard input; at least 8 characters) replaces the root administrator's, under the name given with `-u` or the current one (not empty, and not the name of an administrator role, as for the Admin API's root administrator change); roles and the hash's rounds stay. A running server reads the file again at each Admin API login, so the new password works at once; tokens already issued keep working until they lapse. A role or root change made later through such a token starts from the file as it is then, so it keeps the reset. Not checked with FileMaker Pro 26 or FileMaker Server's own `fmsadmin`.
+
+Not supported: plug-in install, enable and disable (no server plug-ins), and the commands for web publishing, standby servers and licences; `-y` is accepted and ignored (nothing asks for confirmation).

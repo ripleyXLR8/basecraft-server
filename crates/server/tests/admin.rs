@@ -666,6 +666,24 @@ fn settings_messages_download_upload() {
         call(t.addr, "GET", "/server/config/security", &tok, None).1["response"]["requireSecureDB"],
         true
     );
+    // SEC-01: guest and automatic login denied, applied at once.
+    let (st, j) = call(
+        t.addr,
+        "PATCH",
+        "/server/config/security",
+        &tok,
+        Some(json!({"denyGuestAndAutoLogin": true})),
+    );
+    assert_eq!(
+        (st, &j["response"]["denyGuestAndAutoLogin"]),
+        (200, &json!(true))
+    );
+    assert!(
+        t.config
+            .host
+            .deny_guest
+            .load(std::sync::atomic::Ordering::Relaxed)
+    );
 
     // A message to a client that is not connected; an empty message.
     let (st, _) = call(

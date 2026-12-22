@@ -200,6 +200,8 @@ pub(crate) mod sample {
         l.field_type = FieldType::Calculated {
             formula: "Length ( Name )".into(),
             stored: false,
+            context: None,
+            skip_empty: false,
         };
         let len = ok(ed.add_field(table, &l));
         let file = ok(ed.finish().and_then(fmp12::File::from_bytes));
