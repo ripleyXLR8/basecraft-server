@@ -1821,6 +1821,9 @@ fn value_list_entries(db: &Database, vl: &fmp12::valuelists::ValueList) -> Vec<(
         second_only,
         sort_by_second,
         related_from: None,
+        // ponytail: the sort by the second field below follows the field's
+        // language, not the list's own ("Re-sort values based on").
+        resort: _,
     } = &vl.source
     else {
         return plain();

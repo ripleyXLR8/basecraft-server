@@ -438,7 +438,9 @@ fn record_entries(
         }
     }
     for (f, v) in values.iter().filter(|(_, v)| !v.is_empty()) {
-        out.extend(fmp12::save::value_entries(&rec, *f, v));
+        // Style runs (bold, colour...) are kept, fitted to the new text.
+        let styled = tb.records[i].styles.get(f).and_then(|s| s.fit(v));
+        out.extend(fmp12::save::styled_entries(&rec, *f, v, styled.as_ref()));
     }
     // A save is at least one commit (Database::save counts the same way).
     let m = tb.records[i].modifications;
@@ -571,10 +573,10 @@ fn reread(
             continue;
         };
         tables.insert(t);
-        let values = fmp12::schema::record(file, s, r)?;
+        let values = fmp12::schema::records_of(file, s, &[r])?.remove(&r);
         let at = tb.records.iter().position(|x| x.id == r);
         match (values, at) {
-            (Some(values), at) => {
+            (Some((values, styles)), at) => {
                 let rec = [
                     fmp12::save::path_elem(t),
                     vec![5],
@@ -593,10 +595,7 @@ fn reread(
                     values,
                     modifications,
                     calc_basis: Some(engine::FROM_FILE),
-                    // ponytail: style runs are dropped on this partial
-                    // re-read (fmp12 reads them for whole tables only);
-                    // the next full load brings them back.
-                    styles: Default::default(),
+                    styles,
                     calc_styles: Default::default(),
                 };
                 match at {

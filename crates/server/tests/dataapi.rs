@@ -970,6 +970,7 @@ fn with_layout_extras(file: fmp12::File) -> fmp12::File {
         second_only,
         sort_by_second: false,
         related_from: None,
+        resort: None,
     };
     let both = ok(ed.add_value_list("Both", &list(false)));
     let second = ok(ed.add_value_list("Second", &list(true)));
@@ -1157,5 +1158,69 @@ fn repetitions_portal_setup_value_lists_session_limit() {
     assert_eq!(code(&j), "0", "{j}");
     let (_, j) = login();
     assert_eq!(code(&j), "0", "{j}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Saving a record keeps the style runs (bold...) of its fields: those
+/// untouched, and the ones of a record read again after a first save.
+#[test]
+fn edits_keep_styled_text() {
+    use fmstore::styled::{CharStyle, Styled, mask};
+    let mut bold = Styled::plain("Ada");
+    bold.apply_chars(0..2, CharStyle::plain(16, [0x28, 0x28, 0x28, 0xFF]), |c| {
+        c.set_face_attr(mask::BOLD, true)
+    });
+    let ids = |f: &fmp12::File| {
+        let tables = ok(fmp12::schema::tables(f));
+        let t = tables.into_iter().find(|t| t.name == "Contacts");
+        let t = t.unwrap_or_else(|| panic!("no table"));
+        let name = t.fields.iter().find(|(_, f)| f.name == "Name");
+        let name = *name.unwrap_or_else(|| panic!("no field")).0;
+        (t, name)
+    };
+    let styled = |f: &fmp12::File| {
+        let (t, name) = ids(f);
+        let r = ok(fmp12::schema::records_of(f, &t, &[1])).remove(&1);
+        r.and_then(|(_, mut s)| s.remove(&name))
+    };
+    let (dir, host) = fixture_with("dataapi-styled", |f| {
+        let (t, name) = ids(&f);
+        let all = ok(fmp12::schema::records(&f, &t));
+        let values = all.get(&1).cloned();
+        let data = [(t.id, (all.keys().copied().collect(), [(1, values)].into()))];
+        let styles = [(t.id, [(1, [(name, bold.clone())].into())].into())];
+        ok(fmp12::File::from_bytes(ok(
+            fmp12::save::save_record_changes_styled(
+                &f,
+                &data.into(),
+                &styles.into(),
+                &Default::default(),
+            ),
+        )))
+    });
+    let on_disk = || styled(&ok(fmp12::File::open(dir.join("Test.fmp12"))));
+    assert_eq!(on_disk(), Some(bold.clone()));
+    let (addr, _config) = serve(host, 1 << 20);
+    let h = Http { addr };
+    let (_, j) = h.json(
+        "POST",
+        &format!("{DB}/sessions"),
+        BASIC_API,
+        Some(json!({})),
+    );
+    let auth = format!(
+        "Bearer {}",
+        j["response"]["token"].as_str().unwrap_or_default()
+    );
+    for city in ["Paris", "Rome", "Oslo"] {
+        let (_, j) = h.json(
+            "PATCH",
+            &format!("{DB}/layouts/Contacts/records/1"),
+            &auth,
+            Some(json!({"fieldData": {"City": city}})),
+        );
+        assert_eq!(code(&j), "0", "{j}");
+        assert_eq!(on_disk(), Some(bold.clone()), "{city}");
+    }
     let _ = std::fs::remove_dir_all(dir);
 }
