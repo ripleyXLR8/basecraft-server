@@ -537,6 +537,8 @@ enum Lit {
     Bool(bool),
     Num(f64),
     Str(String),
+    /// An `Edm.Duration`, in seconds.
+    Dur(f64),
 }
 
 impl Lit {
@@ -555,6 +557,7 @@ impl Lit {
             Lit::Str(s) => Some(s.clone()),
             Lit::Num(n) => Some(n.to_string()),
             Lit::Bool(b) => Some(b.to_string()),
+            Lit::Dur(d) => Some(iso_duration(*d)),
             Lit::Null => None,
         }
     }
@@ -565,6 +568,7 @@ fn compare(a: &Lit, b: &Lit) -> Option<Ordering> {
         (Lit::Num(x), Lit::Num(y)) => x.partial_cmp(y),
         (Lit::Str(x), Lit::Str(y)) => Some(x.cmp(y)),
         (Lit::Bool(x), Lit::Bool(y)) => Some(x.cmp(y)),
+        (Lit::Dur(_), _) | (_, Lit::Dur(_)) => duration(a)?.partial_cmp(&duration(b)?),
         (Lit::Num(x), Lit::Str(y)) => x.partial_cmp(&y.trim().parse().ok()?),
         (Lit::Str(x), Lit::Num(y)) => x.trim().parse::<f64>().ok()?.partial_cmp(y),
         _ => None,
@@ -1034,6 +1038,13 @@ impl Parser<'_> {
                 }
                 Ok(Expr::Call(f, args))
             }
+            // `duration'P1DT2H'` (OData v4 literal).
+            Tok::Word(w) if w.eq_ignore_ascii_case("duration") => match self.next() {
+                Some(Tok::Str(d)) => Ok(Expr::Lit(Lit::Dur(
+                    parse_duration(&d).ok_or(BAD_PARAMETER)?,
+                ))),
+                _ => Err(BAD_PARAMETER),
+            },
             Tok::Word(w) => match word_lit(&w) {
                 Some(l) => Ok(Expr::Lit(l)),
                 None => self.property(&w),
@@ -1221,6 +1232,9 @@ fn num(l: &Lit) -> Option<f64> {
 // ponytail: f64, so 0.1 add 0.2 is not exactly 0.3; FileMaker's own
 // decimal numbers if that matters.
 fn arith(op: Op, a: &Lit, b: &Lit) -> Lit {
+    if let Some(l) = temporal(op, a, b) {
+        return l;
+    }
     let (Some(x), Some(y)) = (num(a), num(b)) else {
         return Lit::Null;
     };
@@ -1236,6 +1250,159 @@ fn arith(op: Op, a: &Lit, b: &Lit) -> Lit {
     } else {
         Lit::Null
     }
+}
+
+/// Date and duration arithmetic (OData v4): a date or timestamp plus or
+/// minus a duration, the difference of two dates or timestamps (a
+/// duration), durations added, subtracted, multiplied or divided by a
+/// number. `None` when the operands are not of these kinds.
+fn temporal(op: Op, a: &Lit, b: &Lit) -> Option<Lit> {
+    let at = |l: &Lit| match l {
+        Lit::Str(s) => instant(s),
+        _ => None,
+    };
+    let dur = |l: &Lit| match l {
+        Lit::Num(_) => None,
+        l => duration(l),
+    };
+    Some(match (op, at(a), dur(a), at(b), dur(b)) {
+        (Op::Add | Op::Sub, Some((t, timed)), _, _, Some(d)) => {
+            let t = if op == Op::Add { t + d } else { t - d };
+            Lit::Str(iso_instant(t, timed))
+        }
+        (Op::Sub, Some((x, _)), _, Some((y, _)), _) => Lit::Dur(x - y),
+        (Op::Add, _, Some(x), _, Some(y)) => Lit::Dur(x + y),
+        (Op::Sub, _, Some(x), _, Some(y)) => Lit::Dur(x - y),
+        (Op::Mul, _, Some(d), _, None) => Lit::Dur(d * num(b)?),
+        (Op::Mul, _, None, _, Some(d)) => Lit::Dur(d * num(a)?),
+        (Op::Div, _, Some(d), _, None) => match num(b)? {
+            0.0 => Lit::Null,
+            n => Lit::Dur(d / n),
+        },
+        _ => return None,
+    })
+}
+
+/// An `Edm.Duration` value: a duration literal or ISO text
+/// (`[-]PnDTnHnMn.nS`).
+fn duration(l: &Lit) -> Option<f64> {
+    match l {
+        Lit::Dur(d) => Some(*d),
+        Lit::Str(s) => parse_duration(s),
+        _ => None,
+    }
+}
+
+/// `[-]P[nD][T[nH][nM][nS]]` in seconds; years and months are refused
+/// (`Edm.Duration` counts days and time only).
+fn parse_duration(s: &str) -> Option<f64> {
+    let (sign, s) = match s.strip_prefix('-') {
+        Some(r) => (-1.0, r),
+        None => (1.0, s),
+    };
+    let s = s.strip_prefix('P')?;
+    let (days, time) = match s.split_once('T') {
+        Some((_, "")) => return None,
+        Some((d, t)) => (d, t),
+        None => (s, ""),
+    };
+    let mut total = 0.0;
+    let mut any = false;
+    let mut part = |mut rest: &str, units: &[(char, f64)]| -> Option<()> {
+        for &(u, secs) in units {
+            if let Some(i) = rest.find(u) {
+                total += rest[..i].parse::<f64>().ok().filter(|n| *n >= 0.0)? * secs;
+                any = true;
+                rest = &rest[i + 1..];
+            }
+        }
+        rest.is_empty().then_some(())
+    };
+    part(days, &[('D', 86_400.0)])?;
+    part(time, &[('H', 3_600.0), ('M', 60.0), ('S', 1.0)])?;
+    any.then_some(sign * total)
+}
+
+/// Thousandths, rounded: durations and times are written to the
+/// millisecond.
+fn millis(secs: f64) -> i64 {
+    (secs * 1000.0).round() as i64
+}
+
+/// The fraction of a second as ISO writes it: empty, `.25`.
+fn frac(ms: i64) -> String {
+    match ms % 1000 {
+        0 => String::new(),
+        f => format!(".{}", format!("{f:03}").trim_end_matches('0')),
+    }
+}
+
+/// A duration in ISO 8601 (`P1DT2H0M0S`).
+fn iso_duration(secs: f64) -> String {
+    let sign = if secs < 0.0 { "-" } else { "" };
+    let ms = millis(secs.abs());
+    let whole = ms / 1000;
+    format!(
+        "{sign}P{}DT{}H{}M{}{}S",
+        whole / 86_400,
+        whole / 3600 % 24,
+        whole / 60 % 60,
+        whole % 60,
+        frac(ms)
+    )
+}
+
+/// An ISO date (`timed` false) or timestamp: seconds since day 0 of
+/// [`calc::value::day_number`], in UTC, and whether it has a time.
+fn instant(s: &str) -> Option<(f64, bool)> {
+    let (d, t) = match s.split_once('T') {
+        Some((d, t)) => (d, Some(t)),
+        None => (s, None),
+    };
+    if d.len() != 10 || d.get(4..5) != Some("-") || d.get(7..8) != Some("-") {
+        return None;
+    }
+    let (y, m, dd) = ymd(d)?;
+    if !(1..=12).contains(&m) || !(1..=31).contains(&dd) {
+        return None;
+    }
+    let day = calc::value::day_number(y, m, dd) as f64 * 86_400.0;
+    let Some(t) = t else {
+        return Some((day, false));
+    };
+    let (clock, offset) = match t.strip_suffix('Z') {
+        Some(c) => (c, 0.0),
+        None => match t.rfind(['+', '-']) {
+            Some(i) => {
+                let (h, m) = t[i + 1..].split_once(':')?;
+                let o = h.parse::<f64>().ok()? * 3600.0 + m.parse::<f64>().ok()? * 60.0;
+                (&t[..i], if &t[i..=i] == "-" { -o } else { o })
+            }
+            None => (t, 0.0),
+        },
+    };
+    let mut p = clock.splitn(3, ':');
+    let h: f64 = p.next()?.parse().ok()?;
+    let m: f64 = p.next()?.parse().ok()?;
+    let sec: f64 = p.next().unwrap_or("0").parse().ok()?;
+    Some((day + h * 3600.0 + m * 60.0 + sec - offset, true))
+}
+
+/// The ISO text of an [`instant`]: a date, or a timestamp in UTC.
+fn iso_instant(secs: f64, timed: bool) -> String {
+    let ms = millis(secs);
+    let date = iso_date(ms.div_euclid(86_400_000));
+    if !timed {
+        return date;
+    }
+    let (ms, whole) = (ms.rem_euclid(86_400_000), ms.rem_euclid(86_400_000) / 1000);
+    format!(
+        "{date}T{}:{}:{}{}Z",
+        two(whole / 3600),
+        two(whole / 60 % 60),
+        two(whole % 60),
+        frac(ms)
+    )
 }
 
 /// Year, month and day of an ISO date or timestamp.
@@ -2755,6 +2922,55 @@ mod tests {
             Err(BAD_PARAMETER)
         );
         assert!(parse_filter("Age add eq 1", &names).is_err());
+    }
+
+    #[test]
+    fn date_and_duration_arithmetic() {
+        assert!(check("Born add duration'P1D' eq 1815-12-11"));
+        assert!(check("Born sub duration'P10D' eq 1815-11-30"));
+        assert!(check("Born add 'P31D' eq 1816-01-10"));
+        assert!(check(
+            "2026-03-04T23:30:00Z add duration'PT1H0.5S' eq 2026-03-05T00:30:00.5Z"
+        ));
+        assert!(check(
+            "2026-03-04T10:00:00+02:00 sub duration'PT30M' eq 2026-03-04T07:30:00Z"
+        ));
+        assert!(check("1815-12-20 sub Born eq duration'P10D'"));
+        assert!(check("1815-12-20 sub Born gt duration'P9DT23H'"));
+        assert!(check(
+            "2026-03-05T01:00:00Z sub 2026-03-04T00:00:00Z eq duration'P1DT1H'"
+        ));
+        assert!(check(
+            "duration'PT1H' add duration'PT30M' eq duration'PT90M'"
+        ));
+        assert!(check("duration'P1D' sub duration'PT1H' eq duration'PT23H'"));
+        assert!(check(
+            "duration'PT1H' mul 2 eq duration'PT2H' and 3 mul duration'PT1M' eq duration'PT180S'"
+        ));
+        assert!(check("duration'P1D' div 4 eq duration'PT6H'"));
+        assert!(check("duration'P1D' div 0 eq null"));
+        assert!(check(
+            "Born add 1 eq null and Born add duration'P1D' ne Born"
+        ));
+        assert_eq!(iso_duration(93_784.25), "P1DT2H3M4.25S");
+        assert_eq!(iso_duration(-60.0), "-P0DT0H1M0S");
+        assert_eq!(
+            iso_instant(-0.5, true),
+            format!("{}T23:59:59.5Z", iso_date(-1))
+        );
+        for bad in [
+            "duration'P1Y'",
+            "duration'PT'",
+            "duration'P'",
+            "duration'1D'",
+            "duration 5",
+        ] {
+            assert_eq!(
+                parse_filter(&format!("{bad} eq 1"), &names),
+                Err(BAD_PARAMETER),
+                "{bad}"
+            );
+        }
     }
 
     #[test]
