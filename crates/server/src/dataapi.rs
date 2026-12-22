@@ -34,6 +34,7 @@ const NO_MATCH: u32 = 401;
 const BAD_LOGIN: u32 = 212;
 const NO_FILE: u32 = 802;
 const BAD_TOKEN: u32 = 952;
+const TOO_MANY_SESSIONS: u32 = 956;
 const BAD_PARAMETER: u32 = 960;
 const BAD_VALUE: u32 = 1708;
 
@@ -73,6 +74,7 @@ pub fn message(code: u32) -> &'static str {
         511 => "Value in field exceeds maximum field size",
         NO_FILE => "Unable to open file",
         BAD_TOKEN => "Invalid FileMaker Data API token (*)",
+        TOO_MANY_SESSIONS => "Maximum number of database sessions exceeded (*)",
         BAD_PARAMETER => "Parameter is invalid",
         BAD_VALUE => "Parameter value is invalid",
         _ => "Unknown error",
@@ -487,6 +489,15 @@ fn login(cfg: &Config, req: &Req, db: &str) -> Reply {
         return fail(UNSUPPORTED);
     };
     sessions.retain(|_, s| s.last.elapsed() < IDLE);
+    // Sessions open at once on the whole server (`dataAPI.maxSessions`).
+    let max = cfg
+        .settings
+        .lock()
+        .map_or(0, |s| s.int("dataAPI", "maxSessions")) as usize;
+    if sessions.len() >= max {
+        eprintln!("data api: login of {account:?} to {db:?} refused, {max} sessions open");
+        return fail(TOO_MANY_SESSIONS);
+    }
     sessions.insert(
         token.clone(),
         Session {
@@ -592,6 +603,29 @@ struct Named {
     field: u32,
     display: u64,
     value_list: Option<u32>,
+    /// The repetitions the object shows, first and last.
+    first: u32,
+    last: u32,
+}
+
+/// The repetitions a field object shows, first and last: from its first
+/// repetition, its count of them (0 when not stored: 1), within the
+/// field's `max`.
+fn shown(first: u64, count: u64, max: u32) -> (u32, u32) {
+    let first = (first.min(u64::from(max)) as u32).max(1);
+    let last = (u64::from(first) + count.max(1) - 1).min(u64::from(max)) as u32;
+    (first, last)
+}
+
+impl Named {
+    /// `(key, repetition)` of each repetition shown: `Field`, then
+    /// `Field(2)`… (public Claris documentation).
+    fn keys(&self) -> impl Iterator<Item = (String, u32)> + '_ {
+        (self.first..=self.last).map(|r| match r {
+            1 => (self.name.clone(), 1),
+            r => (format!("{}({r})", self.name), r),
+        })
+    }
 }
 
 struct Portal {
@@ -600,6 +634,10 @@ struct Portal {
     object: String,
     to: u32,
     fields: Vec<Named>,
+    /// Portal Setup's sort (empty: the relationship's order).
+    sort: Vec<fmp12::graph::SortKey>,
+    /// Portal Setup's filter calculation, when it is on.
+    filter: Option<Vec<u8>>,
 }
 
 /// A layout: its table occurrence, table, fields and portals.
@@ -636,14 +674,13 @@ fn shape(db: &Database, name: &str) -> R<Shape> {
         .ok_or(LAYOUT_MISSING)?;
     let home = (l.table_occurrence & 0xFFF) as u32;
     let table = db.table_of(home).ok_or(LAYOUT_MISSING)?.id;
-    // ponytail: repetitions past the first and merge fields are not shown.
+    // ponytail: merge fields are not shown.
     let named = |o: &fmp12::layouts::LayoutObject, qualify: bool| {
         let (to, f, rep) = o.field?;
         let to = (to & 0xFFF) as u32;
-        if rep > 1 {
-            return None;
-        }
-        let fname = db.table_of(to)?.field(f as u32)?.name.clone();
+        let field = db.table_of(to)?.field(f as u32)?;
+        let (first, last) = shown(rep, o.repetitions, engine::repetitions(field));
+        let fname = field.name.clone();
         let name = if qualify || to != home {
             format!("{}::{fname}", to_name(db, to))
         } else {
@@ -655,6 +692,8 @@ fn shape(db: &Database, name: &str) -> R<Shape> {
             field: f as u32,
             display: o.display,
             value_list: o.value_list,
+            first,
+            last,
         })
     };
     let portal_ids: Vec<u64> = l
@@ -695,6 +734,11 @@ fn shape(db: &Database, name: &str) -> R<Shape> {
             object: p.name.clone(),
             to,
             fields: pf,
+            sort: p.portal_sort.clone(),
+            filter: p
+                .portal_filter
+                .clone()
+                .filter(|_| p.portal_flags & fmp12::layouts::portal_flags::FILTER != 0),
         });
     }
     Ok(Shape {
@@ -741,6 +785,10 @@ fn field_ref(db: &Database, home: u32, name: &str) -> R<(u32, u32, u32)> {
         .table_of(to)
         .and_then(|t| t.field_by_name(fname))
         .ok_or(FIELD_MISSING)?;
+    // A repetition the field does not have (FileMaker Server's code to verify).
+    if rep > engine::repetitions(f) {
+        return Err(FIELD_MISSING);
+    }
     Ok((to, f.id, rep))
 }
 
@@ -943,19 +991,56 @@ fn record_id(db: &Database, table: u32, r: usize) -> (u32, u32) {
         .map_or((0, 0), |x| (x.id, x.modifications))
 }
 
+/// A portal's rows for record `r`: the related records (of table `pt`)
+/// through the portal's filter, in its sort, as FileMaker Pro shows them.
+fn portal_rows(db: &Database, portal: &Portal, pt: u32, home: u32, r: usize) -> Vec<usize> {
+    use engine::fmfind::sort::Order;
+    let mut v = db.related(home, r, portal.to);
+    if let Some(f) = &portal.filter {
+        v.retain(|&x| db.eval_tokens(f, pt, portal.to, Some(x)).truth());
+    }
+    if !portal.sort.is_empty() {
+        let keys: Vec<_> = portal
+            .sort
+            .iter()
+            .map(|k| {
+                let key = if k.to == portal.to {
+                    k.field
+                } else {
+                    engine::related_key(k.to, k.field)
+                };
+                let o = if k.descending {
+                    Order::Descending
+                } else {
+                    Order::Ascending
+                };
+                (key, o)
+            })
+            .collect();
+        engine::sort_from(db, portal.to, &mut v, &keys);
+    }
+    v
+}
+
 /// One record as `data` lists it, with the portals `p` asks for.
 fn record_json(cx: &Cx, db: &Database, sh: &Shape, r: usize, p: &Json) -> R<Json> {
     let mut fd = Map::new();
     for n in &sh.fields {
-        let v = if n.to == sh.home {
-            value_json(cx, db, sh.table, r, n.field, 1)
+        let at = if n.to == sh.home {
+            Some((sh.table, r))
         } else {
             match (db.table_of(n.to), db.related(sh.home, r, n.to).first()) {
-                (Some(t), Some(&x)) => value_json(cx, db, t.id, x, n.field, 1),
-                _ => Json::String(String::new()),
+                (Some(t), Some(&x)) => Some((t.id, x)),
+                _ => None,
             }
         };
-        fd.insert(n.name.clone(), v);
+        for (key, rep) in n.keys() {
+            let v = match at {
+                Some((t, x)) => value_json(cx, db, t, x, n.field, rep),
+                None => Json::String(String::new()),
+            };
+            fd.insert(key, v);
+        }
     }
     let wanted: Option<Vec<String>> = match json_param(p, "portal")? {
         Some(Json::Array(a)) => Some(a.iter().map(text).collect()),
@@ -973,7 +1058,7 @@ fn record_json(cx: &Cx, db: &Database, sh: &Shape, r: usize, p: &Json) -> R<Json
         };
         let offset = number(p, &format!("offset.{}", portal.name), 1)?.max(1);
         let limit = number(p, &format!("limit.{}", portal.name), 50)?;
-        let related = db.related(sh.home, r, portal.to);
+        let related = portal_rows(db, portal, pt, sh.home, r);
         let rows: Vec<Json> = related
             .iter()
             .skip(offset - 1)
@@ -981,7 +1066,9 @@ fn record_json(cx: &Cx, db: &Database, sh: &Shape, r: usize, p: &Json) -> R<Json
             .map(|&x| {
                 let mut row = Map::new();
                 for n in &portal.fields {
-                    row.insert(n.name.clone(), value_json(cx, db, pt, x, n.field, 1));
+                    for (key, rep) in n.keys() {
+                        row.insert(key, value_json(cx, db, pt, x, n.field, rep));
+                    }
                 }
                 let (id, m) = record_id(db, pt, x);
                 row.insert("recordId".into(), json!(id.to_string()));
@@ -1704,8 +1791,8 @@ fn field_meta(db: &Database, n: &Named) -> Json {
         "notEmpty": v.not_empty,
         "numeric": v.strict_numeric,
         "timeOfDay": v.strict_time,
-        "repetitionStart": 1,
-        "repetitionEnd": 1,
+        "repetitionStart": n.first,
+        "repetitionEnd": n.last,
     });
     if let Some(vl) = n
         .value_list
@@ -1714,6 +1801,77 @@ fn field_meta(db: &Database, n: &Named) -> Json {
         m["valueList"] = json!(vl.name);
     }
     m
+}
+
+/// A value list's entries, `(value, displayValue)`: for a list that also
+/// shows a second field, the second field's value when the list shows
+/// only that, else both, space-separated (the exact form FileMaker Server
+/// gives to verify); the value itself for other lists.
+fn value_list_entries(db: &Database, vl: &fmp12::valuelists::ValueList) -> Vec<(String, String)> {
+    let plain = || {
+        db.value_list_values(vl.id)
+            .into_iter()
+            .map(|v| (v.clone(), v))
+            .collect()
+    };
+    let fmp12::valuelists::Source::Field {
+        to,
+        field,
+        second: Some((_, second)),
+        second_only,
+        sort_by_second,
+        related_from: None,
+    } = &vl.source
+    else {
+        return plain();
+    };
+    let Some(t) = db.table_of(*to) else {
+        return plain();
+    };
+    let shown = |v: &str, s: String| {
+        if *second_only || s.is_empty() {
+            s
+        } else {
+            format!("{v} {s}")
+        }
+    };
+    if !*second_only && !*sort_by_second {
+        // One entry per first value: its second from the first record
+        // holding it, as BaseCraft's value lists read it.
+        let mut seconds: BTreeMap<String, String> = BTreeMap::new();
+        for r in 0..t.records.len() {
+            let v = db.value(t.id, r, *field).to_text();
+            if !v.is_empty() && !seconds.contains_key(&v) {
+                seconds.insert(v, db.value(t.id, r, *second).to_text());
+            }
+        }
+        return db
+            .value_list_values(vl.id)
+            .into_iter()
+            .map(|v| {
+                let d = seconds.get(&v).cloned().unwrap_or_default();
+                let d = shown(&v, d);
+                (v, d)
+            })
+            .collect();
+    }
+    // Sorted by the second field: one entry per second value, in its
+    // order, with the first value of the first record holding it.
+    // ponytail: grouped by text, not by typed value as the list's own sort.
+    let mut recs: Vec<usize> = (0..t.records.len()).collect();
+    engine::sort(db, t.id, &mut recs, &[(*second, engine::Order::Ascending)]);
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for r in recs {
+        let s = db.value(t.id, r, *second).to_text();
+        if s.is_empty() || !seen.insert(s.clone()) {
+            continue;
+        }
+        let v = db.value(t.id, r, *field).to_text();
+        let d = shown(&v, s);
+        out.push((v, d));
+    }
+    out
 }
 
 fn metadata(db: &Database, sh: &Shape) -> Json {
@@ -1746,11 +1904,9 @@ fn metadata(db: &Database, sh: &Shape) -> Json {
                 fmp12::valuelists::Source::Custom(_) => "customList",
                 _ => "byField",
             };
-            // ponytail: display values of two-field lists not given.
-            let values: Vec<Json> = db
-                .value_list_values(vl.id)
+            let values: Vec<Json> = value_list_entries(db, vl)
                 .into_iter()
-                .map(|v| json!({"value": v, "displayValue": v}))
+                .map(|(v, d)| json!({"value": v, "displayValue": d}))
                 .collect();
             json!({"name": vl.name, "type": kind, "values": values})
         })
@@ -2201,6 +2357,28 @@ mod tests {
         assert_eq!(q["offset"], "2");
         assert_eq!(q["script.param"], "a b");
         assert!(json_param(&q, "sort").is_ok_and(|s| s.is_some()));
+    }
+
+    #[test]
+    fn repetitions_shown() {
+        assert_eq!(shown(1, 0, 1), (1, 1));
+        assert_eq!(shown(1, 3, 3), (1, 3));
+        assert_eq!(shown(2, 5, 3), (2, 3));
+        assert_eq!(shown(0, 1, 3), (1, 1));
+        assert_eq!(shown(9, 1, 3), (3, 3));
+        let n = Named {
+            name: "Tags".into(),
+            to: 1,
+            field: 1,
+            display: 0,
+            value_list: None,
+            first: 2,
+            last: 3,
+        };
+        let keys: Vec<_> = n.keys().collect();
+        assert_eq!(keys, [("Tags(2)".into(), 2), ("Tags(3)".into(), 3)]);
+        let n = Named { first: 1, ..n };
+        assert_eq!(n.keys().next(), Some(("Tags".into(), 1)));
     }
 
     #[test]

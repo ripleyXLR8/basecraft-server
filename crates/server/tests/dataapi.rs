@@ -933,3 +933,229 @@ fn two_hop_creation_and_prohibitmode() {
     assert_eq!(code(&j), "0", "{j}");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// [`with_orders`] plus a repeating field Contacts::Tags (3 repetitions;
+/// BaseCraft's layout writer keeps only the first shown, the count of
+/// repetitions shown is covered by `dataapi::tests::repetitions_shown`)
+/// and Third, its third repetition, the portal sorted by Item descending and
+/// filtered on `Orders::Item <> "Ink"`, and two value lists of Orders
+/// (ContactId with Item: both fields, and the second field only) on the
+/// Born field and on the portal's Item field.
+fn with_layout_extras(file: fmp12::File) -> fmp12::File {
+    use fmp12::layouts::{Bounds, LayoutObject, portal_flags};
+    use fmp12::valuelists::Source;
+    let file = with_orders(file);
+    let mut ed = ok(Editor::open(&file));
+    let contacts = ed
+        .table_id("Contacts")
+        .unwrap_or_else(|| panic!("no table"));
+    let mut tags = FieldSpec::new("Tags", DataType::Text);
+    tags.storage.repetitions = 3;
+    let tags = ok(ed.add_field(contacts, &tags));
+    let mut third = FieldSpec::calculated("Third", DataType::Text, "GetRepetition ( Tags ; 3 )");
+    if let fmp12::schema_edit::FieldType::Calculated { stored, .. } = &mut third.field_type {
+        *stored = false;
+    }
+    let third = ok(ed.add_field(contacts, &third));
+    let orders = ed.table_id("Orders").unwrap_or_else(|| panic!("no Orders"));
+    let oto = ed
+        .occurrence_id("Orders")
+        .unwrap_or_else(|| panic!("no occurrence"));
+    let ocid = ed.field_id(orders, "ContactId").unwrap_or_default();
+    let item = ed.field_id(orders, "Item").unwrap_or_default();
+    let list = |second_only| Source::Field {
+        to: oto,
+        field: ocid,
+        second: Some((oto, item)),
+        second_only,
+        sort_by_second: false,
+        related_from: None,
+    };
+    let both = ok(ed.add_value_list("Both", &list(false)));
+    let second = ok(ed.add_value_list("Second", &list(true)));
+    let file = ok(fmp12::File::from_bytes(ok(ed.finish())));
+    let names = ok(fmp12::calc::FileNames::load(&file));
+    let filter = ok(fmp12::calc::compile("Orders::Item <> \"Ink\"", 0, &names)).tokens;
+    let mut ls = ok(fmp12::layouts::layouts(&file));
+    let l = ls
+        .iter_mut()
+        .find(|l| l.name == "Contacts")
+        .unwrap_or_else(|| panic!("no layout"));
+    for o in &mut l.objects {
+        if o.portal.is_some() {
+            o.portal_flags |= portal_flags::SORT | portal_flags::FILTER;
+            o.portal_sort = vec![fmp12::graph::SortKey {
+                to: oto,
+                field: item,
+                descending: true,
+            }];
+            o.portal_filter = Some(filter.clone());
+        } else if let Some((_, f, _)) = o.field {
+            if o.parent.is_some() && f == u64::from(item) {
+                o.value_list = Some(second);
+            } else if o.bounds.top == 60.0 {
+                o.value_list = Some(both);
+            }
+        }
+    }
+    let id = l.objects.iter().map(|o| o.id).max().unwrap_or(0) + 1;
+    l.objects.push(LayoutObject {
+        id,
+        kind: 1,
+        bounds: Bounds {
+            top: 140.0,
+            left: 10.0,
+            bottom: 160.0,
+            right: 200.0,
+        },
+        field: Some((l.table_occurrence, u64::from(tags), 1)),
+        repetitions: 3,
+        ..Default::default()
+    });
+    l.objects.push(LayoutObject {
+        id: id + 1,
+        kind: 1,
+        bounds: Bounds {
+            top: 170.0,
+            left: 10.0,
+            bottom: 190.0,
+            right: 200.0,
+        },
+        field: Some((l.table_occurrence, u64::from(third), 1)),
+        ..Default::default()
+    });
+    ok(fmp12::File::from_bytes(ok(fmp12::save::save_layouts(
+        &file, &ls,
+    ))))
+}
+
+/// API-01 leftovers: repetitions, portal sort and filter from the layout,
+/// two-field value lists, the session limit.
+#[test]
+fn repetitions_portal_setup_value_lists_session_limit() {
+    let (dir, host) = fixture_with("dataapi-extras", with_layout_extras);
+    let (addr, config) = serve(host, 1 << 20);
+    let h = Http { addr };
+    let login = || {
+        h.json(
+            "POST",
+            &format!("{DB}/sessions"),
+            BASIC_API,
+            Some(json!({})),
+        )
+    };
+    let (_, j) = login();
+    let auth = format!(
+        "Bearer {}",
+        j["response"]["token"].as_str().unwrap_or_default()
+    );
+    let rec = format!("{DB}/layouts/Contacts/records/1");
+
+    // Repetitions: written and read as `Field(n)`.
+    let (_, j) = h.json(
+        "PATCH",
+        &rec,
+        &auth,
+        Some(json!({"fieldData": {"Tags": "a", "Tags(3)": "c"}})),
+    );
+    assert_eq!(code(&j), "0", "{j}");
+    let (_, j) = h.json(
+        "PATCH",
+        &rec,
+        &auth,
+        Some(json!({"fieldData": {"Tags(4)": "x"}})),
+    );
+    assert_eq!(code(&j), "102", "{j}");
+    let (_, j) = h.json("GET", &rec, &auth, None);
+    let fd = &j["response"]["data"][0]["fieldData"];
+    assert_eq!(
+        (&fd["Tags"], &fd["Tags(2)"], &fd["Third"]),
+        (&json!("a"), &json!(null), &json!("c")),
+        "{j}"
+    );
+    // The portal: Ink filtered out, the rest by Item descending.
+    let rows = &j["response"]["data"][0]["portalData"]["OrderRows"];
+    let items: Vec<&str> = rows
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|r| r["Orders::Item"].as_str())
+                .collect()
+        })
+        .unwrap_or_default();
+    assert_eq!(items, ["Pen"], "{j}");
+    let (_, j) = h.json(
+        "PATCH",
+        &rec,
+        &auth,
+        Some(json!({"portalData": {"OrderRows": [{"Orders::Item": "Quill"}, {"Orders::Item": "Brush"}]}})),
+    );
+    assert_eq!(code(&j), "0", "{j}");
+    let (_, j) = h.json("GET", &rec, &auth, None);
+    let rows = &j["response"]["data"][0]["portalData"]["OrderRows"];
+    let items: Vec<&str> = rows
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|r| r["Orders::Item"].as_str())
+                .collect()
+        })
+        .unwrap_or_default();
+    assert_eq!(items, ["Quill", "Pen", "Brush"], "{j}");
+    assert_eq!(
+        j["response"]["data"][0]["portalDataInfo"][0]["foundCount"],
+        3
+    );
+
+    // Metadata: repetitions shown, value lists with their display values.
+    let (_, j) = h.json("GET", &format!("{DB}/layouts/Contacts"), &auth, None);
+    let meta = j["response"]["fieldMetaData"]
+        .as_array()
+        .and_then(|a| a.iter().find(|f| f["name"] == "Tags"))
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(
+        (
+            &meta["repetitionStart"],
+            &meta["repetitionEnd"],
+            &meta["maxRepeat"]
+        ),
+        (&json!(1), &json!(1), &json!(3)),
+        "{j}"
+    );
+    let list = |name: &str| {
+        j["response"]["valueLists"]
+            .as_array()
+            .and_then(|a| a.iter().find(|l| l["name"] == name))
+            .map(|l| l["values"].clone())
+            .unwrap_or_default()
+    };
+    assert_eq!(
+        list("Both"),
+        json!([{"value": "1", "displayValue": "1 Pen"},
+               {"value": "2", "displayValue": "2 Cup"}]),
+        "{j}"
+    );
+    assert_eq!(
+        list("Second"),
+        json!([{"value": "1", "displayValue": "Brush"},
+               {"value": "2", "displayValue": "Cup"},
+               {"value": "1", "displayValue": "Ink"},
+               {"value": "1", "displayValue": "Pen"},
+               {"value": "1", "displayValue": "Quill"}]),
+        "{j}"
+    );
+
+    // Session limit: past it, 956; a logout frees a place.
+    ok(config.change_settings("dataAPI", &json!({"maxSessions": 2})));
+    let (_, j) = login();
+    assert_eq!(code(&j), "0", "{j}");
+    let (s, j) = login();
+    assert_eq!((s, code(&j)), (500, "956"), "{j}");
+    let token = auth.trim_start_matches("Bearer ");
+    let (_, j) = h.json("DELETE", &format!("{DB}/sessions/{token}"), "", None);
+    assert_eq!(code(&j), "0", "{j}");
+    let (_, j) = login();
+    assert_eq!(code(&j), "0", "{j}");
+    let _ = std::fs::remove_dir_all(dir);
+}
