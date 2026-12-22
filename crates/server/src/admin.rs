@@ -201,12 +201,15 @@ impl Admins {
     }
 }
 
-fn write_atomic(path: &Path, j: &Json) -> Result<(), String> {
+/// Writes `j` to `path` through a temporary file; returns the text
+/// written.
+fn write_atomic(path: &Path, j: &Json) -> Result<String, String> {
     let text = serde_json::to_string_pretty(j).map_err(|e| e.to_string())? + "\n";
     let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, text)
+    std::fs::write(&tmp, &text)
         .and_then(|()| std::fs::rename(&tmp, path))
-        .map_err(|e| format!("{}: {e}", path.display()))
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(text)
 }
 
 impl Account {
@@ -248,7 +251,7 @@ impl Account {
             .unwrap_or_else(|| json!({}));
         j["user"] = json!(user);
         j["password"] = json!(hash_password(password, rounds)?);
-        write_atomic(path, &j)
+        write_atomic(path, &j).map(drop)
     }
 
     fn admins(&self) -> Admins {
@@ -297,13 +300,15 @@ impl Account {
         verify(&r.hash, password).then_some(Who::Role(r.id))
     }
 
-    /// Applies `edit` and writes the file; nothing changes if it fails.
+    /// Applies `edit` to the file as it stands now (a change made beside
+    /// the running server, such as `fmsadmin resetpw`, is kept) and
+    /// writes it; nothing changes if it fails.
     fn edit(&self, edit: impl FnOnce(&mut Admins) -> Result<(), String>) -> Result<(), String> {
+        self.refresh();
         let mut g = guard(&self.admins);
         let mut a = g.1.clone();
         edit(&mut a)?;
-        write_atomic(&self.path, &a.to_json())?;
-        g.1 = a;
+        *g = (write_atomic(&self.path, &a.to_json())?, a);
         Ok(())
     }
 
@@ -2178,6 +2183,26 @@ mod tests {
             "runOSScriptsAsUser": {"osScriptAccount": "a", "osScriptPassword": "b"}}});
         assert!(apply(&mut s, &b).is_err());
         assert!(apply(&mut Map::new(), &json!({"onceType": {}})).is_err());
+    }
+
+    /// An edit made through a running account (a role change) starts
+    /// from the file as it is now, so it keeps a root password written
+    /// beside the server (`fmsadmin resetpw`).
+    #[test]
+    fn edit_keeps_a_reset_made_beside_the_server() {
+        let path = std::env::temp_dir().join(format!("bcs-edit-{}.json", std::process::id()));
+        let ok = |r: Result<(), String>| r.unwrap_or_else(|e| panic!("{e}"));
+        ok(Account::save(&path, "admin", "first secret", 1000));
+        let running = Account::load(&path).unwrap_or_else(|e| panic!("{e}"));
+        ok(Account::save(&path, "admin", "second secret", 1000));
+        ok(running.edit(|a| {
+            a.roles.clear();
+            Ok(())
+        }));
+        let fresh = Account::load(&path).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(fresh.check("admin", "second secret"), Some(Who::Root));
+        assert_eq!(running.check("admin", "second secret"), Some(Who::Root));
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

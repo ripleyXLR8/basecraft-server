@@ -300,6 +300,18 @@ pub fn resetpw(o: &Opts, out: &mut String) -> Result<(), String> {
     }
     let old = crate::admin::Account::load(path)?;
     let user = o.user.clone().unwrap_or_else(|| old.user());
+    if user.is_empty() {
+        return Err("the user name cannot be empty".into());
+    }
+    // As for the Admin API's root administrator change: a role's name
+    // would make the login ambiguous.
+    if old
+        .roles()
+        .iter()
+        .any(|r| r.name.eq_ignore_ascii_case(&user))
+    {
+        return Err(format!("{user} is the name of an administrator role"));
+    }
     crate::admin::Account::save(path, &user, password, old.rounds())?;
     out.push_str(&format!(
         "Admin Console password reset for {user}
@@ -836,6 +848,18 @@ mod tests {
         o.user = Some("root".into());
         ok(resetpw(&o, &mut out));
         assert_eq!(running.check("root", "second secret"), Some(Who::Root));
+        // An empty name and a role's name are refused; the file stays.
+        let t = std::fs::read_to_string(&path).unwrap_or_default();
+        let mut j: Json = serde_json::from_str(&t).unwrap_or_default();
+        let hash = crate::admin::hash_password("role secret", 1000).unwrap_or_default();
+        j["roles"] = json!([{"id": 1, "name": "Ops", "password": hash}]);
+        let t = j.to_string();
+        ok(std::fs::write(&path, &t).map_err(|e| e.to_string()));
+        o.user = Some(String::new());
+        assert!(resetpw(&o, &mut out).is_err(), "empty user");
+        o.user = Some("ops".into());
+        assert!(resetpw(&o, &mut out).is_err(), "a role's name");
+        assert_eq!(std::fs::read_to_string(&path).unwrap_or_default(), t);
         let _ = std::fs::remove_file(&path);
     }
 }
