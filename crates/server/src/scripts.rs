@@ -593,6 +593,11 @@ fn reread(
                     values,
                     modifications,
                     calc_basis: Some(engine::FROM_FILE),
+                    // ponytail: style runs are dropped on this partial
+                    // re-read (fmp12 reads them for whole tables only);
+                    // the next full load brings them back.
+                    styles: Default::default(),
+                    calc_styles: Default::default(),
                 };
                 match at {
                     Some(i) => tb.records[i] = new,
