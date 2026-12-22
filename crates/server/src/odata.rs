@@ -7,6 +7,7 @@
 //! properties the relationships between them.
 
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::time::Instant;
 
 use calc::Value;
@@ -417,6 +418,62 @@ fn enum_members(vl: &fmp12::valuelists::ValueList) -> Vec<&str> {
     }
 }
 
+/// A CSDL `SimpleIdentifier`: a letter or `_`, then letters, digits or
+/// `_`, 128 characters at most. Stricter than the standard for a few
+/// Unicode digit and mark classes, which only drops a declaration.
+fn simple_identifier(s: &str) -> bool {
+    let mut c = s.chars();
+    c.next().is_some_and(|f| f.is_alphabetic() || f == '_')
+        && c.all(|x| x.is_alphabetic() || x.is_ascii_digit() || x == '_')
+        && s.chars().count() <= 128
+}
+
+/// The value lists (name, members) and scripts (id, name) that
+/// `$metadata` may declare without breaking the document: a name must be
+/// a `SimpleIdentifier` not yet taken (by an entity type, the container
+/// or an earlier declaration), a member likewise within its list. Others
+/// are left out ("Extra Large", "1", a second script of the same name).
+fn declarations<'a>(
+    mut taken: HashSet<String>,
+    lists: Vec<(&'a str, Vec<&'a str>)>,
+    scripts: &'a [(u32, String)],
+) -> Declared<'a> {
+    let mut free = |n: &str| simple_identifier(n) && taken.insert(n.to_string());
+    let enums = lists
+        .into_iter()
+        .filter(|(n, _)| free(n))
+        .map(|(n, members)| {
+            let mut seen = HashSet::new();
+            let members = members
+                .into_iter()
+                .filter(|m| simple_identifier(m) && seen.insert(*m))
+                .collect();
+            (n, members)
+        })
+        .collect();
+    let actions = scripts
+        .iter()
+        .filter(|(_, n)| free(n))
+        .map(|(id, n)| (*id, n.as_str()))
+        .collect();
+    (enums, actions)
+}
+
+/// Value lists with their members, and scripts.
+type Declared<'a> = (Vec<(&'a str, Vec<&'a str>)>, Vec<(u32, &'a str)>);
+
+/// [`declarations`] of a hosted file.
+fn declared<'a>(db: &'a Database, scripts: &'a [(u32, String)], ns: &str) -> Declared<'a> {
+    let mut taken: HashSet<String> = sets(db).into_iter().map(|s| s.name).collect();
+    taken.insert(container_name(db, ns));
+    let lists = db
+        .value_lists
+        .iter()
+        .map(|vl| (vl.name.as_str(), enum_members(vl)))
+        .collect();
+    declarations(taken, lists, scripts)
+}
+
 /// The FileMaker annotations of an entity type: its table id and the
 /// names of the record id and modification count properties.
 fn table_annotations(table: u32) -> [(&'static str, Json); 3] {
@@ -497,14 +554,15 @@ fn metadata(db: &Database, scripts: &[(u32, String)], ns_raw: &str) -> Reply {
         }
         container.push_str("</EntitySet>");
     }
-    for vl in &db.value_lists {
-        types.push_str(&format!("<EnumType Name=\"{}\">", xml(&vl.name)));
-        for (i, m) in enum_members(vl).iter().enumerate() {
+    let (enums, actions) = declared(db, scripts, ns_raw);
+    for (name, members) in enums {
+        types.push_str(&format!("<EnumType Name=\"{}\">", xml(name)));
+        for (i, m) in members.iter().enumerate() {
             types.push_str(&format!("<Member Name=\"{}\" Value=\"{i}\"/>", xml(m)));
         }
         types.push_str("</EnumType>");
     }
-    for (id, name) in scripts {
+    for (id, name) in actions {
         types.push_str(&format!(
             "<Action Name=\"{}\"><Parameter Name=\"scriptParameterValue\" Type=\"Edm.String\"/>{}</Action>",
             xml(name),
@@ -568,20 +626,19 @@ fn metadata_json(db: &Database, scripts: &[(u32, String)], ns: &str) -> Json {
     }
     let cname = container_name(db, ns);
     schema.insert(cname.clone(), Json::Object(container));
-    // Value lists and scripts after the entity types and the container,
-    // which keep their names when one is named alike.
-    for vl in &db.value_lists {
+    let (enums, actions) = declared(db, scripts, ns);
+    for (name, members) in enums {
         let mut e = json!({"$Kind": "EnumType"});
-        for (i, m) in enum_members(vl).iter().enumerate() {
+        for (i, m) in members.iter().enumerate() {
             e[*m] = json!(i);
         }
-        schema.entry(vl.name.clone()).or_insert(e);
+        schema.insert(name.into(), e);
     }
-    for (id, name) in scripts {
+    for (id, name) in actions {
         let a = json!([{"$Kind": "Action",
             "$Parameter": [{"$Name": "scriptParameterValue", "$Type": "Edm.String"}],
             format!("@{FM}ScriptID"): format!("FMSID:{id}")}]);
-        schema.entry(name.clone()).or_insert(a);
+        schema.insert(name.into(), a);
     }
     json!({"$Version": "4.01", "$EntityContainer": q(&cname),
         "$Reference": {"https://oasis-tcs.github.io/odata-vocabularies/vocabularies/Org.OData.Core.V1.json":
@@ -2818,6 +2875,39 @@ fn batch(cfg: &Config, req: &Req, path: &str) -> Reply {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn declarations_keep_csdl_valid() {
+        assert!(simple_identifier("Sizes") && simple_identifier("_x9") && simple_identifier("Été"));
+        for bad in [
+            "",
+            "Extra Large",
+            "1",
+            "$Kind",
+            "@a",
+            "a-b",
+            &"a".repeat(129),
+        ] {
+            assert!(!simple_identifier(bad), "{bad}");
+        }
+        let taken = HashSet::from(["Orders".to_string(), "Test".to_string()]);
+        let lists = vec![
+            ("Shirt", vec!["S", "Extra Large", "1", "S", "$Kind", "XL"]),
+            ("Orders", vec!["A"]),
+            ("Bad name", vec!["A"]),
+            ("Shirt", vec!["B"]),
+        ];
+        let scripts = [
+            (1, "Run Me".to_string()),
+            (2, "Echo".to_string()),
+            (3, "Echo".to_string()),
+            (4, "Shirt".to_string()),
+            (5, "Test".to_string()),
+        ];
+        let (enums, actions) = declarations(taken, lists, &scripts);
+        assert_eq!(enums, [("Shirt", vec!["S", "XL"])]);
+        assert_eq!(actions, [(2, "Echo")]);
+    }
 
     fn names(n: &str) -> R<u32> {
         match n {

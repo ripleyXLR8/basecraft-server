@@ -24,7 +24,8 @@ fn ok<T, E: std::fmt::Debug>(r: Result<T, E>) -> T {
 /// The common file plus Age (number) and Born (date) in Contacts; table
 /// Orders (Code: unique, not empty; ContactId; Item; Size, validated by
 /// value list Sizes: S, M, L) related by
-/// Contacts::Id = Orders::ContactId, three orders; script Echo; account
+/// Contacts::Id = Orders::ContactId, three orders; value list Shirt
+/// ("Extra Large", "1", XL); scripts Echo and "Run Me"; account
 /// `od` / test123 (full access, `fmodata`), `api` (full access, `fmrest`
 /// only).
 fn fixture(tag: &str) -> Arc<Host> {
@@ -44,6 +45,10 @@ fn fixture(tag: &str) -> Arc<Host> {
     let sizes = ok(ed.add_value_list(
         "Sizes",
         &fmp12::valuelists::Source::Custom("S\rM\rL".into()),
+    ));
+    ok(ed.add_value_list(
+        "Shirt",
+        &fmp12::valuelists::Source::Custom("Extra Large\r1\rXL".into()),
     ));
     let mut size = FieldSpec::new("Size", DataType::Text);
     size.validation.value_list = Some(sizes);
@@ -100,6 +105,12 @@ fn fixture(tag: &str) -> Arc<Host> {
         name: "Echo".into(),
         options: 8,
         steps: vec![exit],
+    });
+    list.push(Script {
+        id: list.iter().map(|s| s.id).max().unwrap_or(0) + 1,
+        name: "Run Me".into(),
+        options: 8,
+        steps: Vec::new(),
     });
     let file = ok(fmp12::File::from_bytes(ok(
         fmp12::scripts_save::save_scripts(&file, &list),
@@ -825,7 +836,15 @@ fn odata_filter_search_etags() {
             .starts_with("FMSID:"),
         "{j}"
     );
+    // Names CSDL does not allow are left out, not written as they are.
+    assert_eq!(j["Test"]["Shirt"], json!({"$Kind": "EnumType", "XL": 0}));
+    assert!(j["Test"].get("Run Me").is_none(), "{j}");
+    assert!(
+        !xml.contains("Extra Large") && !xml.contains("Run Me"),
+        "{xml}"
+    );
     for part in [
+        "<EnumType Name=\"Shirt\"><Member Name=\"XL\" Value=\"0\"/></EnumType>",
         "<EnumType Name=\"Sizes\"><Member Name=\"S\" Value=\"0\"/>",
         "<Action Name=\"Echo\">",
         "Term=\"com.filemaker.odata.ScriptID\" String=\"FMSID:",
