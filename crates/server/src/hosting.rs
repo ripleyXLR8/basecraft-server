@@ -254,6 +254,9 @@ pub struct Host {
     /// `security.requireSecureDB` (ADM-01): only files whose full access
     /// accounts all have a password are opened.
     pub require_password: std::sync::atomic::AtomicBool,
+    /// `security.denyGuestAndAutoLogin` (SEC-01): [Guest] cannot sign in
+    /// and files set to log in automatically are not opened.
+    pub deny_guest: std::sync::atomic::AtomicBool,
 }
 
 /// The files open when the server last ran
@@ -346,27 +349,34 @@ impl Host {
     }
 
     /// False when `security.requireSecureDB` is on and `f` has a full
-    /// access account without a password (logged).
+    /// access account without a password, or when
+    /// `security.denyGuestAndAutoLogin` is on and `f` logs in by itself
+    /// (File Options › "Log in using"); logged.
     pub fn admits(&self, f: &Hosted) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
-        if !self.require_password.load(Relaxed) {
+        let (secure, deny) = (
+            self.require_password.load(Relaxed),
+            self.deny_guest.load(Relaxed),
+        );
+        if !secure && !deny {
             return true;
         }
-        let ok = f
-            .store
-            .lock()
-            .is_ok_and(|st| password_protected(&st.security));
-        if !ok {
-            crate::logs::event(
-                crate::logs::WARNING,
-                0,
-                &format!(
-                    "Database \"{}\" not opened: a full access account has no password (password-protected databases only).",
-                    f.name
-                ),
-            );
-        }
-        ok
+        let Ok(st) = f.store.lock() else {
+            return false;
+        };
+        let why = if secure && !password_protected(&st.security) {
+            "a full access account has no password (password-protected databases only)"
+        } else if deny && st.security.auto_login.is_some() {
+            "it logs in automatically (guest and automatic login denied)"
+        } else {
+            return true;
+        };
+        crate::logs::event(
+            crate::logs::WARNING,
+            0,
+            &format!("Database \"{}\" not opened: {why}.", f.name),
+        );
+        false
     }
 
     /// Opens `f` (an administrator's open, HOST-01); a file

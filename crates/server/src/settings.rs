@@ -53,6 +53,7 @@ const SPEC: &[(&str, &str, Kind)] = &[
     ("general", "autostartWPE", Kind::Bool),
     ("general", "autostartAIServer", Kind::Bool),
     ("security", "requireSecureDB", Kind::Bool),
+    ("security", "denyGuestAndAutoLogin", Kind::Bool),
     ("security", "allowIP", Kind::List),
     ("security", "denyIP", Kind::List),
     ("security", "idleMinutes", Kind::Int(0, 100_000)),
@@ -95,7 +96,7 @@ fn defaults() -> Json {
             "autostartAIServer": false,
         },
         "security": {
-            "requireSecureDB": false, "allowIP": [], "denyIP": [], "idleMinutes": 0,
+            "requireSecureDB": false, "denyGuestAndAutoLogin": false, "allowIP": [], "denyIP": [], "idleMinutes": 0,
             "listAllFiles": false, "lockout": 5, "lockoutMinutes": crate::lockout::MINUTES,
         },
         "dataAPI": {"enabled": true},

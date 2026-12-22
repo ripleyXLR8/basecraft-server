@@ -122,6 +122,16 @@ A FileMaker Pro client counts from its first successful LOGIN until its session 
 - The password never goes to the log. The key file holds passwords in clear: keep it outside the database folder, readable by the server's account only (on Unix basecraft-server writes it with mode 600).
 - FileMaker Pro clients log in with the file's own accounts, as for any file. Checked with FileMaker Pro 26 on a file encrypted by `basecraft-server tool --enableEncryption` and hosted with `--ear-keys`: login, edit and commit; after the file was closed and opened again from the server console (password from the key file) the edit was there; the saved file, copied and opened in FileMaker Pro 26 itself, asked for the encryption password and showed the same edit. The saved file holds no edited text in clear.
 
+### 2.9 Guest and automatic login denied
+
+The public Claris documentation describes a server preference, `DenyGuestAndAutoLogin`, that keeps out clients who would get in without typing an account: the [Guest] account and files set to log in automatically (File Options › "Log in using"). basecraft-server keeps it as `security.denyGuestAndAutoLogin` in the settings file ([settings.md](settings.md)), also set through `PATCH /server/config/security` ([admin-api.md](admin-api.md)). Off by default. When on:
+
+- "Sign in as Guest" is refused as for an inactive guest (210), at LOGIN and in the file list, even when the file's guest is active. Applies at once.
+- A file whose "Log in using" is on is not opened (at start, by the Admin API, `fmsadmin` or the console); it stays closed with a warning in `Event.log`, as for `requireSecureDB`. Applies to the next open: a file already open stays open.
+- The Data API's database names need credentials when "Filter databases" is on: without them the list is empty.
+
+Not checked with FileMaker Pro 26 (the alert FileMaker Pro shows is not known).
+
 ## 3. Server certificate (SEC-02)
 
 | Option | Effect |
@@ -150,6 +160,6 @@ basecraft-server certificate import --certs DIR --cert issued.pem [--chain inter
 ## 4. Not done
 
 - FileMaker Server's own message to a client disconnected for idleness (§2.6).
-- `DenyGuestAndAutoLogin`, Admin Console address restrictions (no Admin Console yet).
+- Admin Console address restrictions (no Admin Console yet).
 - The other doors (`fmodata`, `fmxml`, `fmwebdirect`): not served.
 - Giving an encryption password from the server console: `open` there works only for a file whose password is in the key file (the Admin API takes one).

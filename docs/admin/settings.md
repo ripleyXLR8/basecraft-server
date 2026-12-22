@@ -36,7 +36,7 @@ One JSON file, named with `--config FILE`, read at start. Every key is optional;
     "useSchedules": true, "autostartDBS": true, "autostartWPE": false, "autostartAIServer": false
   },
   "security": {
-    "requireSecureDB": false, "allowIP": [], "denyIP": [], "idleMinutes": 0, "listAllFiles": false,
+    "requireSecureDB": false, "denyGuestAndAutoLogin": false, "allowIP": [], "denyIP": [], "idleMinutes": 0, "listAllFiles": false,
     "lockout": 5, "lockoutMinutes": 5
   },
   "dataAPI": { "enabled": true },
@@ -64,6 +64,7 @@ One JSON file, named with `--config FILE`, read at start. Every key is optional;
 | `security.idleMinutes`, `listAllFiles` | `--idle-minutes`, `--list-all-files` | [security.md](security.md) |
 | `security.lockout`, `lockoutMinutes` | `--lockout`, `--lockout-minutes` | [security.md](security.md) §2.7 |
 | `security.requireSecureDB` | — | "password-protected databases only": a file is opened (at start, by the Admin API, `fmsadmin` or the console) only if every active account with full access needs a password: not the guest, not a FileMaker account with an empty password (accounts of an identity provider count as protected). Another file stays closed, with a warning in `Event.log`; a change applies to the next open |
+| `security.denyGuestAndAutoLogin` | — | guest and automatic login denied ([security.md](security.md) §2.9): [Guest] cannot sign in, a file set to log in automatically is not opened; applies at once to sign-ins, to the next open for files |
 | `dataAPI.enabled` | — | the Data API switch of `PATCH /fmdapi/config`; a change applies at once |
 | `email.*` | — | e-mail notifications of schedules ([backups.md](backups.md) §3.6): `smtpServer` (none: no e-mail), `smtpPort` (25 becomes 465 with `smtpSecurity` `ssl`, 587 with `tls`), `smtpSecurity` `none`/`ssl`/`tls`, `smtpAuth` `none`/`plain`/`login`, `smtpUser`, `smtpPassword` (never logged), `from`, `replyTo`, `to` (addresses separated by commas), `notifications` (failed schedules also mail `to`); read at start |
 | `logging.*` | — | log size limit, statistics interval, `Stats.log`, `TopCallStats.log` and `ClientStats.log` switches ([logs.md](logs.md)) |

@@ -457,6 +457,7 @@ fn main() -> ExitCode {
     }
     host.set_max_psos(st.int("general", "maxPSOS") as usize);
     host.require_password = st.flag("security", "requireSecureDB").into();
+    host.deny_guest = st.flag("security", "denyGuestAndAutoLogin").into();
     // `onlyOpenLastOpenedDatabases`: the files open when the server last
     // ran are kept beside the settings file.
     let open_list = config_file.as_ref().map(|f| f.with_extension("open.json"));

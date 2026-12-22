@@ -444,6 +444,12 @@ pub(crate) fn login_with(
 
 fn databases(cfg: &Config, req: &Req) -> Reply {
     let creds = basic(req);
+    // With guest and automatic login denied, filtered names need
+    // credentials (SEC-01).
+    let deny = cfg
+        .host
+        .deny_guest
+        .load(std::sync::atomic::Ordering::Relaxed);
     let names: Vec<Json> = cfg
         .host
         .files
@@ -452,9 +458,10 @@ fn databases(cfg: &Config, req: &Req) -> Reply {
         .filter(|f| {
             // "Filter databases" off (SEC-01): every file.
             cfg.host.list_all_files
-                || creds
-                    .as_ref()
-                    .is_none_or(|(a, p)| check_login(cfg, &f.name, a, p).is_ok())
+                || match &creds {
+                    Some((a, p)) => check_login(cfg, &f.name, a, p).is_ok(),
+                    None => !deny,
+                }
         })
         .map(|f| json!({"name": stem(&f.name)}))
         .collect();

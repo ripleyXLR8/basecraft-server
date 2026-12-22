@@ -213,13 +213,18 @@ fn has_fmapp(st: &store::Store, s: &fmp12::security::Session) -> bool {
 /// guest account's stored name (live session on basecraft-server).
 const GUEST: &str = "[\u{e002}]";
 
-/// A login by name and password, or as [Guest] (its own active flag).
+/// A login by name and password, or as [Guest] (its own active flag;
+/// refused as inactive under `security.denyGuestAndAutoLogin`).
 fn sign_in(
+    host: &Host,
     sec: &fmp12::security::Security,
     account: &str,
     password: &str,
 ) -> Result<fmp12::security::Session, LoginError> {
     if account == GUEST {
+        if host.deny_guest.load(Ordering::Relaxed) {
+            return Err(LoginError::Inactive);
+        }
         sec.login_guest()
     } else {
         sec.login(account, password)
@@ -344,7 +349,7 @@ fn file_list(host: &Host, s: &Session, server: &str, p: &mut Pop) -> Vec<u8> {
             locked = true;
             continue;
         }
-        match sign_in(&st.security, &account, &password) {
+        match sign_in(host, &st.security, &account, &password) {
             Ok(sess) => {
                 host.lockout.succeeded(&lk);
                 if has_fmapp(&st, &sess) {
@@ -497,7 +502,7 @@ fn login(host: &Host, f: &Hosted, s: &mut Session, p: &mut Pop) -> Option<Vec<u8
         return refuse(lockout::LOCKED);
     }
     let result =
-        sign_in(&st.security, &account, &password).map(|sess| (has_fmapp(&st, &sess), sess));
+        sign_in(host, &st.security, &account, &password).map(|sess| (has_fmapp(&st, &sess), sess));
     drop(st);
     match &result {
         Err(LoginError::Invalid) => {
@@ -1499,8 +1504,15 @@ mod tests {
             .text("fmapp")
             .u16(0)
             .u16(8);
-        let r = t.run(&mut Session::new(SALT), 0x4D, &st.done());
+        let list = st.done();
+        let r = t.run(&mut Session::new(SALT), 0x4D, &list);
         assert_eq!(r[r.len() - 2..], [0, 0]);
+        // `denyGuestAndAutoLogin`: the same active guest is refused as
+        // inactive, at LOGIN and in the file list.
+        t.host.deny_guest.store(true, Ordering::Relaxed);
+        assert_eq!(try_login(GUEST, ""), hex("0009 00 00d2"));
+        let r = t.run(&mut Session::new(SALT), 0x4D, &list);
+        assert_ne!(r[r.len() - 2..], [0, 0]);
     }
 
     /// SEC-01: "Filter databases" off lists every file without credentials.
