@@ -112,7 +112,7 @@ impl Session {
     /// are dropped; logins and subscriptions stay for a reconnection.
     pub fn park(&mut self, host: &Host) {
         for f in &host.files {
-            if let Ok(mut s) = f.store.lock() {
+            if let Ok(mut s) = f.lock_store() {
                 s.locks.retain(|_, (o, _)| *o != self.owner);
             }
         }
@@ -250,7 +250,7 @@ pub fn perform(host: &Arc<Host>, s: &mut Session, server: &str, peer: &str, cmd:
         (0x52, _) => Some(timestamp()),
         // Not seen in a capture: the layouts are guesses (logged).
         (0x53, Some(f)) => {
-            let size = f.store.lock().map_or(0, |st| st.file_size());
+            let size = f.lock_store().map_or(0, |st| st.file_size());
             Some(Push::default().u64(size).u16(0).done())
         }
         (0x54, _) => Some(Push::default().u32(0).u16(0).done()),
@@ -326,7 +326,7 @@ fn file_list(host: &Host, s: &Session, server: &str, p: &mut Pop) -> Vec<u8> {
     // "Filter databases" off: every file, credentials or not.
     if host.list_all_files {
         for f in host.files.iter().filter(|f| f.state() != FileState::Closed) {
-            let Ok(st) = f.store.lock() else { continue };
+            let Ok(st) = f.lock_store() else { continue };
             listed.push((f, st.value(&[vec![2]], 24)));
         }
         return file_list_reply(server, &listed);
@@ -337,7 +337,7 @@ fn file_list(host: &Host, s: &Session, server: &str, p: &mut Pop) -> Vec<u8> {
     let mut bad_password = false;
     let mut locked = false;
     for f in host.files.iter().filter(|f| f.state() != FileState::Closed) {
-        let Ok(st) = f.store.lock() else { continue };
+        let Ok(st) = f.lock_store() else { continue };
         // The same lock-out as LOGIN (NET-04): the file list is a door too.
         let lk = Lockout::key(&f.name, &account);
         if host.lockout.locked(&lk) {
@@ -464,7 +464,7 @@ fn login(host: &Host, f: &Hosted, s: &mut Session, p: &mut Pop) -> Option<Vec<u8
         );
         return refuse(err::HOST_FULL);
     }
-    let st = f.store.lock().ok()?;
+    let st = f.lock_store().ok()?;
     let key = auth::login_key(f.open_value, st.file_value, &s.salt);
     let creds = (|| {
         p.u32()?;
@@ -570,7 +570,7 @@ fn download(f: &Hosted, s: &Session, h: &Header, p: &mut Pop) -> Option<Vec<u8>>
     // after a lost connection), `[23].[1].[1]`.
     let public = key.first() == Some(&vec![2]) || key == [vec![23], vec![1], vec![1]];
     let found = if s.logged_in(h.file) || public {
-        f.store.lock().ok()?.download(&key)
+        f.lock_store().ok()?.download(&key)
     } else {
         Found::Missing
     };
@@ -650,7 +650,7 @@ fn download_list(f: &Hosted, p: &mut Pop) -> Option<Vec<u8>> {
     let base = p.key()?;
     p.u8()?;
     let list = p.block()?;
-    let st = f.store.lock().ok()?;
+    let st = f.lock_store().ok()?;
     let b = if kind == 1 {
         let keys = store::parse_stream(&[], list).ok()?;
         crate::containers::select(&st.entries, &base, &keys)
@@ -677,7 +677,7 @@ fn upload_binary(f: &Hosted, p: &mut Pop) -> Option<Vec<u8>> {
     let table = p.key()?.into_iter().next()?;
     p.u8()?;
     let item = store::parse_stream(&[], p.block()?).ok()?;
-    let mut st = f.store.lock().ok()?;
+    let mut st = f.lock_store().ok()?;
     match st.upload_binary(&table, field, &folder, &item) {
         Ok((id, again)) => {
             let note = if again { " (stored already)" } else { "" };
@@ -702,7 +702,7 @@ fn upload_binary(f: &Hosted, p: &mut Pop) -> Option<Vec<u8>> {
 fn adjust_refcount(f: &Hosted, p: &mut Pop) -> Option<Vec<u8>> {
     let delta = p.u32()? as i32;
     let key = p.key()?;
-    let n = f.store.lock().ok()?.adjust_refcount(&key, delta);
+    let n = f.lock_store().ok()?.adjust_refcount(&key, delta);
     eprintln!("  use count of {} {delta:+} -> {n:?}", show(&key));
     Some(Push::default().u32(n.unwrap_or(0)).done())
 }
@@ -712,7 +712,7 @@ fn verify_container(f: &Hosted, p: &mut Pop) -> Option<Vec<u8>> {
     p.u8()?;
     let id = p.key()?.into_iter().next()?;
     let table = p.key()?.into_iter().next()?;
-    Some(code(f.store.lock().ok()?.container_kind(&table, &id)))
+    Some(code(f.lock_store().ok()?.container_kind(&table, &id)))
 }
 
 /// `0x5F` DOWNLOAD_FILE (containers.md §5): from the top, u32 largest
@@ -726,8 +726,7 @@ fn download_file(f: &Hosted, p: &mut Pop) -> Option<Vec<u8>> {
     let folder = p.text()?.replace('\u{E000}', "/");
     let name = p.text()?;
     match f
-        .store
-        .lock()
+        .lock_store()
         .ok()?
         .read_external(&folder, &name, offset, max)
     {
@@ -751,7 +750,7 @@ fn query(f: &Hosted, p: &mut Pop) -> Option<Vec<u8>> {
             eprintln!("    {} {:02x?}", show(&e.path), e.item);
         }
     }
-    let b = f.store.lock().ok()?.query(&program)?;
+    let b = f.lock_store().ok()?.query(&program)?;
     eprintln!("  query -> {}", brief(&b));
     Some(Push::default().data(&b).raw(&[0; 19]).done())
 }
@@ -793,7 +792,7 @@ fn lock(host: &Host, f: &Hosted, s: &Session, op: u8, p: &mut Pop) -> Option<Vec
     }
     let key = p.key()?;
     let record = p.u8().unwrap_or(0) == 1;
-    let mut st = f.store.lock().ok()?;
+    let mut st = f.lock_store().ok()?;
     if f.state() == FileState::Paused && ty >= 9 {
         return Some(code(err::FILE_LOCKED));
     }
@@ -842,7 +841,7 @@ fn unlock(host: &Host, f: &Hosted, s: &mut Session, op: u8, p: &mut Pop) {
         p.u32()?;
         p.key()
     })();
-    let Ok(mut st) = f.store.lock() else { return };
+    let Ok(mut st) = f.lock_store() else { return };
     match (op, key) {
         (0x42, _) => {}
         (0x3E, Some(k)) if !k.is_empty() => {
@@ -901,7 +900,7 @@ fn upload(f: &Hosted, s: &mut Session, h: &Header, p: &mut Pop) -> Option<Vec<u8
             return Some(code(err::UNAVAILABLE));
         }
     };
-    let mut st = f.store.lock().ok()?;
+    let mut st = f.lock_store().ok()?;
     if let Err(e) = st.upload(&key, op) {
         eprintln!("  upload to {} refused: {e}", show(&key));
         return Some(code(err::FILE_LOCKED));
@@ -924,7 +923,7 @@ fn compare_mod_counts(f: &Hosted, p: &mut Pop) -> Option<Vec<u8>> {
     p.u32()?;
     p.u8()?;
     let cached = store::parse_stream(&[], p.block()?).ok()?;
-    let b = f.store.lock().ok()?.stale(&cached);
+    let b = f.lock_store().ok()?.stale(&cached);
     eprintln!("  compare mod counts -> {} octets", b.len());
     Some(Push::default().data(&b).raw(&[0; 19]).done())
 }
@@ -932,7 +931,7 @@ fn compare_mod_counts(f: &Hosted, p: &mut Pop) -> Option<Vec<u8>> {
 /// `0x49` UPDATE_TABLE: the table key; the reply is empty (schema.md §4).
 fn update_table(f: &Hosted, s: &mut Session, h: &Header, p: &mut Pop) -> Option<Vec<u8>> {
     let table = p.key()?.into_iter().next()?;
-    match f.store.lock().ok()?.update_table(&table) {
+    match f.lock_store().ok()?.update_table(&table) {
         Ok(computed) => {
             eprintln!("  table {} updated", show(std::slice::from_ref(&table)));
             if let (true, Some(o)) = (computed, s.open.get_mut(&h.file)) {
@@ -959,7 +958,7 @@ fn commit(host: &Host, f: &Hosted, s: &mut Session, h: &Header, p: &mut Pop) -> 
         return Some(code(err::FILE_LOCKED));
     }
     let open = s.open.get_mut(&h.file)?;
-    let mut st = f.store.lock().ok()?;
+    let mut st = f.lock_store().ok()?;
     let t = std::time::Instant::now();
     let result = st.commit(&open.uploads, &changes);
     let took = t.elapsed();
@@ -1196,7 +1195,7 @@ fn create_record(f: &Hosted, p: &mut Pop) -> Option<Vec<u8>> {
     p.u32()?;
     p.u32()?;
     let table = p.key()?.into_iter().next()?;
-    let id = f.store.lock().ok()?.new_record_id(&table);
+    let id = f.lock_store().ok()?.new_record_id(&table);
     eprintln!("  new record {id} in {}", show(&[table]));
     Some(
         Push::default()
@@ -1213,7 +1212,7 @@ fn next_serial(f: &Hosted, p: &mut Pop) -> Option<Vec<u8>> {
     p.u32()?;
     let field = fmp12::path_int(p.key()?.first()?)?;
     let table = p.key()?.into_iter().next()?;
-    match f.store.lock().ok()?.next_serial(&table, field) {
+    match f.lock_store().ok()?.next_serial(&table, field) {
         Ok(v) => {
             eprintln!("  serial of field {field}: {v:?}");
             Some(Push::default().u32(0).text(&v).done())
@@ -1287,7 +1286,7 @@ mod tests {
 
         fn login_as(&self, s: &mut Session, user: &str, account: &str, pw: &str) -> Vec<u8> {
             let f = &self.host.files[0];
-            let fv = f.store.lock().map_or(0, |st| st.file_value);
+            let fv = f.lock_store().map_or(0, |st| st.file_value);
             let key = auth::login_key(f.open_value, fv, &SALT);
             let mut st = Push::default();
             st.raw(&protect("", &key))
@@ -1416,7 +1415,7 @@ mod tests {
     #[test]
     fn fmapp_for_all_users() {
         let t = setup("fmapp-all");
-        let Ok(mut st) = t.host.files[0].store.lock() else {
+        let Ok(mut st) = t.host.files[0].lock_store() else {
             panic!("store lock")
         };
         let sess = st
@@ -1472,7 +1471,7 @@ mod tests {
         // The name "[Guest]" is no account name.
         assert_eq!(try_login("[Guest]", ""), hex("0009 00 00d4"));
         let guest_set = {
-            let Ok(mut st) = t.host.files[0].store.lock() else {
+            let Ok(mut st) = t.host.files[0].lock_store() else {
                 panic!("lock")
             };
             let g = st.security.accounts.iter_mut().find(|a| a.is_guest());
@@ -1482,7 +1481,7 @@ mod tests {
         };
         // On, without `fmapp`: 9.
         assert_eq!(try_login(GUEST, ""), hex("0009 00 0009"));
-        if let Ok(mut st) = t.host.files[0].store.lock() {
+        if let Ok(mut st) = t.host.files[0].lock_store() {
             for x in st.security.extended.iter_mut() {
                 if x.keyword == "fmapp" {
                     x.sets.insert(guest_set);
@@ -2033,8 +2032,7 @@ mod tests {
             };
             let ours = records(
                 t.host.files[0]
-                    .store
-                    .lock()
+                    .lock_store()
                     .map_or_else(|_| Vec::new(), |st| st.entries.clone()),
             );
             let want = records(fmp12::write::entries(&want).unwrap_or_default());
@@ -2169,8 +2167,7 @@ mod tests {
                 .any(|e| e.path.starts_with(&city_index) || e.path.contains(&vec![253]))
         );
         let st = t.host.files[0]
-            .store
-            .lock()
+            .lock_store()
             .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(st.len_int(&[tp.clone(), vec![5], vec![1]], 252), 1);
         assert_eq!(st.value(&[vec![4], vec![1]], 0), None);
@@ -2203,8 +2200,7 @@ mod tests {
             r[..n as usize].to_vec()
         };
         let st = t.host.files[0]
-            .store
-            .lock()
+            .lock_store()
             .unwrap_or_else(|e| panic!("{e}"));
         let tp = t.table();
         let last = st.value(std::slice::from_ref(&tp), 0).unwrap_or_default();
@@ -2258,8 +2254,7 @@ mod tests {
         .concat();
         assert_eq!(run(&mut s, vec![insert], &font), [0x80, 0x40]);
         let st = t.host.files[0]
-            .store
-            .lock()
+            .lock_store()
             .unwrap_or_else(|e| panic!("{e}"));
         let tahoma = fmp12::save::encode_text("Tahoma");
         assert_eq!(
@@ -2324,8 +2319,7 @@ mod tests {
         st.key(std::slice::from_ref(&tp));
         assert_eq!(t.run(&mut a, 0x49, &st.done()), Vec::<u8>::new());
         let values = t.host.files[0]
-            .store
-            .lock()
+            .lock_store()
             .ok()
             .and_then(|s| s.values(&tp, up))
             .map(|v| v.2.into_values().collect::<Vec<_>>());
@@ -2622,8 +2616,7 @@ mod tests {
         assert!(s.back.is_empty());
         for _ in 0..200 {
             let n = t.host.files[0]
-                .store
-                .lock()
+                .lock_store()
                 .map_or(0, |st| st.all_records(&t.table()).len());
             if n == 5 {
                 return;

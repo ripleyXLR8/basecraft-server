@@ -353,8 +353,7 @@ impl Host {
             return true;
         }
         let ok = f
-            .store
-            .lock()
+            .lock_store()
             .is_ok_and(|st| password_protected(&st.security));
         if !ok {
             crate::logs::event(
@@ -599,6 +598,15 @@ impl Hosted {
         })
     }
 
+    /// The store, locked; the time waited is counted to the call running
+    /// on this thread (`Stats.log`'s wait time).
+    pub fn lock_store(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, Store>> {
+        let t = std::time::Instant::now();
+        let g = self.store.lock();
+        crate::logs::waited(t.elapsed());
+        g
+    }
+
     pub fn state(&self) -> FileState {
         self.state.lock().map_or(FileState::Closed, |s| *s)
     }
@@ -618,7 +626,7 @@ impl Hosted {
         let Some(ear) = &self.ear else {
             return Ok(());
         };
-        let mut st = self.store.lock().map_err(|_| "store lock poisoned")?;
+        let mut st = self.lock_store().map_err(|_| "store lock poisoned")?;
         let new = Store::open_with(&st.path, Some(password))?;
         if !new.is_encrypted() {
             return Err("the file is no longer encrypted".into());
@@ -636,7 +644,7 @@ impl Hosted {
     pub fn forget_key(&self) {
         use std::sync::atomic::Ordering;
         let Some(ear) = &self.ear else { return };
-        let Ok(mut st) = self.store.lock() else {
+        let Ok(mut st) = self.lock_store() else {
             return;
         };
         if let Ok(locked) = Store::locked(&st.path) {
@@ -661,7 +669,7 @@ impl Hosted {
         // (The store is locked before the state elsewhere: not inside it.)
         if action == Action::Open && self.ear.is_none() {
             self.state().apply(action)?;
-            let mut st = self.store.lock().ok()?;
+            let mut st = self.lock_store().ok()?;
             match Store::open(&st.path) {
                 Ok(fresh) => *st = fresh,
                 Err(e) => {

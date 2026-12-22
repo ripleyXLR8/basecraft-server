@@ -181,7 +181,7 @@ pub fn transact<T>(
 ) -> Result<(T, Saved), u32> {
     let mut shared = hosted.db.lock().map_err(|_| UNAVAILABLE)?;
     let (file, session) = {
-        let mut st = hosted.store.lock().map_err(|_| UNAVAILABLE)?;
+        let mut st = hosted.lock_store().map_err(|_| UNAVAILABLE)?;
         let session = st.security.login(account, password).map_err(|e| {
             eprintln!("  {account:?} not logged in: {e:?}");
             UNAVAILABLE
@@ -220,7 +220,7 @@ pub fn transact<T>(
         }
         return Ok((out, saved));
     }
-    let mut st = hosted.store.lock().map_err(|_| UNAVAILABLE)?;
+    let mut st = hosted.lock_store().map_err(|_| UNAVAILABLE)?;
     if let Some(why) = conflict(&st, owner, &changed) {
         eprintln!("  {why}, nothing saved");
         undo(&mut shared, &file, &records, unsure);
@@ -280,7 +280,7 @@ pub fn edit_schema<T>(
     f: impl FnOnce(&mut fmp12::schema_edit::Editor, &dyn Fn(u32) -> bool) -> Result<(T, Vec<u32>), u32>,
 ) -> Result<T, u32> {
     let mut shared = hosted.db.lock().map_err(|_| UNAVAILABLE)?;
-    let mut st = hosted.store.lock().map_err(|_| UNAVAILABLE)?;
+    let mut st = hosted.lock_store().map_err(|_| UNAVAILABLE)?;
     let session = st
         .security
         .login(account, password)
@@ -717,7 +717,7 @@ fn perform_finds(
 // for each find as before (Store::index).
 fn indexed(hosted: &Hosted, found_on: &BTreeSet<(u32, u32)>) -> Vec<Key> {
     use fmp12::save::path_elem;
-    let Ok(mut st) = hosted.store.lock() else {
+    let Ok(mut st) = hosted.lock_store() else {
         return Vec::new();
     };
     let Ok(tables) = fmp12::schema::tables(&st.file) else {

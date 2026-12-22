@@ -188,11 +188,13 @@ impl Store {
     /// Opens a file, encrypted (SEC-04) when `password` is given: the
     /// file is decrypted in memory and every save encrypts it again.
     pub fn open_with(path: &Path, password: Option<&str>) -> Result<Store> {
+        let t = std::time::Instant::now();
         let file = match password {
             Some(p) => fmp12::File::open_encrypted(path, p),
             None => fmp12::File::open(path),
         }
         .map_err(|e| e.to_string())?;
+        crate::logs::disk(t.elapsed(), file.bytes().len() as u64, false);
         let mut s = Store {
             path: path.to_path_buf(),
             file: std::sync::Arc::new(file),
@@ -989,6 +991,8 @@ impl Store {
         let checked = t.elapsed();
         write_all().map_err(|e| format!("{}: {e}", self.path.display()))?;
         let written = t.elapsed();
+        let len = encrypted.as_ref().map_or(file.bytes().len(), |e| e.len());
+        crate::logs::disk(written - checked, len as u64, true);
         self.file = std::sync::Arc::new(file);
         // ponytail: every entry is read again (about 0.1 s for 40 000
         // records in release); update the changed entries only if it shows.

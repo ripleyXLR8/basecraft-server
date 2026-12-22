@@ -143,8 +143,7 @@ pub fn handle(cfg: &Config, req: &Req) -> Reply {
         }
         (_, [set, more @ ..]) => {
             let dir = cfg.host.by_name(&s.file).and_then(|f| {
-                f.store
-                    .lock()
+                f.lock_store()
                     .ok()
                     .map(|st| crate::containers::hosting_dir(&st.path))
             });
@@ -2716,8 +2715,7 @@ fn changeset(cfg: &Config, outer: &Req, service: &str, raw: &[&[u8]], out: &mut 
         db_name.replace(' ', "%20")
     );
     let dir = cfg.host.by_name(&s.file).and_then(|f| {
-        f.store
-            .lock()
+        f.lock_store()
             .ok()
             .map(|st| crate::containers::hosting_dir(&st.path))
     });

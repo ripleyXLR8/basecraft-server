@@ -173,6 +173,40 @@ pub struct Call {
     pub bytes_out: u64,
     /// `user (computer) [address]`.
     pub client: String,
+    /// Spent waiting for a hosted file's lock, and writing to or reading
+    /// from disk; [`Meter::end`] fills both.
+    pub wait: Duration,
+    pub io: Duration,
+}
+
+thread_local! {
+    /// Wait and I/O time (µs) of the call running on this thread.
+    static CALL_TIMES: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Bytes read from and written to the hosted files since the last
+/// sample.
+static DISK_READ: AtomicU64 = AtomicU64::new(0);
+static DISK_WRITTEN: AtomicU64 = AtomicU64::new(0);
+
+/// Time spent waiting for a hosted file's lock, counted to the call
+/// running on this thread.
+pub fn waited(d: Duration) {
+    CALL_TIMES.with(|c| {
+        let (w, io) = c.get();
+        c.set((w + d.as_micros() as u64, io));
+    });
+}
+
+/// A hosted file read from (`written` false) or written to disk: its
+/// bytes, and the time to the call running on this thread.
+pub fn disk(d: Duration, bytes: u64, written: bool) {
+    let total = if written { &DISK_WRITTEN } else { &DISK_READ };
+    total.fetch_add(bytes, Relaxed);
+    CALL_TIMES.with(|c| {
+        let (w, io) = c.get();
+        c.set((w, io + d.as_micros() as u64));
+    });
 }
 
 /// A client's counts over an interval.
@@ -183,6 +217,8 @@ pub struct ClientCounts {
     pub calls: u64,
     pub in_progress: u64,
     pub elapsed_us: u64,
+    pub wait_us: u64,
+    pub io_us: u64,
 }
 
 /// What one interval measured; [`Meter::take`] starts the next.
@@ -193,15 +229,19 @@ pub struct Sample {
     pub calls: u64,
     pub in_progress: u64,
     pub elapsed_us: u64,
+    pub wait_us: u64,
+    pub io_us: u64,
+    pub disk_read: u64,
+    pub disk_written: u64,
     /// The longest calls, longest first.
     pub top: Vec<Call>,
     pub clients: BTreeMap<String, ClientCounts>,
 }
 
 /// Counters of FileMaker Pro's remote calls on port 5003, for
-/// `Stats.log`, `TopCallStats.log` and `ClientStats.log`. Wait time and
-/// I/O time are not measured (0): the store does not time its locks and
-/// reads.
+/// `Stats.log`, `TopCallStats.log` and `ClientStats.log`: bytes, calls,
+/// and per call its elapsed time, the time it waited for a hosted file's
+/// lock and the time it spent writing or reading the file on disk.
 pub struct Meter {
     pub started: Instant,
     bytes_in: AtomicU64,
@@ -209,6 +249,8 @@ pub struct Meter {
     calls: AtomicU64,
     in_progress: AtomicU64,
     elapsed_us: AtomicU64,
+    wait_us: AtomicU64,
+    io_us: AtomicU64,
     top: Mutex<Vec<Call>>,
     clients: Mutex<BTreeMap<String, ClientCounts>>,
 }
@@ -222,6 +264,8 @@ impl Default for Meter {
             calls: AtomicU64::new(0),
             in_progress: AtomicU64::new(0),
             elapsed_us: AtomicU64::new(0),
+            wait_us: AtomicU64::new(0),
+            io_us: AtomicU64::new(0),
             top: Mutex::default(),
             clients: Mutex::default(),
         }
@@ -229,8 +273,9 @@ impl Default for Meter {
 }
 
 impl Meter {
-    /// A call of `client` starts.
+    /// A call of `client` starts, on this thread.
     pub fn begin(&self, client: &str) {
+        CALL_TIMES.with(|c| c.set((0, 0)));
         self.in_progress.fetch_add(1, Relaxed);
         if let Ok(mut c) = self.clients.lock() {
             c.entry(client.to_string()).or_default().in_progress += 1;
@@ -238,8 +283,14 @@ impl Meter {
     }
 
     /// A call ends; `begun_as` is the client name given to [`Meter::begin`]
-    /// (a login may have named the user since).
-    pub fn end(&self, begun_as: &str, call: Call) {
+    /// (a login may have named the user since). On the thread that
+    /// began it: the wait and I/O time it counted are its own.
+    pub fn end(&self, begun_as: &str, mut call: Call) {
+        let (wait, io) = CALL_TIMES.with(|c| c.replace((0, 0)));
+        call.wait = Duration::from_micros(wait);
+        call.io = Duration::from_micros(io);
+        self.wait_us.fetch_add(wait, Relaxed);
+        self.io_us.fetch_add(io, Relaxed);
         let us = call.elapsed.as_micros() as u64;
         self.in_progress.fetch_sub(1, Relaxed);
         self.bytes_in.fetch_add(call.bytes_in, Relaxed);
@@ -255,6 +306,8 @@ impl Meter {
             e.bytes_out += call.bytes_out;
             e.calls += 1;
             e.elapsed_us += us;
+            e.wait_us += wait;
+            e.io_us += io;
         }
         if let Ok(mut t) = self.top.lock() {
             if t.len() < TOP_CALLS {
@@ -300,17 +353,22 @@ impl Meter {
             calls: self.calls.swap(0, Relaxed),
             in_progress: self.in_progress.load(Relaxed),
             elapsed_us: self.elapsed_us.swap(0, Relaxed),
+            wait_us: self.wait_us.swap(0, Relaxed),
+            io_us: self.io_us.swap(0, Relaxed),
+            disk_read: DISK_READ.swap(0, Relaxed),
+            disk_written: DISK_WRITTEN.swap(0, Relaxed),
             top,
             clients,
         }
     }
 }
 
-/// One `Stats.log` sample over `secs` seconds: network KB/s, FileMaker
-/// Pro clients, open databases, remote calls per second and in
-/// progress, elapsed time per call (µs). Disk, cache, wait and I/O
-/// columns are not measured: disk and wait 0, cache hit 100 (the hosted
-/// files are held in memory whole).
+/// One `Stats.log` sample over `secs` seconds: network and disk KB/s,
+/// cache, FileMaker Pro clients, open databases, remote calls per second
+/// and in progress, elapsed, wait and I/O time per call (µs). The hosted
+/// files are held in memory whole and every commit is written before its
+/// reply: cache hit 100 %, cache unsaved 0 %. No ODBC/JDBC, WebDirect,
+/// Custom Web Publishing or FileMaker Go clients are told apart: 0.
 pub fn stats_line(
     t: SystemTime,
     offset: i64,
@@ -323,14 +381,19 @@ pub fn stats_line(
     let per_call = |us: u64| us.checked_div(m.calls).unwrap_or(0);
     let mut cols = vec!["0".to_string(); 18];
     cols[0] = stamp(t, offset);
-    cols[1] = format!("{}", (m.bytes_in as f64 / 1024.0 / secs).round() as u64);
-    cols[2] = format!("{}", (m.bytes_out as f64 / 1024.0 / secs).round() as u64);
+    let kbs = |b: u64| format!("{}", (b as f64 / 1024.0 / secs).round() as u64);
+    cols[1] = kbs(m.bytes_in);
+    cols[2] = kbs(m.bytes_out);
+    cols[3] = kbs(m.disk_read);
+    cols[4] = kbs(m.disk_written);
     cols[5] = "100".into();
     cols[7] = pro_clients.to_string();
     cols[8] = open_dbs.to_string();
     cols[12] = format!("{}", (m.calls as f64 / secs).round() as u64);
     cols[13] = m.in_progress.to_string();
     cols[14] = per_call(m.elapsed_us).to_string();
+    cols[15] = per_call(m.wait_us).to_string();
+    cols[16] = per_call(m.io_us).to_string();
     cols.join("\t")
 }
 
@@ -352,8 +415,8 @@ pub fn top_call_lines(t: SystemTime, offset: i64, m: &Sample) -> Vec<String> {
                 c.bytes_in.to_string(),
                 c.bytes_out.to_string(),
                 us,
-                "0".into(),
-                "0".into(),
+                c.wait.as_micros().to_string(),
+                c.io.as_micros().to_string(),
                 c.client.clone(),
             ]
             .map(|f| f.replace(['\t', '\r', '\n'], " "))
@@ -376,8 +439,8 @@ pub fn client_lines(t: SystemTime, offset: i64, m: &Sample) -> Vec<String> {
                 c.calls.to_string(),
                 c.in_progress.to_string(),
                 c.elapsed_us.to_string(),
-                "0".into(),
-                "0".into(),
+                c.wait_us.to_string(),
+                c.io_us.to_string(),
                 name.replace(['\t', '\r', '\n'], " "),
             ]
             .join("\t")
@@ -465,12 +528,19 @@ mod tests {
             bytes_in: 2048,
             bytes_out: 10240,
             client: who.into(),
+            ..Call::default()
         };
-        // 30 calls: the 25 longest are kept, longest first.
+        // 30 calls: the 25 longest are kept, longest first. Each waits
+        // 2 ms for a lock and writes 1 MB to disk in 3 ms; what the thread
+        // counted before the call began is not the call's.
+        waited(Duration::from_secs(9));
         for ms in 1..=30 {
             meter.begin("ann");
+            waited(Duration::from_millis(2));
+            disk(Duration::from_millis(3), 1 << 20, true);
             meter.end("ann", call(ms, "ann (PC1) [10.0.0.5]"));
         }
+        disk(Duration::from_millis(1), 10 << 20, false);
         meter.begin("bob");
         let m = meter.take();
         assert_eq!((m.calls, m.in_progress), (30, 1));
@@ -483,6 +553,12 @@ mod tests {
         // 30 × 2 KB in, 30 × 10 KB out over 10 s; 3 calls/s; 15.5 ms each.
         assert_eq!((c[1], c[2], c[7], c[8]), ("6", "30", "3", "2"));
         assert_eq!((c[12], c[13], c[14]), ("3", "1", "15500"));
+        // 10 MB read, 30 MB written over 10 s; 2 ms wait, 3 ms I/O each.
+        // (Other tests may write files meanwhile: at least.)
+        let n = |i: usize| c[i].parse::<u64>().unwrap_or(0);
+        assert!(n(3) >= 1024 && n(4) >= 3072, "{l}");
+        assert_eq!((c[5], c[6]), ("100", "0"));
+        assert_eq!((c[15], c[16]), ("2000", "3000"));
         let top = top_call_lines(at(0, 0), 0, &m);
         let f: Vec<&str> = top[0].split('\t').collect();
         assert_eq!(f.len(), 12);
@@ -499,12 +575,16 @@ mod tests {
                 "30000"
             ]
         );
+        assert_eq!((f[9], f[10]), ("2000", "3000"));
         assert_eq!(f[11], "ann (PC1) [10.0.0.5]");
         let cl = client_lines(at(0, 0), 0, &m);
         assert_eq!(cl.len(), 2, "{cl:?}");
         let ann: Vec<&str> = cl[0].split('\t').collect();
         assert_eq!(ann.len(), 9);
-        assert_eq!(&ann[1..6], ["61440", "307200", "30", "0", "465000"]);
+        assert_eq!(
+            &ann[1..8],
+            ["61440", "307200", "30", "0", "465000", "60000", "90000"]
+        );
         assert!(cl[1].ends_with("\t1\t0\t0\t0\tbob"), "{}", cl[1]);
         // The next interval starts from 0; bob's call is still running.
         let m = meter.take();

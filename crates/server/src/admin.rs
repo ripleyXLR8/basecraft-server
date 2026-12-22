@@ -1032,8 +1032,7 @@ fn databases(cfg: &Config, role: Option<&Role>) -> Reply {
         .iter()
         .map(|f| {
             let ext: Vec<String> = f
-                .store
-                .lock()
+                .lock_store()
                 .map(|s| {
                     s.security
                         .extended
@@ -1339,8 +1338,7 @@ fn zip_one(name: &str, data: &[u8]) -> Option<Vec<u8>> {
 /// store lock, in a zip (as the public reference gives it).
 fn download(f: &Hosted) -> Reply {
     let zip = f
-        .store
-        .lock()
+        .lock_store()
         .ok()
         .and_then(|st| zip_one(&f.name, st.file.bytes()));
     match zip {
