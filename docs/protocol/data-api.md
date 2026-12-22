@@ -63,12 +63,15 @@ On success the token is in `response.token` and in the `X-FM-Data-Access-Token` 
 
 **Lifetime.** A token unused for 15 minutes expires; each call restarts the period. `DELETE …/sessions/{token}` ends it at once. An expired or unknown token gets 952.
 
+**Limit.** The server keeps at most `dataAPI.maxSessions` sessions at once, all files together (500 unless set; FileMaker Server's own figure to verify). A login past it gets code 956, "Maximum number of database sessions exceeded", with HTTP 500 **(to verify)**; expired sessions do not count, and a logout frees a place at once.
+
 ## 4. Records
 
 **Which fields.** A record shows the fields of the layout named in the URL:
 - fields of the layout's table by their name;
 - fields of other table occurrences as `Occurrence::Field`, with the first related record's value;
-- portals by their object name, or their occurrence's name when unnamed, each row with its fields as `Occurrence::Field`, plus `recordId` and `modId`.
+- portals by their object name, or their occurrence's name when unnamed, each row with its fields as `Occurrence::Field`, plus `recordId` and `modId`. The rows are those FileMaker Pro shows: Portal Setup's filter applies when it is on, and its sort replaces the relationship's order; `foundCount` counts the rows after the filter.
+- a repeating field gives one key per repetition its layout object shows: the first as `Field`, the others as `Field(2)`, `Field(3)`… (in portals `Occurrence::Field(2)`). An object showing repetitions 2 to 3 gives only `Field(2)` and `Field(3)`.
 
 **Values.**
 - Number fields are JSON numbers when their text is a number, otherwise text (`""` when empty).
@@ -112,7 +115,7 @@ Parameters, as query parameters with a leading `_` on GET (`_offset`, `_limit`, 
 - Duplicate: an empty body; the reply has the new `recordId` and `modId`.
 - Delete: no body; the reply is `{}`.
 
-Field names may carry a repetition, `Field(2)`. Values are taken as text, dates in the order `dateformats` asks for (§4.1). Validation options apply unless `options.entrymode` is `"script"`: a failing field gets its validation code (500 to 511). A field with "Prohibit modification of value during data entry" refuses a value with 201 unless `options.prohibitmode` is `"script"` (`"user"`, the default, behaves as data entry does), in `fieldData` and in portal rows alike (public Claris documentation). Privileges apply as in FileMaker Pro: a refused action gets the privilege error (200, 201…). An unknown field gets 102, an unknown layout 105, an unknown record 101.
+Field names may carry a repetition, `Field(2)`, also for related fields and portal rows; a repetition past the field's count gets 102 **(to verify)**. Values are taken as text, dates in the order `dateformats` asks for (§4.1). Validation options apply unless `options.entrymode` is `"script"`: a failing field gets its validation code (500 to 511). A field with "Prohibit modification of value during data entry" refuses a value with 201 unless `options.prohibitmode` is `"script"` (`"user"`, the default, behaves as data entry does), in `fieldData` and in portal rows alike (public Claris documentation). Privileges apply as in FileMaker Pro: a refused action gets the privilege error (200, 201…). An unknown field gets 102, an unknown layout 105, an unknown record 101.
 
 **Related records** (public Claris documentation; FileMaker Server's error codes for the failure cases to verify):
 - `fieldData` may hold a related field, `Occurrence::Field`: the value goes to the first related record (the relationship's sort order). With none, one is made when the relationship allows creating records on that side, as FileMaker Pro does when data is typed in a portal's last row; otherwise 101. The older form `Occurrence::Field.<recordId>` writes that related record.
@@ -133,6 +136,10 @@ Field names may carry a repetition, `Field(2)`. Values are taken as text, dates 
 | 2 | `yyyy-MM-dd`, `HH:mm:ss`; timestamps `yyyy-MM-dd HH:mm:ss` (separator to verify) | year, month, day, with `-`, `/` or `.`; a `T` before the time is taken |
 
 In find criteria only the dates are rewritten; operators and ranges (`>=`, `...`) stay. Other values get 960.
+
+### 4.2 Layout metadata
+
+`GET …/layouts/{layout}` lists `fieldMetaData` (the layout's fields), `portalMetaData` (each portal's fields) and, when a field shows a value list, `valueLists`. Each field carries `repetitionStart` and `repetitionEnd`, the repetitions its object shows. Each value list is `{"name", "type": "customList" | "byField", "values": [{"value", "displayValue"}]}`: `value` is what the field stores; for a list that also shows a second field, `displayValue` is the second field's value when the list shows only that, else both values separated by a space (the exact form to verify); for other lists it is the value itself. A list sorted by its second field (or showing only it) has one entry per second value, in that order, each with the first value of the first record holding it, so a value can appear more than once. Lists of related values only are not given display values.
 
 ## 5. Scripts
 
@@ -171,8 +178,5 @@ A Data API call runs as its account on the file's shared database and saves what
 
 ## 10. Not done yet
 
-- Repetitions past the first on a layout.
-- Portal sorting and filtering from the layout.
-- Display values of two-field value lists.
 - The OAuth, Claris ID and external data source logins.
-- Session limits.
+- Find criteria on a repetition past the first.
