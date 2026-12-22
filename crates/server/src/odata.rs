@@ -128,8 +128,10 @@ pub fn handle(cfg: &Config, req: &Req) -> Reply {
         ("GET", ["$metadata"]) => {
             let ns = dataapi::stem(db).to_string();
             match json_wanted {
-                true => dataapi::run(cfg, &s, |d, _| Ok(ok_json(200, metadata_json(d, &ns)))),
-                false => dataapi::run(cfg, &s, |d, _| Ok(metadata(d, &ns))),
+                true => dataapi::run(cfg, &s, |d, f| {
+                    Ok(ok_json(200, metadata_json(d, &script_ids(f), &ns)))
+                }),
+                false => dataapi::run(cfg, &s, |d, f| Ok(metadata(d, &script_ids(f), &ns))),
             }
         }
         ("POST", ["$batch"]) => Ok(batch(cfg, req, path)),
@@ -351,7 +353,7 @@ const CONCURRENCY: &str = "Org.OData.Core.V1.OptimisticConcurrency";
 /// The FileMaker annotations of a field (public Claris documentation,
 /// "Get metadata"): term (after `com.filemaker.odata.`) and value. Flags
 /// are written only when true.
-fn field_annotations(f: &engine::Field) -> Vec<(&'static str, Json)> {
+fn field_annotations(db: &Database, ns: &str, f: &engine::Field) -> Vec<(&'static str, Json)> {
     use fmp12::schema::{AutoStamp, FieldKind, Indexing};
     let d = &f.def;
     let calc = f.kind == FieldKind::Calculated;
@@ -384,7 +386,36 @@ fn field_annotations(f: &engine::Field) -> Vec<(&'static str, Json)> {
     if !d.comment.is_empty() {
         out.push(("FMComment", json!(d.comment)));
     }
+    // The value list of "member of value list" validation (the public
+    // documentation's form: `com.filemaker.odata.{database}.{list}`).
+    if let Some(vl) = d
+        .validation_value_list()
+        .and_then(|id| db.value_lists.iter().find(|v| v.id == id))
+    {
+        out.push(("EnumType", json!(format!("{FM}{ns}.{}", vl.name))));
+    }
     out
+}
+
+/// The file's scripts as `(id, name)`, folders and separators left out.
+fn script_ids(file: &fmp12::File) -> Vec<(u32, String)> {
+    fmp12::scripts::scripts(file)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| !s.is_folder() && !s.is_separator())
+        .map(|s| (s.id, s.name))
+        .collect()
+}
+
+/// The custom values of a value list, one per line; none for a list of
+/// field values (they change with the records).
+fn enum_members(vl: &fmp12::valuelists::ValueList) -> Vec<&str> {
+    match &vl.source {
+        fmp12::valuelists::Source::Custom(v) => {
+            v.split(['\r', '\n']).filter(|m| !m.is_empty()).collect()
+        }
+        _ => Vec::new(),
+    }
 }
 
 /// The FileMaker annotations of an entity type: its table id and the
@@ -413,9 +444,9 @@ fn xml_annotations(list: &[(&str, Json)]) -> String {
 }
 
 /// `GET /{db}/$metadata`: the CSDL of every entity set.
-fn metadata(db: &Database, ns: &str) -> Reply {
-    let cname = xml(&container_name(db, ns));
-    let ns = xml(ns);
+fn metadata(db: &Database, scripts: &[(u32, String)], ns_raw: &str) -> Reply {
+    let cname = xml(&container_name(db, ns_raw));
+    let ns = xml(ns_raw);
     let mut types = String::new();
     let mut container = String::new();
     for s in sets(db) {
@@ -436,7 +467,7 @@ fn metadata(db: &Database, ns: &str) -> Reply {
                 "<Property Name=\"{}\" Type=\"{}\"{null}>{}</Property>",
                 xml(&f.name),
                 edm(f.data_type),
-                xml_annotations(&field_annotations(f))
+                xml_annotations(&field_annotations(db, ns_raw, f))
             ));
         }
         let rowid_null = if key == ROWID {
@@ -467,6 +498,20 @@ fn metadata(db: &Database, ns: &str) -> Reply {
         }
         container.push_str("</EntitySet>");
     }
+    for vl in &db.value_lists {
+        types.push_str(&format!("<EnumType Name=\"{}\">", xml(&vl.name)));
+        for (i, m) in enum_members(vl).iter().enumerate() {
+            types.push_str(&format!("<Member Name=\"{}\" Value=\"{i}\"/>", xml(m)));
+        }
+        types.push_str("</EnumType>");
+    }
+    for (id, name) in scripts {
+        types.push_str(&format!(
+            "<Action Name=\"{}\"><Parameter Name=\"scriptParameterValue\" Type=\"Edm.String\"/>{}</Action>",
+            xml(name),
+            xml_annotations(&[("ScriptID", json!(format!("FMSID:{id}")))])
+        ));
+    }
     let doc = format!(
         "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<edmx:Edmx Version=\"4.0\" xmlns:edmx=\"http://docs.oasis-open.org/odata/ns/edmx\"><edmx:Reference Uri=\"https://oasis-tcs.github.io/odata-vocabularies/vocabularies/Org.OData.Core.V1.xml\"><edmx:Include Namespace=\"Org.OData.Core.V1\"/></edmx:Reference><edmx:DataServices><Schema Namespace=\"{ns}\" xmlns=\"http://docs.oasis-open.org/odata/ns/edm\">{types}<EntityContainer Name=\"{cname}\">{container}</EntityContainer></Schema></edmx:DataServices></edmx:Edmx>"
     );
@@ -475,7 +520,7 @@ fn metadata(db: &Database, ns: &str) -> Reply {
 
 /// `GET /{db}/$metadata?$format=json`: the same model in CSDL JSON
 /// (OData 4.01 CSDL JSON format).
-fn metadata_json(db: &Database, ns: &str) -> Json {
+fn metadata_json(db: &Database, scripts: &[(u32, String)], ns: &str) -> Json {
     let mut schema = Map::new();
     let mut container = Map::new();
     container.insert("$Kind".into(), json!("EntityContainer"));
@@ -492,7 +537,7 @@ fn metadata_json(db: &Database, ns: &str) -> Json {
             if f.id == key {
                 p["$Nullable"] = json!(false);
             }
-            for (t, v) in field_annotations(f) {
+            for (t, v) in field_annotations(db, ns, f) {
                 p[format!("@{FM}{t}")] = v;
             }
             ty.insert(f.name.clone(), p);
@@ -524,6 +569,21 @@ fn metadata_json(db: &Database, ns: &str) -> Json {
     }
     let cname = container_name(db, ns);
     schema.insert(cname.clone(), Json::Object(container));
+    // Value lists and scripts after the entity types and the container,
+    // which keep their names when one is named alike.
+    for vl in &db.value_lists {
+        let mut e = json!({"$Kind": "EnumType"});
+        for (i, m) in enum_members(vl).iter().enumerate() {
+            e[*m] = json!(i);
+        }
+        schema.entry(vl.name.clone()).or_insert(e);
+    }
+    for (id, name) in scripts {
+        let a = json!([{"$Kind": "Action",
+            "$Parameter": [{"$Name": "scriptParameterValue", "$Type": "Edm.String"}],
+            format!("@{FM}ScriptID"): format!("FMSID:{id}")}]);
+        schema.entry(name.clone()).or_insert(a);
+    }
     json!({"$Version": "4.01", "$EntityContainer": q(&cname),
         "$Reference": {"https://oasis-tcs.github.io/odata-vocabularies/vocabularies/Org.OData.Core.V1.json":
             {"$Include": [{"$Namespace": "Org.OData.Core.V1"}]}},
