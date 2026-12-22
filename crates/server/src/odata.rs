@@ -7,6 +7,7 @@
 //! properties the relationships between them.
 
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::time::Instant;
 
 use calc::Value;
@@ -128,8 +129,10 @@ pub fn handle(cfg: &Config, req: &Req) -> Reply {
         ("GET", ["$metadata"]) => {
             let ns = dataapi::stem(db).to_string();
             match json_wanted {
-                true => dataapi::run(cfg, &s, |d, _| Ok(ok_json(200, metadata_json(d, &ns)))),
-                false => dataapi::run(cfg, &s, |d, _| Ok(metadata(d, &ns))),
+                true => dataapi::run(cfg, &s, |d, f| {
+                    Ok(ok_json(200, metadata_json(d, &script_ids(f), &ns)))
+                }),
+                false => dataapi::run(cfg, &s, |d, f| Ok(metadata(d, &script_ids(f), &ns))),
             }
         }
         ("POST", ["$batch"]) => Ok(batch(cfg, req, path)),
@@ -141,8 +144,7 @@ pub fn handle(cfg: &Config, req: &Req) -> Reply {
         }
         (_, [set, more @ ..]) => {
             let dir = cfg.host.by_name(&s.file).and_then(|f| {
-                f.store
-                    .lock()
+                f.lock_store()
                     .ok()
                     .map(|st| crate::containers::hosting_dir(&st.path))
             });
@@ -351,7 +353,7 @@ const CONCURRENCY: &str = "Org.OData.Core.V1.OptimisticConcurrency";
 /// The FileMaker annotations of a field (public Claris documentation,
 /// "Get metadata"): term (after `com.filemaker.odata.`) and value. Flags
 /// are written only when true.
-fn field_annotations(f: &engine::Field) -> Vec<(&'static str, Json)> {
+fn field_annotations(db: &Database, ns: &str, f: &engine::Field) -> Vec<(&'static str, Json)> {
     use fmp12::schema::{AutoStamp, FieldKind, Indexing};
     let d = &f.def;
     let calc = f.kind == FieldKind::Calculated;
@@ -384,7 +386,92 @@ fn field_annotations(f: &engine::Field) -> Vec<(&'static str, Json)> {
     if !d.comment.is_empty() {
         out.push(("FMComment", json!(d.comment)));
     }
+    // The value list of "member of value list" validation (the public
+    // documentation's form: `com.filemaker.odata.{database}.{list}`).
+    if let Some(vl) = d
+        .validation_value_list()
+        .and_then(|id| db.value_lists.iter().find(|v| v.id == id))
+    {
+        out.push(("EnumType", json!(format!("{FM}{ns}.{}", vl.name))));
+    }
     out
+}
+
+/// The file's scripts as `(id, name)`, folders and separators left out.
+fn script_ids(file: &fmp12::File) -> Vec<(u32, String)> {
+    fmp12::scripts::scripts(file)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| !s.is_folder() && !s.is_separator())
+        .map(|s| (s.id, s.name))
+        .collect()
+}
+
+/// The custom values of a value list, one per line; none for a list of
+/// field values (they change with the records).
+fn enum_members(vl: &fmp12::valuelists::ValueList) -> Vec<&str> {
+    match &vl.source {
+        fmp12::valuelists::Source::Custom(v) => {
+            v.split(['\r', '\n']).filter(|m| !m.is_empty()).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// A CSDL `SimpleIdentifier`: a letter or `_`, then letters, digits or
+/// `_`, 128 characters at most. Stricter than the standard for a few
+/// Unicode digit and mark classes, which only drops a declaration.
+fn simple_identifier(s: &str) -> bool {
+    let mut c = s.chars();
+    c.next().is_some_and(|f| f.is_alphabetic() || f == '_')
+        && c.all(|x| x.is_alphabetic() || x.is_ascii_digit() || x == '_')
+        && s.chars().count() <= 128
+}
+
+/// The value lists (name, members) and scripts (id, name) that
+/// `$metadata` may declare without breaking the document: a name must be
+/// a `SimpleIdentifier` not yet taken (by an entity type, the container
+/// or an earlier declaration), a member likewise within its list. Others
+/// are left out ("Extra Large", "1", a second script of the same name).
+fn declarations<'a>(
+    mut taken: HashSet<String>,
+    lists: Vec<(&'a str, Vec<&'a str>)>,
+    scripts: &'a [(u32, String)],
+) -> Declared<'a> {
+    let mut free = |n: &str| simple_identifier(n) && taken.insert(n.to_string());
+    let enums = lists
+        .into_iter()
+        .filter(|(n, _)| free(n))
+        .map(|(n, members)| {
+            let mut seen = HashSet::new();
+            let members = members
+                .into_iter()
+                .filter(|m| simple_identifier(m) && seen.insert(*m))
+                .collect();
+            (n, members)
+        })
+        .collect();
+    let actions = scripts
+        .iter()
+        .filter(|(_, n)| free(n))
+        .map(|(id, n)| (*id, n.as_str()))
+        .collect();
+    (enums, actions)
+}
+
+/// Value lists with their members, and scripts.
+type Declared<'a> = (Vec<(&'a str, Vec<&'a str>)>, Vec<(u32, &'a str)>);
+
+/// [`declarations`] of a hosted file.
+fn declared<'a>(db: &'a Database, scripts: &'a [(u32, String)], ns: &str) -> Declared<'a> {
+    let mut taken: HashSet<String> = sets(db).into_iter().map(|s| s.name).collect();
+    taken.insert(container_name(db, ns));
+    let lists = db
+        .value_lists
+        .iter()
+        .map(|vl| (vl.name.as_str(), enum_members(vl)))
+        .collect();
+    declarations(taken, lists, scripts)
 }
 
 /// The FileMaker annotations of an entity type: its table id and the
@@ -413,9 +500,9 @@ fn xml_annotations(list: &[(&str, Json)]) -> String {
 }
 
 /// `GET /{db}/$metadata`: the CSDL of every entity set.
-fn metadata(db: &Database, ns: &str) -> Reply {
-    let cname = xml(&container_name(db, ns));
-    let ns = xml(ns);
+fn metadata(db: &Database, scripts: &[(u32, String)], ns_raw: &str) -> Reply {
+    let cname = xml(&container_name(db, ns_raw));
+    let ns = xml(ns_raw);
     let mut types = String::new();
     let mut container = String::new();
     for s in sets(db) {
@@ -436,7 +523,7 @@ fn metadata(db: &Database, ns: &str) -> Reply {
                 "<Property Name=\"{}\" Type=\"{}\"{null}>{}</Property>",
                 xml(&f.name),
                 edm(f.data_type),
-                xml_annotations(&field_annotations(f))
+                xml_annotations(&field_annotations(db, ns_raw, f))
             ));
         }
         let rowid_null = if key == ROWID {
@@ -467,6 +554,21 @@ fn metadata(db: &Database, ns: &str) -> Reply {
         }
         container.push_str("</EntitySet>");
     }
+    let (enums, actions) = declared(db, scripts, ns_raw);
+    for (name, members) in enums {
+        types.push_str(&format!("<EnumType Name=\"{}\">", xml(name)));
+        for (i, m) in members.iter().enumerate() {
+            types.push_str(&format!("<Member Name=\"{}\" Value=\"{i}\"/>", xml(m)));
+        }
+        types.push_str("</EnumType>");
+    }
+    for (id, name) in actions {
+        types.push_str(&format!(
+            "<Action Name=\"{}\"><Parameter Name=\"scriptParameterValue\" Type=\"Edm.String\"/>{}</Action>",
+            xml(name),
+            xml_annotations(&[("ScriptID", json!(format!("FMSID:{id}")))])
+        ));
+    }
     let doc = format!(
         "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<edmx:Edmx Version=\"4.0\" xmlns:edmx=\"http://docs.oasis-open.org/odata/ns/edmx\"><edmx:Reference Uri=\"https://oasis-tcs.github.io/odata-vocabularies/vocabularies/Org.OData.Core.V1.xml\"><edmx:Include Namespace=\"Org.OData.Core.V1\"/></edmx:Reference><edmx:DataServices><Schema Namespace=\"{ns}\" xmlns=\"http://docs.oasis-open.org/odata/ns/edm\">{types}<EntityContainer Name=\"{cname}\">{container}</EntityContainer></Schema></edmx:DataServices></edmx:Edmx>"
     );
@@ -475,7 +577,7 @@ fn metadata(db: &Database, ns: &str) -> Reply {
 
 /// `GET /{db}/$metadata?$format=json`: the same model in CSDL JSON
 /// (OData 4.01 CSDL JSON format).
-fn metadata_json(db: &Database, ns: &str) -> Json {
+fn metadata_json(db: &Database, scripts: &[(u32, String)], ns: &str) -> Json {
     let mut schema = Map::new();
     let mut container = Map::new();
     container.insert("$Kind".into(), json!("EntityContainer"));
@@ -492,7 +594,7 @@ fn metadata_json(db: &Database, ns: &str) -> Json {
             if f.id == key {
                 p["$Nullable"] = json!(false);
             }
-            for (t, v) in field_annotations(f) {
+            for (t, v) in field_annotations(db, ns, f) {
                 p[format!("@{FM}{t}")] = v;
             }
             ty.insert(f.name.clone(), p);
@@ -524,6 +626,20 @@ fn metadata_json(db: &Database, ns: &str) -> Json {
     }
     let cname = container_name(db, ns);
     schema.insert(cname.clone(), Json::Object(container));
+    let (enums, actions) = declared(db, scripts, ns);
+    for (name, members) in enums {
+        let mut e = json!({"$Kind": "EnumType"});
+        for (i, m) in members.iter().enumerate() {
+            e[*m] = json!(i);
+        }
+        schema.insert(name.into(), e);
+    }
+    for (id, name) in actions {
+        let a = json!([{"$Kind": "Action",
+            "$Parameter": [{"$Name": "scriptParameterValue", "$Type": "Edm.String"}],
+            format!("@{FM}ScriptID"): format!("FMSID:{id}")}]);
+        schema.insert(name.into(), a);
+    }
     json!({"$Version": "4.01", "$EntityContainer": q(&cname),
         "$Reference": {"https://oasis-tcs.github.io/odata-vocabularies/vocabularies/Org.OData.Core.V1.json":
             {"$Include": [{"$Namespace": "Org.OData.Core.V1"}]}},
@@ -537,6 +653,8 @@ enum Lit {
     Bool(bool),
     Num(f64),
     Str(String),
+    /// An `Edm.Duration`, in seconds.
+    Dur(f64),
 }
 
 impl Lit {
@@ -555,6 +673,7 @@ impl Lit {
             Lit::Str(s) => Some(s.clone()),
             Lit::Num(n) => Some(n.to_string()),
             Lit::Bool(b) => Some(b.to_string()),
+            Lit::Dur(d) => Some(iso_duration(*d)),
             Lit::Null => None,
         }
     }
@@ -565,6 +684,7 @@ fn compare(a: &Lit, b: &Lit) -> Option<Ordering> {
         (Lit::Num(x), Lit::Num(y)) => x.partial_cmp(y),
         (Lit::Str(x), Lit::Str(y)) => Some(x.cmp(y)),
         (Lit::Bool(x), Lit::Bool(y)) => Some(x.cmp(y)),
+        (Lit::Dur(_), _) | (_, Lit::Dur(_)) => duration(a)?.partial_cmp(&duration(b)?),
         (Lit::Num(x), Lit::Str(y)) => x.partial_cmp(&y.trim().parse().ok()?),
         (Lit::Str(x), Lit::Num(y)) => x.trim().parse::<f64>().ok()?.partial_cmp(y),
         _ => None,
@@ -1034,6 +1154,13 @@ impl Parser<'_> {
                 }
                 Ok(Expr::Call(f, args))
             }
+            // `duration'P1DT2H'` (OData v4 literal).
+            Tok::Word(w) if w.eq_ignore_ascii_case("duration") => match self.next() {
+                Some(Tok::Str(d)) => Ok(Expr::Lit(Lit::Dur(
+                    parse_duration(&d).ok_or(BAD_PARAMETER)?,
+                ))),
+                _ => Err(BAD_PARAMETER),
+            },
             Tok::Word(w) => match word_lit(&w) {
                 Some(l) => Ok(Expr::Lit(l)),
                 None => self.property(&w),
@@ -1221,6 +1348,9 @@ fn num(l: &Lit) -> Option<f64> {
 // ponytail: f64, so 0.1 add 0.2 is not exactly 0.3; FileMaker's own
 // decimal numbers if that matters.
 fn arith(op: Op, a: &Lit, b: &Lit) -> Lit {
+    if let Some(l) = temporal(op, a, b) {
+        return l;
+    }
     let (Some(x), Some(y)) = (num(a), num(b)) else {
         return Lit::Null;
     };
@@ -1236,6 +1366,159 @@ fn arith(op: Op, a: &Lit, b: &Lit) -> Lit {
     } else {
         Lit::Null
     }
+}
+
+/// Date and duration arithmetic (OData v4): a date or timestamp plus or
+/// minus a duration, the difference of two dates or timestamps (a
+/// duration), durations added, subtracted, multiplied or divided by a
+/// number. `None` when the operands are not of these kinds.
+fn temporal(op: Op, a: &Lit, b: &Lit) -> Option<Lit> {
+    let at = |l: &Lit| match l {
+        Lit::Str(s) => instant(s),
+        _ => None,
+    };
+    let dur = |l: &Lit| match l {
+        Lit::Num(_) => None,
+        l => duration(l),
+    };
+    Some(match (op, at(a), dur(a), at(b), dur(b)) {
+        (Op::Add | Op::Sub, Some((t, timed)), _, _, Some(d)) => {
+            let t = if op == Op::Add { t + d } else { t - d };
+            Lit::Str(iso_instant(t, timed))
+        }
+        (Op::Sub, Some((x, _)), _, Some((y, _)), _) => Lit::Dur(x - y),
+        (Op::Add, _, Some(x), _, Some(y)) => Lit::Dur(x + y),
+        (Op::Sub, _, Some(x), _, Some(y)) => Lit::Dur(x - y),
+        (Op::Mul, _, Some(d), _, None) => Lit::Dur(d * num(b)?),
+        (Op::Mul, _, None, _, Some(d)) => Lit::Dur(d * num(a)?),
+        (Op::Div, _, Some(d), _, None) => match num(b)? {
+            0.0 => Lit::Null,
+            n => Lit::Dur(d / n),
+        },
+        _ => return None,
+    })
+}
+
+/// An `Edm.Duration` value: a duration literal or ISO text
+/// (`[-]PnDTnHnMn.nS`).
+fn duration(l: &Lit) -> Option<f64> {
+    match l {
+        Lit::Dur(d) => Some(*d),
+        Lit::Str(s) => parse_duration(s),
+        _ => None,
+    }
+}
+
+/// `[-]P[nD][T[nH][nM][nS]]` in seconds; years and months are refused
+/// (`Edm.Duration` counts days and time only).
+fn parse_duration(s: &str) -> Option<f64> {
+    let (sign, s) = match s.strip_prefix('-') {
+        Some(r) => (-1.0, r),
+        None => (1.0, s),
+    };
+    let s = s.strip_prefix('P')?;
+    let (days, time) = match s.split_once('T') {
+        Some((_, "")) => return None,
+        Some((d, t)) => (d, t),
+        None => (s, ""),
+    };
+    let mut total = 0.0;
+    let mut any = false;
+    let mut part = |mut rest: &str, units: &[(char, f64)]| -> Option<()> {
+        for &(u, secs) in units {
+            if let Some(i) = rest.find(u) {
+                total += rest[..i].parse::<f64>().ok().filter(|n| *n >= 0.0)? * secs;
+                any = true;
+                rest = &rest[i + 1..];
+            }
+        }
+        rest.is_empty().then_some(())
+    };
+    part(days, &[('D', 86_400.0)])?;
+    part(time, &[('H', 3_600.0), ('M', 60.0), ('S', 1.0)])?;
+    any.then_some(sign * total)
+}
+
+/// Thousandths, rounded: durations and times are written to the
+/// millisecond.
+fn millis(secs: f64) -> i64 {
+    (secs * 1000.0).round() as i64
+}
+
+/// The fraction of a second as ISO writes it: empty, `.25`.
+fn frac(ms: i64) -> String {
+    match ms % 1000 {
+        0 => String::new(),
+        f => format!(".{}", format!("{f:03}").trim_end_matches('0')),
+    }
+}
+
+/// A duration in ISO 8601 (`P1DT2H0M0S`).
+fn iso_duration(secs: f64) -> String {
+    let sign = if secs < 0.0 { "-" } else { "" };
+    let ms = millis(secs.abs());
+    let whole = ms / 1000;
+    format!(
+        "{sign}P{}DT{}H{}M{}{}S",
+        whole / 86_400,
+        whole / 3600 % 24,
+        whole / 60 % 60,
+        whole % 60,
+        frac(ms)
+    )
+}
+
+/// An ISO date (`timed` false) or timestamp: seconds since day 0 of
+/// [`calc::value::day_number`], in UTC, and whether it has a time.
+fn instant(s: &str) -> Option<(f64, bool)> {
+    let (d, t) = match s.split_once('T') {
+        Some((d, t)) => (d, Some(t)),
+        None => (s, None),
+    };
+    if d.len() != 10 || d.get(4..5) != Some("-") || d.get(7..8) != Some("-") {
+        return None;
+    }
+    let (y, m, dd) = ymd(d)?;
+    if !(1..=12).contains(&m) || !(1..=31).contains(&dd) {
+        return None;
+    }
+    let day = calc::value::day_number(y, m, dd) as f64 * 86_400.0;
+    let Some(t) = t else {
+        return Some((day, false));
+    };
+    let (clock, offset) = match t.strip_suffix('Z') {
+        Some(c) => (c, 0.0),
+        None => match t.rfind(['+', '-']) {
+            Some(i) => {
+                let (h, m) = t[i + 1..].split_once(':')?;
+                let o = h.parse::<f64>().ok()? * 3600.0 + m.parse::<f64>().ok()? * 60.0;
+                (&t[..i], if &t[i..=i] == "-" { -o } else { o })
+            }
+            None => (t, 0.0),
+        },
+    };
+    let mut p = clock.splitn(3, ':');
+    let h: f64 = p.next()?.parse().ok()?;
+    let m: f64 = p.next()?.parse().ok()?;
+    let sec: f64 = p.next().unwrap_or("0").parse().ok()?;
+    Some((day + h * 3600.0 + m * 60.0 + sec - offset, true))
+}
+
+/// The ISO text of an [`instant`]: a date, or a timestamp in UTC.
+fn iso_instant(secs: f64, timed: bool) -> String {
+    let ms = millis(secs);
+    let date = iso_date(ms.div_euclid(86_400_000));
+    if !timed {
+        return date;
+    }
+    let (ms, whole) = (ms.rem_euclid(86_400_000), ms.rem_euclid(86_400_000) / 1000);
+    format!(
+        "{date}T{}:{}:{}{}Z",
+        two(whole / 3600),
+        two(whole / 60 % 60),
+        two(whole % 60),
+        frac(ms)
+    )
 }
 
 /// Year, month and day of an ISO date or timestamp.
@@ -2489,8 +2772,7 @@ fn changeset(cfg: &Config, outer: &Req, service: &str, raw: &[&[u8]], out: &mut 
         db_name.replace(' ', "%20")
     );
     let dir = cfg.host.by_name(&s.file).and_then(|f| {
-        f.store
-            .lock()
+        f.lock_store()
             .ok()
             .map(|st| crate::containers::hosting_dir(&st.path))
     });
@@ -2593,6 +2875,39 @@ fn batch(cfg: &Config, req: &Req, path: &str) -> Reply {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn declarations_keep_csdl_valid() {
+        assert!(simple_identifier("Sizes") && simple_identifier("_x9") && simple_identifier("Été"));
+        for bad in [
+            "",
+            "Extra Large",
+            "1",
+            "$Kind",
+            "@a",
+            "a-b",
+            &"a".repeat(129),
+        ] {
+            assert!(!simple_identifier(bad), "{bad}");
+        }
+        let taken = HashSet::from(["Orders".to_string(), "Test".to_string()]);
+        let lists = vec![
+            ("Shirt", vec!["S", "Extra Large", "1", "S", "$Kind", "XL"]),
+            ("Orders", vec!["A"]),
+            ("Bad name", vec!["A"]),
+            ("Shirt", vec!["B"]),
+        ];
+        let scripts = [
+            (1, "Run Me".to_string()),
+            (2, "Echo".to_string()),
+            (3, "Echo".to_string()),
+            (4, "Shirt".to_string()),
+            (5, "Test".to_string()),
+        ];
+        let (enums, actions) = declarations(taken, lists, &scripts);
+        assert_eq!(enums, [("Shirt", vec!["S", "XL"])]);
+        assert_eq!(actions, [(2, "Echo")]);
+    }
 
     fn names(n: &str) -> R<u32> {
         match n {
@@ -2755,6 +3070,55 @@ mod tests {
             Err(BAD_PARAMETER)
         );
         assert!(parse_filter("Age add eq 1", &names).is_err());
+    }
+
+    #[test]
+    fn date_and_duration_arithmetic() {
+        assert!(check("Born add duration'P1D' eq 1815-12-11"));
+        assert!(check("Born sub duration'P10D' eq 1815-11-30"));
+        assert!(check("Born add 'P31D' eq 1816-01-10"));
+        assert!(check(
+            "2026-03-04T23:30:00Z add duration'PT1H0.5S' eq 2026-03-05T00:30:00.5Z"
+        ));
+        assert!(check(
+            "2026-03-04T10:00:00+02:00 sub duration'PT30M' eq 2026-03-04T07:30:00Z"
+        ));
+        assert!(check("1815-12-20 sub Born eq duration'P10D'"));
+        assert!(check("1815-12-20 sub Born gt duration'P9DT23H'"));
+        assert!(check(
+            "2026-03-05T01:00:00Z sub 2026-03-04T00:00:00Z eq duration'P1DT1H'"
+        ));
+        assert!(check(
+            "duration'PT1H' add duration'PT30M' eq duration'PT90M'"
+        ));
+        assert!(check("duration'P1D' sub duration'PT1H' eq duration'PT23H'"));
+        assert!(check(
+            "duration'PT1H' mul 2 eq duration'PT2H' and 3 mul duration'PT1M' eq duration'PT180S'"
+        ));
+        assert!(check("duration'P1D' div 4 eq duration'PT6H'"));
+        assert!(check("duration'P1D' div 0 eq null"));
+        assert!(check(
+            "Born add 1 eq null and Born add duration'P1D' ne Born"
+        ));
+        assert_eq!(iso_duration(93_784.25), "P1DT2H3M4.25S");
+        assert_eq!(iso_duration(-60.0), "-P0DT0H1M0S");
+        assert_eq!(
+            iso_instant(-0.5, true),
+            format!("{}T23:59:59.5Z", iso_date(-1))
+        );
+        for bad in [
+            "duration'P1Y'",
+            "duration'PT'",
+            "duration'P'",
+            "duration'1D'",
+            "duration 5",
+        ] {
+            assert_eq!(
+                parse_filter(&format!("{bad} eq 1"), &names),
+                Err(BAD_PARAMETER),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

@@ -78,8 +78,7 @@ pub fn hosted(
                 continue;
             }
             let st = f
-                .store
-                .lock()
+                .lock_store()
                 .map_err(|_| io::Error::other("store lock poisoned"))?;
             // An encrypted file is copied as it is on disk, encrypted
             // (SEC-04); the disk and the store agree under the lock.

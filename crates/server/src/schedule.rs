@@ -462,8 +462,7 @@ pub fn verify_files(host: &Host, only: &[String]) -> Vec<String> {
     let mut failed = Vec::new();
     for f in files_of(host, only) {
         let ok = f
-            .store
-            .lock()
+            .lock_store()
             .map(|st| backup::verify(st.file.bytes()))
             .unwrap_or(false);
         event(

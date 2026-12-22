@@ -551,6 +551,7 @@ impl Connection {
                 bytes_in: msg.data.len() as u64 + 12,
                 bytes_out: reply.as_ref().map_or(0, |r| r.len() as u64),
                 client,
+                ..logs::Call::default()
             },
         );
         Ok(reply)

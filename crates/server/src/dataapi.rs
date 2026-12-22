@@ -415,7 +415,7 @@ pub(crate) fn login_with(
     if f.state() != FileState::Open {
         return Err(NO_FILE);
     }
-    let st = f.store.lock().map_err(|_| UNSUPPORTED)?;
+    let st = f.lock_store().map_err(|_| UNSUPPORTED)?;
     // The lock-out of port 5003 (NET-04), shared: same file, same account.
     let lk = crate::lockout::Lockout::key(&f.name, account);
     if cfg.host.lockout.locked(&lk) {
@@ -2113,8 +2113,7 @@ fn call(cfg: &Config, req: &Req, token: &str, s: &Session, rest: &[&str], p: &Js
             };
             let name = safe_name(&name);
             let dir = cfg.host.by_name(&s.file).and_then(|f| {
-                f.store
-                    .lock()
+                f.lock_store()
                     .ok()
                     .map(|st| crate::containers::hosting_dir(&st.path))
             });
@@ -2258,8 +2257,7 @@ pub fn stream(cfg: &Config, target: &str) -> Reply {
         return missing;
     };
     let Ok(dir) = hosted
-        .store
-        .lock()
+        .lock_store()
         .map(|st| crate::containers::hosting_dir(&st.path))
     else {
         return missing;

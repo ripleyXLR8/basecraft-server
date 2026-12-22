@@ -23,4 +23,6 @@ basecraft-server serves a small administration page at `https://<host>/admin-con
 
 Closing or removing a file, disconnecting a client, deleting a schedule and stopping the server ask for confirmation first. A script schedule's password is sent once, in the creation call, and the field is emptied; the Admin API never returns it.
 
+A test (`tests/console.rs`, `console_calls_exist_in_admin_api`) reads the served script, lists every Admin API call it makes (method and path) and sends each one to the router with made-up ids, checking that none gets the "not supported" reply; adding a button whose call the Admin API lacks fails it.
+
 Not yet: creating verify, message, system-script and script-sequence schedules, editing a schedule's task, changing the general settings and messages to clients from the page (the Admin API allows them).

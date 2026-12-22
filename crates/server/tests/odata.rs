@@ -22,8 +22,10 @@ fn ok<T, E: std::fmt::Debug>(r: Result<T, E>) -> T {
 }
 
 /// The common file plus Age (number) and Born (date) in Contacts; table
-/// Orders (Code: unique, not empty; ContactId; Item) related by
-/// Contacts::Id = Orders::ContactId, three orders; script Echo; account
+/// Orders (Code: unique, not empty; ContactId; Item; Size, validated by
+/// value list Sizes: S, M, L) related by
+/// Contacts::Id = Orders::ContactId, three orders; value list Shirt
+/// ("Extra Large", "1", XL); scripts Echo and "Run Me"; account
 /// `od` / test123 (full access, `fmodata`), `api` (full access, `fmrest`
 /// only).
 fn fixture(tag: &str) -> Arc<Host> {
@@ -40,6 +42,17 @@ fn fixture(tag: &str) -> Arc<Host> {
     let code = ok(ed.add_field(orders, &code));
     let cid = ok(ed.add_field(orders, &FieldSpec::new("ContactId", DataType::Number)));
     let item = ok(ed.add_field(orders, &FieldSpec::new("Item", DataType::Text)));
+    let sizes = ok(ed.add_value_list(
+        "Sizes",
+        &fmp12::valuelists::Source::Custom("S\rM\rL".into()),
+    ));
+    ok(ed.add_value_list(
+        "Shirt",
+        &fmp12::valuelists::Source::Custom("Extra Large\r1\rXL".into()),
+    ));
+    let mut size = FieldSpec::new("Size", DataType::Text);
+    size.validation.value_list = Some(sizes);
+    ok(ed.add_field(orders, &size));
     let contacts_to = ed
         .occurrence_id("Contacts")
         .unwrap_or_else(|| panic!("no occurrence"));
@@ -92,6 +105,12 @@ fn fixture(tag: &str) -> Arc<Host> {
         name: "Echo".into(),
         options: 8,
         steps: vec![exit],
+    });
+    list.push(Script {
+        id: list.iter().map(|s| s.id).max().unwrap_or(0) + 1,
+        name: "Run Me".into(),
+        options: 8,
+        steps: Vec::new(),
     });
     let file = ok(fmp12::File::from_bytes(ok(
         fmp12::scripts_save::save_scripts(&file, &list),
@@ -799,6 +818,40 @@ fn odata_filter_search_etags() {
         j["Test"]["Orders"]["@com.filemaker.odata.BestRowID"],
         "ROWID"
     );
+    // Value lists as enumeration types, scripts as actions.
+    assert_eq!(
+        j["Test"]["Orders"]["Size"]["@com.filemaker.odata.EnumType"],
+        "com.filemaker.odata.Test.Sizes"
+    );
+    assert_eq!(
+        j["Test"]["Sizes"],
+        json!({"$Kind": "EnumType", "S": 0, "M": 1, "L": 2})
+    );
+    let echo = &j["Test"]["Echo"][0];
+    assert_eq!(echo["$Kind"], "Action");
+    assert!(
+        echo["@com.filemaker.odata.ScriptID"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("FMSID:"),
+        "{j}"
+    );
+    // Names CSDL does not allow are left out, not written as they are.
+    assert_eq!(j["Test"]["Shirt"], json!({"$Kind": "EnumType", "XL": 0}));
+    assert!(j["Test"].get("Run Me").is_none(), "{j}");
+    assert!(
+        !xml.contains("Extra Large") && !xml.contains("Run Me"),
+        "{xml}"
+    );
+    for part in [
+        "<EnumType Name=\"Shirt\"><Member Name=\"XL\" Value=\"0\"/></EnumType>",
+        "<EnumType Name=\"Sizes\"><Member Name=\"S\" Value=\"0\"/>",
+        "<Action Name=\"Echo\">",
+        "Term=\"com.filemaker.odata.ScriptID\" String=\"FMSID:",
+        "Term=\"com.filemaker.odata.EnumType\" String=\"com.filemaker.odata.Test.Sizes\"",
+    ] {
+        assert!(xml.contains(part), "{part} not in {xml}");
+    }
     assert_eq!(
         j["Test"]["Test"]["Orders"]["@Org.OData.Core.V1.OptimisticConcurrency"],
         json!(["ROWMODID"])

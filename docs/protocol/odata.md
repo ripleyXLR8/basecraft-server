@@ -81,8 +81,10 @@ Calculation and summary fields have the type of their result. An empty value is 
 | `FMComment` | a field with a comment | the comment |
 | `TableID` | every entity type | `"FMTID:{table id}"` |
 | `BestRowID`, `RowVersion` | every entity type | `"ROWID"`, `"ROWMODID"` |
+| `EnumType` | a field validated by "member of value list" | `"com.filemaker.odata.{database}.{value list}"` |
+| `ScriptID` | every script (an `Action`, see below) | `"FMSID:{script id}"` |
 
-Flags are written only when true. Each entity set also carries the OData annotation `Org.OData.Core.V1.OptimisticConcurrency` naming `ROWMODID` (the property its ETags come from, §11), with an `edmx:Reference` (`$Reference` in JSON) to the Core vocabulary. Not written: `ExternalSecurePath`, `ScriptID`, `AIAnnotation`, the value lists as enumeration types (`EnumType`), and table comments. (To verify against FileMaker Server's replies: the exact form of the `FMFID:`/`FMTID:` values, on which element `BestRowID` and `RowVersion` go, and whether false flags are written.)
+Flags are written only when true. Each entity set also carries the OData annotation `Org.OData.Core.V1.OptimisticConcurrency` naming `ROWMODID` (the property its ETags come from, §11), with an `edmx:Reference` (`$Reference` in JSON) to the Core vocabulary. Each value list is declared as an `EnumType` named after it (in JSON a member with `$Kind` `"EnumType"`), its custom values as members numbered from 0; a list of field values has no members, since they change with the records. Each script (folders and separators left out) is declared as an `Action` named after it with one `scriptParameterValue` parameter (`Edm.String`) and the `ScriptID` annotation; it is still run with `POST /{db}/Script.{name}` (§6). A value list, script or custom value is declared only when its name is a CSDL `SimpleIdentifier` (a letter or `_`, then letters, digits or `_`) not already used by an entity type, the container or an earlier declaration (within its list, for a value); the others are left out of both the XML and the JSON forms, so that "Extra Large", "1", a script with a space in its name or a second script of the same name do not make the whole document unreadable for strict OData clients. The values kept are numbered from 0 in order. Not written: `ExternalSecurePath` (the per-field folder of secure storage is not read from the file), `AIAnnotation` (the field's AI annotation is not read from the file either), and table comments. (Also to verify: whether FileMaker writes value lists assigned on a layout, not by validation, and the exact form of `EnumType`.) (To verify against FileMaker Server's replies: the exact form of the `FMFID:`/`FMTID:` values, on which element `BestRowID` and `RowVersion` go, and whether false flags are written.)
 
 ### 3.1 `$metadata` in JSON
 
@@ -117,7 +119,8 @@ Unknown options are ignored; `$format` only chooses between XML and JSON for `$m
 ## 5. `$filter`
 
 - Comparisons `eq`, `ne`, `gt`, `ge`, `lt`, `le`; `and`, `or`, `not`; parentheses.
-- Arithmetic (OData v4): `add`, `sub`, `mul`, `div` (and `divby`), `mod`. `mul`, `div`, `mod` bind more than `add`, `sub`, which bind more than the comparisons. Numbers only (a text holding a number counts as one); fields are `Edm.Decimal`, so `div` does not truncate; any other operand, or a division by zero, gives `null`. Arithmetic on dates and durations is not supported (no `duration` literals).
+- Arithmetic (OData v4): `add`, `sub`, `mul`, `div` (and `divby`), `mod`. `mul`, `div`, `mod` bind more than `add`, `sub`, which bind more than the comparisons. On numbers (a text holding a number counts as one): fields are `Edm.Decimal`, so `div` does not truncate; any other operand, or a division by zero, gives `null`.
+- Date and duration arithmetic (OData v4): `duration'P1DT2H30M'` literals (`[-]P[nD][T[nH][nM][n.nS]]`; years and months refused, as `Edm.Duration` counts days and time only; a text holding such a duration also counts as one). A date plus or minus a duration gives a date (whole days), a timestamp plus or minus a duration a timestamp in UTC (`Z`, offsets in literals applied); a date or timestamp minus another a duration; durations add and subtract, multiply by a number, divide by a number (by 0: `null`). Durations compare as lengths of time and are written `P1DT2H0M0S`.
 - Functions (OData v4 canonical functions):
   - text: `contains`, `startswith`, `endswith`, `concat` (two arguments), `indexof` (0-based, -1 when absent), `substring(s, start)` and `substring(s, start, length)` (0-based), `tolower`, `toupper`, `trim`, `length`;
   - numbers: `round` (half away from zero), `floor`, `ceiling`;
@@ -176,8 +179,8 @@ The codes are FileMaker's; the HTTP statuses are chosen here (to verify).
 
 ## 9. Not yet
 
-- Date and duration arithmetic, and the canonical functions listed as not supported in §5.
-- The annotations of §3 not written (`ExternalSecurePath`, `ScriptID`, `AIAnnotation`, value lists as `EnumType`).
+- The canonical functions listed as not supported in §5.
+- The annotations of §3 not written (`ExternalSecurePath`, `AIAnnotation`, table comments).
 - External secure storage for a new container field (`externalSecurePath` is ignored: the field stores its files in the database).
 - Turning OData on and off through the Admin API (`/fmodata/config`).
 

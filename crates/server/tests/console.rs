@@ -60,9 +60,10 @@ fn json(b: &[u8]) -> Json {
     serde_json::from_slice(b).unwrap_or(Json::Null)
 }
 
-#[test]
-fn console_page_and_one_action() {
-    let (dir, _) = common::build("adm05-console");
+/// The common file hosted with the console and an administrator
+/// `admin` / `correct horse`; the address, the host, the folder.
+fn start(tag: &str) -> (SocketAddr, Arc<Host>, std::path::PathBuf) {
+    let (dir, _) = common::build(tag);
     let host = Arc::new(ok(Host::open_dir(&dir, basecraft_server::random_u64)));
     let acct = dir.with_extension("admin.json");
     ok(Account::save(&acct, "admin", "correct horse", 1000));
@@ -73,6 +74,184 @@ fn console_page_and_one_action() {
     let addr = ok(l.local_addr());
     let (cert, _) = ok(tls::self_signed(vec!["localhost".into()]));
     std::thread::spawn(move || http::serve(l, Arc::new(cert), config));
+    (addr, host, dir)
+}
+
+fn login(addr: SocketAddr) -> String {
+    let (st, _, b) = call(
+        addr,
+        "POST",
+        "/fmi/admin/api/v2/user/auth",
+        "Basic YWRtaW46Y29ycmVjdCBob3JzZQ==",
+        "",
+    );
+    assert_eq!(st, 200);
+    format!(
+        "Bearer {}",
+        json(&b)["response"]["token"].as_str().unwrap_or_default()
+    )
+}
+
+/// Skips a quoted string or a parenthesised group starting at `i` of
+/// `s`; the index after it.
+fn skip(s: &[u8], i: usize) -> usize {
+    match s[i] {
+        q @ (b'"' | b'\'' | b'`') => {
+            let mut j = i + 1;
+            while j < s.len() && s[j] != q {
+                j += if s[j] == b'\\' { 2 } else { 1 };
+            }
+            j + 1
+        }
+        b'(' => {
+            let mut j = i + 1;
+            while j < s.len() && s[j] != b')' {
+                j = skip(s, j);
+            }
+            j + 1
+        }
+        _ => i + 1,
+    }
+}
+
+/// A JavaScript path expression (`"/a/" + encodeURIComponent(x) + "?q"`)
+/// as a path: its string literals, every other term as `x`. A bare name
+/// is looked up as a `const` of the script.
+fn path_of(js: &str, expr: &str) -> Option<String> {
+    let expr = expr.trim();
+    if expr.chars().all(|c| c.is_alphanumeric() || c == '_') {
+        let def = js.split(&format!("const {expr} = ")).nth(1)?;
+        return path_of(js, def.split(';').next()?);
+    }
+    let b = expr.as_bytes();
+    let (mut out, mut i, mut term) = (String::new(), 0, String::new());
+    let flush = |t: &mut String, out: &mut String| {
+        let t2 = t.trim();
+        if let Some(lit) = t2.strip_prefix('"').and_then(|x| x.strip_suffix('"')) {
+            out.push_str(lit);
+        } else if !t2.is_empty() {
+            out.push('x');
+        }
+        t.clear();
+    };
+    while i < b.len() {
+        let j = skip(b, i);
+        if b[i] == b'+' {
+            flush(&mut term, &mut out);
+        } else {
+            term.push_str(&expr[i..j]);
+        }
+        i = j;
+    }
+    flush(&mut term, &mut out);
+    out.starts_with('/').then_some(out)
+}
+
+/// Every Admin API call the console's script makes, as (method, path
+/// under `/fmi/admin/api/v2`): `get("…")`, `act(…, "METHOD", path, …)`,
+/// `api("METHOD", path, …)` and `fetch(API + path, { method: "…" })`.
+fn script_calls(js: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let b = js.as_bytes();
+    // The argument starting at `i`: up to a comma or `)` at depth 0.
+    let arg = |mut i: usize| {
+        let start = i;
+        while i < b.len() && b[i] != b',' && b[i] != b')' {
+            i = skip(b, i);
+        }
+        &js[start..i]
+    };
+    for (at, _) in js.match_indices("get(\"/") {
+        if let Some(p) = path_of(js, arg(at + 4)) {
+            out.push(("GET".to_string(), p));
+        }
+    }
+    for m in ["GET", "POST", "PATCH", "DELETE"] {
+        for (at, _) in js.match_indices(&format!("\"{m}\", ")) {
+            if let Some(p) = path_of(js, arg(at + m.len() + 4)) {
+                out.push((m.to_string(), p));
+            }
+        }
+    }
+    for (at, _) in js.match_indices("fetch(API + ") {
+        let rest = &js[at..];
+        if rest.starts_with("fetch(API + path") {
+            continue;
+        }
+        let p = path_of(js, arg(at + 12));
+        let m = rest
+            .split("method: \"")
+            .nth(1)
+            .and_then(|r| r.split('"').next());
+        if let (Some(p), Some(m)) = (p, m) {
+            out.push((m.to_string(), p));
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Every action the console's script calls exists in the Admin API
+/// router: none gets the "not supported" reply (made-up ids, empty
+/// bodies).
+#[test]
+fn console_calls_exist_in_admin_api() {
+    let (addr, _, dir) = start("adm05-routes");
+    let (st, _, js) = call(addr, "GET", "/admin-console/console.js", "", "");
+    assert_eq!(st, 200);
+    let js = String::from_utf8_lossy(&js);
+    let calls = script_calls(&js);
+    // The parser found the script's calls (login, logout, the dashboard's
+    // eight reads, the file, client, schedule and Data API actions).
+    for want in [
+        ("POST", "/user/auth"),
+        ("DELETE", "/user/auth/x"),
+        ("GET", "/server/status"),
+        ("GET", "/fmdapi/config"),
+        ("PATCH", "/databases/x"),
+        ("DELETE", "/clients/x?graceTime=0"),
+        ("PATCH", "/schedules/x"),
+        ("POST", "/schedules/backup"),
+        ("POST", "/schedules/filemakerscript"),
+    ] {
+        assert!(
+            calls.iter().any(|(m, p)| (m.as_str(), p.as_str()) == want),
+            "{want:?} not found in {calls:?}"
+        );
+    }
+    assert!(calls.len() >= 15, "{calls:?}");
+    let tok = login(addr);
+    let unsupported = |m: &str, p: &str| {
+        let body = if m == "GET" || m == "DELETE" {
+            ""
+        } else {
+            "{}"
+        };
+        let auth = if p.starts_with("/user/auth") {
+            ""
+        } else {
+            &tok
+        };
+        let (st, _, b) = call(addr, m, &format!("/fmi/admin/api/v2{p}"), auth, body);
+        st == 501 || String::from_utf8_lossy(&b).contains("Not supported by basecraft-server")
+    };
+    // A route the router lacks is told apart.
+    assert!(unsupported("GET", "/no/such/route"));
+    for (m, p) in &calls {
+        // Logging out would end the token the other calls use.
+        if p.starts_with("/user/auth/") {
+            continue;
+        }
+        assert!(!unsupported(m, p), "{m} {p}: not in the Admin API");
+    }
+    assert!(!unsupported("DELETE", "/user/auth/x"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn console_page_and_one_action() {
+    let (addr, host, dir) = start("adm05-console");
 
     // The page, its style sheet and script, with a strict policy.
     let (st, heads, page) = call(addr, "GET", "/admin-console", "", "");
