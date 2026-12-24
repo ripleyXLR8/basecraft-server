@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use fmp12::security::LoginError;
+use fmp12::security::{Level, LoginError, MODIFIABLE, NO_ACCESS, RecordAccess};
 use fmp12::write::{Entry, Item};
 
 use crate::auth;
@@ -64,7 +64,7 @@ pub struct Session {
 
 #[derive(Default)]
 struct Open {
-    login: Option<fmp12::security::Session>,
+    login: Option<Login>,
     /// Account and password of the login: a server script logs in with
     /// them in its own session (scripts.md §2).
     // ponytail: kept in memory for the session's life, as the host needs
@@ -179,9 +179,73 @@ impl Session {
             .collect()
     }
 
-    fn logged_in(&self, file: u32) -> bool {
-        self.open.get(&file).is_some_and(|o| o.login.is_some())
+    fn login(&self, file: u32) -> Option<&Login> {
+        self.open.get(&file)?.login.as_ref()
     }
+
+    fn logged_in(&self, file: u32) -> bool {
+        self.login(file).is_some()
+    }
+
+    fn full_access(&self, file: u32) -> bool {
+        self.login(file).is_some_and(Login::full_access)
+    }
+}
+
+type Login = fmp12::security::Session;
+
+const CREATE: fn(&RecordAccess) -> Level = |a| a.create;
+const EDIT: fn(&RecordAccess) -> Level = |a| a.edit;
+const DELETE: fn(&RecordAccess) -> Level = |a| a.delete;
+
+/// Whether the account may do one of `actions` on records of `table`, and
+/// change `fields` there. FileMaker Pro makes these checks itself; the
+/// host does not rely on it. An action limited by a calculation passes.
+/// Values the file enters by itself may go into a field the account
+/// cannot modify. What FileMaker Server checks here is (to verify).
+// ponytail: limiting calculations are not evaluated, and reads are not
+// filtered; both need the record's values at each command.
+fn may(
+    st: &store::Store,
+    login: Option<&Login>,
+    table: &[u8],
+    actions: &[fn(&RecordAccess) -> Level],
+    fields: &BTreeSet<u32>,
+) -> bool {
+    let Some(l) = login else { return false };
+    if l.full_access() {
+        return true;
+    }
+    // Only a base table holds records: no other node of the file.
+    let node = [vec![3], vec![16], vec![5], table.to_vec()];
+    let Some(t) = fmp12::save::key_int(table).filter(|_| st.entries.iter().any(|e| e.path == node))
+    else {
+        return false;
+    };
+    let set = l.privileges();
+    let access = set.table(t);
+    let allowed = actions.iter().any(|a| a(&access) != Level::No)
+        && fields.iter().all(|&f| {
+            set.field(t, f) == MODIFIABLE || st.field(t, f).is_some_and(|d| enters_itself(&d))
+        });
+    // A script set to run with full access privileges runs in FileMaker
+    // Pro, which then sends its changes as the account's own.
+    allowed
+        || fmstore::scripts::read_scripts(st.file.bytes()).is_ok_and(|m| {
+            m.iter()
+                .any(|(id, s)| s.full_access() && set.script(*id) != NO_ACCESS)
+        })
+}
+
+/// A field whose value can change without the user typing it.
+fn enters_itself(f: &fmp12::schema::Field) -> bool {
+    f.kind() != fmp12::schema::FieldKind::Normal
+        || f.auto_stamp().is_some()
+        || f.auto_serial()
+        || f.auto_lookup()
+        || f.auto_constant()
+        || f.auto_calculation()
+        || f.auto_last_visited()
 }
 
 /// The error-information block left in upload and commit replies
@@ -271,11 +335,11 @@ pub fn perform(host: &Arc<Host>, s: &mut Session, server: &str, peer: &str, cmd:
         }
         (op, Some(f)) if s.logged_in(f.id) => match op {
             0x5C => download_list(f, &mut p),
-            0x58 => upload_binary(f, &mut p),
-            0x57 => adjust_refcount(f, &mut p),
+            0x58 => upload_binary(f, s, &mut p),
+            0x57 => adjust_refcount(f, s, &mut p),
             0x61 => verify_container(f, &mut p),
             0x5F => download_file(f, &mut p),
-            0x56 => query(f, &mut p),
+            0x56 => query(f, s, &mut p),
             0x59 => compare_mod_counts(f, &mut p),
             0x3C | 0x3D => lock(host, f, s, op, &mut p),
             0x0E => upload_temp(s, &h, &mut p),
@@ -283,8 +347,8 @@ pub fn perform(host: &Arc<Host>, s: &mut Session, server: &str, peer: &str, cmd:
             0x49 => update_table(f, s, &h, &mut p),
             0x46 => commit(host, f, s, &h, &mut p),
             0x67 => Some(Push::default().u32(0x15).done()),
-            0x47 => create_record(f, &mut p),
-            0x48 => next_serial(f, &mut p),
+            0x47 => create_record(f, s, &mut p),
+            0x48 => next_serial(f, s, &mut p),
             0x1E => perform_script(host, f, s, &h, &mut p),
             _ => None,
         },
@@ -675,7 +739,7 @@ fn download_list(f: &Hosted, p: &mut Pop) -> Option<Vec<u8>> {
 /// (zero), the open-storage folder as a text, the field key, the table
 /// key, u8, the error-information block and the container's stream. The
 /// reply names the container's id in the table's store.
-fn upload_binary(f: &Hosted, p: &mut Pop) -> Option<Vec<u8>> {
+fn upload_binary(f: &Hosted, s: &Session, p: &mut Pop) -> Option<Vec<u8>> {
     p.raw(16)?;
     let folder = p.text()?;
     let field = fmp12::path_int(p.key()?.first()?)?;
@@ -683,6 +747,10 @@ fn upload_binary(f: &Hosted, p: &mut Pop) -> Option<Vec<u8>> {
     p.u8()?;
     let item = store::parse_stream(&[], p.block()?).ok()?;
     let mut st = f.lock_store().ok()?;
+    if !may(&st, s.login(f.id), &table, &[CREATE, EDIT], &[field].into()) {
+        eprintln!("  container of field {field} refused: privileges");
+        return Some(code(err::NO_PRIVILEGE));
+    }
     match st.upload_binary(&table, field, &folder, &item) {
         Ok((id, again)) => {
             let note = if again { " (stored already)" } else { "" };
@@ -704,10 +772,16 @@ fn upload_binary(f: &Hosted, p: &mut Pop) -> Option<Vec<u8>> {
 
 /// `0x57` ADJUST_REFCOUNT: i32 change on top, the stored container's key;
 /// the reply is the new use count (containers.md §2).
-fn adjust_refcount(f: &Hosted, p: &mut Pop) -> Option<Vec<u8>> {
+fn adjust_refcount(f: &Hosted, s: &Session, p: &mut Pop) -> Option<Vec<u8>> {
     let delta = p.u32()? as i32;
     let key = p.key()?;
-    let n = f.lock_store().ok()?.adjust_refcount(&key, delta);
+    let mut st = f.lock_store().ok()?;
+    let acts = [CREATE, EDIT, DELETE];
+    if !may(&st, s.login(f.id), key.first()?, &acts, &[].into()) {
+        eprintln!("  use count of {} refused: privileges", show(&key));
+        return Some(code(err::NO_PRIVILEGE));
+    }
+    let n = st.adjust_refcount(&key, delta);
     eprintln!("  use count of {} {delta:+} -> {n:?}", show(&key));
     Some(Push::default().u32(n.unwrap_or(0)).done())
 }
@@ -746,14 +820,19 @@ fn download_file(f: &Hosted, p: &mut Pop) -> Option<Vec<u8>> {
     }
 }
 
-/// `0x56`: a query program (find.md); the reply is its node `[3]`.
-fn query(f: &Hosted, p: &mut Pop) -> Option<Vec<u8>> {
+/// `0x56`: a query program (find.md); the reply is its node `[3]`. Steps
+/// that change the file's structure: full access only, as for `upload`.
+fn query(f: &Hosted, s: &Session, p: &mut Pop) -> Option<Vec<u8>> {
     p.u8()?;
     let program = store::parse_stream(&[], p.block()?).ok()?;
     if std::env::var_os("BASECRAFT_LOG_QUERIES").is_some() {
         for e in &program {
             eprintln!("    {} {:02x?}", show(&e.path), e.item);
         }
+    }
+    if !s.full_access(f.id) && crate::find::changes_structure(&program) {
+        eprintln!("  query refused: it changes the structure");
+        return Some(code(err::NO_PRIVILEGE));
     }
     let b = f.lock_store().ok()?.query(&program)?;
     eprintln!("  query -> {}", brief(&b));
@@ -883,12 +962,7 @@ fn upload_temp(s: &mut Session, h: &Header, p: &mut Pop) -> Option<Vec<u8>> {
 /// (empty), u16 `ff ff`, 16 zero octets, u32 length and the stream.
 /// Structure changes: full access only.
 fn upload(f: &Hosted, s: &mut Session, h: &Header, p: &mut Pop) -> Option<Vec<u8>> {
-    let full = s
-        .open
-        .get(&h.file)
-        .and_then(|o| o.login.as_ref())
-        .is_some_and(|l| l.full_access());
-    if !full {
+    if !s.full_access(h.file) {
         return Some(code(err::NO_PRIVILEGE));
     }
     let key = p.key()?;
@@ -934,7 +1008,11 @@ fn compare_mod_counts(f: &Hosted, p: &mut Pop) -> Option<Vec<u8>> {
 }
 
 /// `0x49` UPDATE_TABLE: the table key; the reply is empty (schema.md §4).
+/// It ends a structure change: full access only.
 fn update_table(f: &Hosted, s: &mut Session, h: &Header, p: &mut Pop) -> Option<Vec<u8>> {
+    if !s.full_access(h.file) {
+        return Some(code(err::NO_PRIVILEGE));
+    }
     let table = p.key()?.into_iter().next()?;
     match f.lock_store().ok()?.update_table(&table) {
         Ok(computed) => {
@@ -965,7 +1043,27 @@ fn commit(host: &Host, f: &Hosted, s: &mut Session, h: &Header, p: &mut Pop) -> 
     let open = s.open.get_mut(&h.file)?;
     let mut st = f.lock_store().ok()?;
     let t = std::time::Instant::now();
-    let result = st.commit(&open.uploads, &changes);
+    // Judged by what the file holds, not by what the list says.
+    let allowed = |c: &Change| {
+        let rec = [
+            c.table.clone(),
+            vec![5],
+            fmp12::save::path_elem(c.record),
+        ];
+        let l = open.login.as_ref();
+        if c.delete || l.is_some_and(Login::full_access) {
+            return may(&st, l, &c.table, &[DELETE], &[].into());
+        }
+        let (exists, fields) = st.changed_fields(&open.uploads, &rec);
+        let act = if exists { EDIT } else { CREATE };
+        may(&st, l, &c.table, &[act], &fields)
+    };
+    let refused = !changes.iter().all(allowed);
+    let result = if refused {
+        Err("the account's privileges do not allow it".into())
+    } else {
+        st.commit(&open.uploads, &changes)
+    };
     let took = t.elapsed();
     let recs: Vec<Key> = changes
         .iter()
@@ -989,7 +1087,11 @@ fn commit(host: &Host, f: &Hosted, s: &mut Session, h: &Header, p: &mut Pop) -> 
         }
         Err(e) => {
             eprintln!("  commit {changes:?} refused: {e}");
-            Some(code(err::FILE_LOCKED))
+            Some(code(if refused {
+                err::NO_PRIVILEGE
+            } else {
+                err::FILE_LOCKED
+            }))
         }
     }
 }
@@ -1115,8 +1217,10 @@ fn perform_script(
     let wait = req.wait;
     let (account, password) = s.open.get(&h.file)?.creds.clone()?;
     eprintln!(
-        "  perform script {} on server, parameter {:?}, wait {}",
-        req.script, req.parameter, req.wait
+        "  perform script {} on server, parameter of {} characters, wait {}",
+        req.script,
+        req.parameter.chars().count(),
+        req.wait
     );
     if f.state() == FileState::Paused {
         return Some(code(err::FILE_LOCKED));
@@ -1134,10 +1238,10 @@ fn perform_script(
         };
         let ran = crate::scripts::run(f, owner, &account, &password, &req);
         eprintln!(
-            "  server script {} ended: error {}, result {:?}, {} record(s) changed",
+            "  server script {} ended: error {}, result of {} characters, {} record(s) changed",
             req.script,
             ran.error,
-            ran.result,
+            ran.result.chars().count(),
             ran.changes.len()
         );
         for (c, k) in &ran.changes {
@@ -1196,11 +1300,16 @@ fn perform_script(
 }
 
 /// `0x47`: a new record id for a table.
-fn create_record(f: &Hosted, p: &mut Pop) -> Option<Vec<u8>> {
+fn create_record(f: &Hosted, s: &Session, p: &mut Pop) -> Option<Vec<u8>> {
     p.u32()?;
     p.u32()?;
     let table = p.key()?.into_iter().next()?;
-    let id = f.lock_store().ok()?.new_record_id(&table);
+    let mut st = f.lock_store().ok()?;
+    if !may(&st, s.login(f.id), &table, &[CREATE], &[].into()) {
+        eprintln!("  new record in {} refused: privileges", show(&[table]));
+        return Some(code(err::NO_PRIVILEGE));
+    }
+    let id = st.new_record_id(&table);
     eprintln!("  new record {id} in {}", show(&[table]));
     Some(
         Push::default()
@@ -1211,13 +1320,18 @@ fn create_record(f: &Hosted, p: &mut Pop) -> Option<Vec<u8>> {
 }
 
 /// `0x48`: the next value of a serial-number field.
-fn next_serial(f: &Hosted, p: &mut Pop) -> Option<Vec<u8>> {
+fn next_serial(f: &Hosted, s: &Session, p: &mut Pop) -> Option<Vec<u8>> {
     p.u32()?;
     p.u32()?;
     p.u32()?;
     let field = fmp12::path_int(p.key()?.first()?)?;
     let table = p.key()?.into_iter().next()?;
-    match f.lock_store().ok()?.next_serial(&table, field) {
+    let mut st = f.lock_store().ok()?;
+    if !may(&st, s.login(f.id), &table, &[CREATE, EDIT], &[].into()) {
+        eprintln!("  serial of field {field} refused: privileges");
+        return Some(code(err::NO_PRIVILEGE));
+    }
+    match st.next_serial(&table, field) {
         Ok(v) => {
             eprintln!("  serial of field {field}: {v:?}");
             Some(Push::default().u32(0).text(&v).done())
@@ -1306,6 +1420,48 @@ mod tests {
 
         fn table(&self) -> Vec<u8> {
             fmp12::save::path_elem(self.fx.table)
+        }
+
+        /// A session logged in as `account`.
+        fn session(&self, account: &str) -> Session {
+            let mut s = Session::new(SALT);
+            self.open(&mut s);
+            assert_eq!(self.login(&mut s, account, "test123")[..3], [0, 9, 1]);
+            s
+        }
+
+        /// commands.md `0x0E`: the record's entries under `[T].[5]`.
+        fn upload_record(&self, s: &mut Session, rec: u8, values: &[(u32, &str)]) {
+            let mut b = vec![0x20, rec, 0x80];
+            for (f, v) in values {
+                b.extend(fmp12::write::encode(&Item::Kv {
+                    key: *f,
+                    data: fmp12::save::encode_text(v),
+                }));
+            }
+            b.extend([0x02, 0xfc, 0x01, 0x01, 0x40, 0x40]);
+            let mut st = Push::default();
+            st.data(&b)
+                .raw(&[0; 16])
+                .u16(0xffff)
+                .u32(0x82)
+                .key(&[self.table(), vec![5]]);
+            assert_eq!(self.run(s, 0x0E, &st.done()), DONE);
+        }
+
+        /// `0x46` with `list` under `[T].[5]`.
+        fn commit(&self, s: &mut Session, list: &[u8]) -> Vec<u8> {
+            let tp = self.table();
+            let mut b = vec![0x80, 0x28, tp[0], tp[1], 0x80, 0x20, 0x05, 0x80];
+            b.extend(list);
+            b.extend([0x40, 0x40, 0x40]);
+            let mut st = Push::default();
+            st.data(&b).raw(&[0; 16]).u16(0xffff).u16(1).u32(3);
+            self.run(s, 0x46, &st.done())
+        }
+
+        fn on_disk(&self) -> Vec<u8> {
+            std::fs::read(self.dir.join("Test.fmp12")).unwrap_or_else(|e| panic!("{e}"))
         }
 
         fn download(&self, s: &mut Session, key: &[Vec<u8>]) -> Vec<u8> {
@@ -1751,35 +1907,9 @@ mod tests {
         t.login(&mut s, "Admin", "test123");
         let fx = &t.fx;
         let tp = t.table();
-        let e = |f: u32, v: &str| {
-            fmp12::write::encode(&Item::Kv {
-                key: f,
-                data: fmp12::save::encode_text(v),
-            })
-        };
-        let upload = |s: &mut Session, rec: u8, values: &[(u32, &str)]| {
-            // commands.md `0x0E`: the record's entries under `[T].[5]`.
-            let mut b = vec![0x20, rec, 0x80];
-            for (f, v) in values {
-                b.extend(e(*f, v));
-            }
-            b.extend([0x02, 0xfc, 0x01, 0x01, 0x40, 0x40]);
-            let mut st = Push::default();
-            st.data(&b)
-                .raw(&[0; 16])
-                .u16(0xffff)
-                .u32(0x82)
-                .key(&[tp.clone(), vec![5]]);
-            assert_eq!(t.run(s, 0x0E, &st.done()), DONE);
-        };
-        let commit = |s: &mut Session, list: &[u8]| {
-            let mut b = vec![0x80, 0x28, tp[0], tp[1], 0x80, 0x20, 0x05, 0x80];
-            b.extend(list);
-            b.extend([0x40, 0x40, 0x40]);
-            let mut st = Push::default();
-            st.data(&b).raw(&[0; 16]).u16(0xffff).u16(1).u32(3);
-            t.run(s, 0x46, &st.done())
-        };
+        let upload =
+            |s: &mut Session, rec: u8, values: &[(u32, &str)]| t.upload_record(s, rec, values);
+        let commit = |s: &mut Session, list: &[u8]| t.commit(s, list);
         // Edit record 2's City, as in the live session.
         upload(
             &mut s,
@@ -1964,6 +2094,124 @@ mod tests {
             q(&mut s, &[(1, step(0x0C, vec![(3, path(&[2, 3]))]))], &es),
             [2]
         );
+    }
+
+    /// Steps of a query program that write (schema.md §5) need full access,
+    /// as `UPLOAD_TO_HOST` does.
+    #[test]
+    fn writing_query_steps_need_full_access() {
+        let t = setup("sec-query");
+        let comp = |p: &[u8]| p.iter().flat_map(|c| [1, *c]).collect::<Vec<u8>>();
+        let kv = |k: u32, v: Vec<u8>| fmp12::write::encode(&Item::Kv { key: k, data: v });
+        let run = |s: &mut Session, step: Vec<u8>, input: &[u8]| {
+            let mut b = vec![0x80, 0x20, 1, 0x80, 0x20, 1, 0x80];
+            b.extend(step);
+            b.extend([0x40, 0x40]);
+            b.extend(input);
+            b.push(0x40);
+            let mut st = Push::default();
+            st.data(&b).raw(&[0; 16]).u16(0xffff).u8(0);
+            t.run(s, 0x56, &st.done())
+        };
+        let font = [
+            0x20, 2, 0x80, 0x20, 1, 0x80, 0x28, 0x80, 0x05, 0x80, 0x04, 0x03, 0x0e, 0x3b, 0x32,
+            0x35, 0x37, 0x3b, 0x40, 0x40, 0x40,
+        ];
+        let insert = [
+            kv(0, vec![0x28]),
+            kv(1, comp(&[2, 1])),
+            kv(2, comp(&[25, 5])),
+        ]
+        .concat();
+        let alloc = [kv(0, vec![0x2b]), kv(10, vec![1, 4]), kv(13, comp(&[3, 1]))].concat();
+        let exists = [
+            kv(0, vec![0x29]),
+            kv(1, comp(&[38])),
+            kv(2, comp(&[3, 1])),
+        ]
+        .concat();
+        let before = t.on_disk();
+        let mut u = t.session("user");
+        assert_eq!(run(&mut u, insert, &font), code(err::NO_PRIVILEGE));
+        assert_eq!(run(&mut u, alloc, &[]), code(err::NO_PRIVILEGE));
+        assert!(before == t.on_disk());
+        // Reading steps go on.
+        assert_eq!(run(&mut u, exists, &[])[..2], [0x80, 0x20]);
+    }
+
+    /// Record commands follow the privilege set's table and field rights.
+    #[test]
+    fn record_commands_follow_the_privilege_set() {
+        let t = setup("sec-records");
+        let fx = &t.fx;
+        let refused = code(err::NO_PRIVILEGE);
+        let edit = |r: u8| [&[0x20, r, 0x80][..], &[0x40]].concat();
+        let ada = |city| [(fx.id, "1"), (fx.name, "Ada"), (fx.city, city)];
+        let before = t.on_disk();
+        let mut v = t.session("view");
+        let mut st = Push::default();
+        st.key(&[t.table()]).u32(1).u32(4);
+        let create = st.done();
+        assert_eq!(t.run(&mut v, 0x47, &create), refused);
+        t.upload_record(&mut v, 4, &[(fx.name, "New")]);
+        assert_eq!(t.commit(&mut v, &[0x01, 0x04, 0x01]), refused);
+        t.upload_record(&mut v, 1, &ada("Paris"));
+        assert_eq!(t.commit(&mut v, &edit(1)), refused);
+        assert_eq!(t.commit(&mut v, &[0x01, 0x01, 0x03]), refused);
+        let mut st = Push::default();
+        st.key(&[t.table(), vec![31], vec![5], vec![1]])
+            .u32(u32::MAX);
+        assert_eq!(t.run(&mut v, 0x57, &st.done()), refused);
+        let mut st = Push::default();
+        st.data(&[0x80, 0x40])
+            .u8(0)
+            .key(&[t.table()])
+            .key(&[fmp12::save::path_elem(fx.name)])
+            .text("")
+            .raw(&[0; 16]);
+        assert_eq!(t.run(&mut v, 0x58, &st.done()), refused);
+        assert!(before == t.on_disk());
+
+        // A view-only field: refused when its value changes, and only then.
+        let mut n = t.session("nocity");
+        t.upload_record(&mut n, 1, &ada("Paris"));
+        assert_eq!(t.commit(&mut n, &edit(1)), refused);
+        assert!(before == t.on_disk());
+        let same = [(fx.id, "1"), (fx.name, "Ada L."), (fx.city, "London")];
+        t.upload_record(&mut n, 1, &same);
+        assert_eq!(t.commit(&mut n, &edit(1)), DONE);
+
+        // Data entry: records yes, other nodes of the file no.
+        let mut u = t.session("user");
+        t.upload_record(&mut u, 1, &ada("Paris"));
+        assert_eq!(t.commit(&mut u, &edit(1)), DONE);
+        assert_eq!(t.commit(&mut u, &[0x01, 0x03, 0x03]), DONE);
+        let before = t.on_disk();
+        let list = [0x80, 0x20, 0x19, 0x80, 0x20, 5, 0x80, 1, 1, 3, 0x40, 0x40, 0x40];
+        let mut st = Push::default();
+        st.data(&list).raw(&[0; 16]).u16(0xffff).u16(1).u32(3);
+        assert_eq!(t.run(&mut u, 0x46, &st.done()), refused);
+        assert!(before == t.on_disk());
+    }
+
+    /// A script that runs with full access privileges makes FileMaker Pro
+    /// send changes beyond the account's own rights: an account that may
+    /// run one is not refused.
+    #[test]
+    fn full_access_scripts_may_commit() {
+        let edit = [0x20, 1, 0x80, 0x40];
+        for (flags, want) in [(0u32, code(err::NO_PRIVILEGE)), (1, DONE.to_vec())] {
+            let t = with_scripts("sec-elevated");
+            // Script 1, key F1: "Run with full access privileges".
+            let key = vec![vec![17], vec![5], vec![1], vec![0xf1]];
+            let put = Upload::Put(flags.to_be_bytes().to_vec());
+            if let Ok(mut st) = t.host.files[0].lock_store() {
+                st.upload(&key, put).unwrap_or_else(|e| panic!("{e}"));
+            }
+            let mut n = t.session("nocity");
+            t.upload_record(&mut n, 1, &[(t.fx.name, "Ada"), (t.fx.city, "Paris")]);
+            assert_eq!(t.commit(&mut n, &edit), want, "{flags}");
+        }
     }
 
     /// Replays QUERY requests captured between FileMaker Pro and FileMaker
@@ -2616,6 +2864,10 @@ mod tests {
         assert_eq!(std::mem::take(&mut s.back), [idx, done.clone()].concat());
         t.run(&mut s, 0x1E, &psos(4, "", true));
         assert_eq!(std::mem::take(&mut s.back), done);
+        // A script the account has no access to does not run.
+        let mut v = t.session("view");
+        let r = t.run(&mut v, 0x1E, &psos(1, "abc", true));
+        assert_eq!(reply(&r), (String::new(), 9, Some(0)));
         // maxPSOS (ADM-01): 0 refuses every run with 812; nothing runs.
         t.host.set_max_psos(0);
         let r = t.run(&mut s, 0x1E, &psos(2, "1", true));

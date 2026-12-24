@@ -705,6 +705,15 @@ fn perform_finds(
     id: u32,
     parameter: &str,
 ) -> (script::Outcome, Window, BTreeSet<(u32, u32)>) {
+    // The engine checks the scripts a script calls, not the first one.
+    if db.script_access(id) == fmp12::security::NO_ACCESS {
+        let out = script::Outcome {
+            result: Value::empty(),
+            last_error: engine::PRIVILEGES,
+            halted: false,
+        };
+        return (out, window, BTreeSet::new());
+    }
     let mut host = ServerHost {
         db,
         window,

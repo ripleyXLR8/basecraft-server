@@ -776,6 +776,30 @@ impl Store {
         Ok(())
     }
 
+    /// Whether the file has the record `rec` (`[T].[5].[R]`), and the
+    /// fields whose stored value `uploads` would change in it.
+    pub fn changed_fields(&self, uploads: &[Entry], rec: &[Vec<u8>]) -> (bool, BTreeSet<u32>) {
+        let old: BTreeMap<_, _> = fmstore::tree::scan_under(self.file.bytes(), rec)
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        let new: BTreeMap<_, _> = uploads
+            .iter()
+            .filter(|e| e.path.starts_with(rec))
+            .filter_map(entry_item)
+            .collect();
+        let fields = old
+            .iter()
+            .filter(|(k, v)| new.get(k) != Some(v))
+            .chain(new.iter().filter(|(k, _)| !old.contains_key(k)))
+            .filter_map(|(k, _)| fmstore::record::parse_field_key(k.full.get(rec.len())?))
+            .map(|(f, _)| u32::from(f))
+            // Not a field: the record's own values, its count among them.
+            .filter(|&f| key_int(&rec[0]).is_some_and(|t| self.field(t, f).is_some()))
+            .collect();
+        (!old.is_empty(), fields)
+    }
+
     /// The commit's file, written in place: the changed leaf items only
     /// (`fmstore::update::apply`), the record-id set edited entry by entry
     /// (`fmstore::postings`), the indexes updated for the changed records

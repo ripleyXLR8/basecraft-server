@@ -143,6 +143,16 @@ pub fn run(st: &mut Store, program: &[Entry]) -> Option<Vec<u8>> {
     Some(store::stream(es.iter(), 1))
 }
 
+/// The program holds a step that writes: an insertion or a new id.
+pub fn changes_structure(program: &[Entry]) -> bool {
+    steps(program).values().any(|step| {
+        matches!(
+            step.get(&0).and_then(|v| v.first()),
+            Some(&(INSERT | ALLOCATE))
+        )
+    })
+}
+
 /// A structure step (schema.md §5): `0x2A` reads a value (key 1: the
 /// node's path, then the value key), `0x29` tells whether a node exists
 /// (key 1), `0x2B` allocates a catalogue id (key 10: the catalogue C, a

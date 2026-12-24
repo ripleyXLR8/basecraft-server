@@ -3,7 +3,9 @@
 //! both with password `test123` and the `fmapp` extended privilege, and
 //! `nofmapp` (full access, no `fmapp`); for SEC-01, `off` (inactive), `chg`
 //! (must change its password) and `idle` (set "Idle": data entry, with
-//! "Disconnect user from server when idle"), all with `fmapp`.
+//! "Disconnect user from server when idle"), `view` (set "View": records
+//! view only, no layout or script) and `nocity` (set "No city": City view
+//! only), all with `fmapp`.
 
 #![allow(dead_code)]
 
@@ -12,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 use fmp12::schema::DataType;
 use fmp12::schema_edit::{Editor, FieldSpec};
-use fmp12::security::{self, Account, Security};
+use fmp12::security::{self, Account, RecordAccess, Security, TableAccess};
 
 pub struct Fixture {
     pub table: u32,
@@ -104,9 +106,31 @@ fn write(path: &Path) -> Fixture {
     idle.set_flag(security::flag::NO_IDLE_DISCONNECT, false);
     let idle = new.add_set(idle);
     new.add_account(Account::new("idle", "test123", idle));
+    let mut view = sec.set(entry).cloned().unwrap_or_default();
+    view.name = "View".into();
+    view.records = Some(RecordAccess::VIEW);
+    view.tables.clear();
+    view.items.clear();
+    for cat in [security::LAYOUTS, security::SCRIPTS] {
+        view.set_item(cat, None, security::NO_ACCESS, security::NO_ACCESS);
+    }
+    let view = new.add_set(view);
+    new.add_account(Account::new("view", "test123", view));
+    let mut nocity = sec.set(entry).cloned().unwrap_or_default();
+    nocity.name = "No city".into();
+    nocity.tables = BTreeMap::from([(
+        table,
+        TableAccess {
+            access: RecordAccess::ALL,
+            fields: BTreeMap::from([(city, security::VIEW_ONLY)]),
+            limits: Default::default(),
+        },
+    )]);
+    let nocity = new.add_set(nocity);
+    new.add_account(Account::new("nocity", "test123", nocity));
     for x in new.extended.iter_mut() {
         if x.keyword == "fmapp" {
-            x.sets.extend([full, entry, idle]);
+            x.sets.extend([full, entry, idle, view, nocity]);
         } else {
             x.sets.remove(&bare);
         }
