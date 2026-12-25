@@ -2342,7 +2342,7 @@ fn run_script(cfg: &Config, s: &Session, name: &str, req_body: &[u8]) -> R<Reply
         let mut w = Window::new(db, l.0);
         w.found = (0..db.table_of(l.1).map_or(0, |t| t.records.len())).collect();
         w.current = 0;
-        let (o, _) = scripts::perform(db, &mut eng, w, id, &param);
+        let (o, _) = scripts::perform(db, &mut eng, w, id, &param)?;
         let mut res = json!({"code": o.last_error});
         let result = o.result.to_text();
         if !result.is_empty() {

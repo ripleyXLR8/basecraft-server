@@ -322,7 +322,7 @@ fn connection(link: &Link, config: &Arc<Config>) -> io::Result<()> {
             let reply = if req.path.starts_with("/fmi/odata/") {
                 crate::odata::handle(config, &dreq)
             } else if req.path.starts_with("/fmi/admin/") {
-                crate::admin::handle(config, &dreq, local)
+                crate::admin::handle(config, &dreq, Some(from))
             } else if req.path.starts_with("/fmi/") {
                 dataapi::handle(config, &dreq)
             } else {

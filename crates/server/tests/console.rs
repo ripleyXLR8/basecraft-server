@@ -214,6 +214,8 @@ fn console_calls_exist_in_admin_api() {
         ("PATCH", "/schedules/x"),
         ("POST", "/schedules/backup"),
         ("POST", "/schedules/filemakerscript"),
+        ("PATCH", "/server/config/general"),
+        ("PATCH", "/server/config/security"),
     ] {
         assert!(
             calls.iter().any(|(m, p)| (m.as_str(), p.as_str()) == want),
@@ -277,6 +279,41 @@ fn console_page_and_one_action() {
     ] {
         assert!(js.contains(used), "script uses {used}");
     }
+    // What the page needs for the keyboard and a screen reader, the
+    // password of an encrypted file, local dates; no UTC date.
+    for used in [
+        "aria-label",
+        "aria-current",
+        "\"alert\"",
+        "data-row",
+        "saveKey",
+        "decryptHint",
+        "getDate()",
+        "s.lastError",
+    ] {
+        assert!(js.contains(used), "script uses {used}");
+    }
+    assert!(!js.contains("toISOString().slice"));
+    // The settings form offers each general setting except those without
+    // effect (docs/admin/settings.md).
+    let (_, _, b) = call(
+        addr,
+        "GET",
+        "/fmi/admin/api/v2/server/config/general",
+        &login(addr),
+        "",
+    );
+    let offered = js
+        .split_once("const SETTINGS = {")
+        .and_then(|(_, t)| t.split_once("};"))
+        .map_or("", |(t, _)| t);
+    let general = json(&b)["response"].clone();
+    assert!(general["maxFiles"].is_number(), "{general}");
+    for k in general.as_object().into_iter().flatten().map(|(k, _)| k) {
+        let effect = k != "cacheSize" && !k.starts_with("autostart");
+        assert_eq!(offered.contains(&format!("  {k}: ")), effect, "{k}");
+    }
+    assert!(js.contains("filter(([k]) => SETTINGS[k])"));
     // The script's helpers are declared once (a second `function files`
     // once hid the first).
     for f in ["files", "scope", "schedules", "fill"] {

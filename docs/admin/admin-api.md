@@ -14,7 +14,7 @@ The FileMaker Admin API v2 lets a script or tool administer the server over HTTP
 
 - `POST /user/auth` with `Authorization: Basic <name:password>` of the server administrator returns `response.token`.
 - Every other call carries `Authorization: Bearer <token>`.
-- A token lapses 15 minutes after the last call that used it, or when `DELETE /user/auth/{token}` ends it. Each login opens a new session.
+- A token lapses 15 minutes after the last call that used it (in basecraft-server, after the end of that call: one that waits for a grace time does not lose it), or when `DELETE /user/auth/{token}` ends it. Each login opens a new session.
 
 ### 1.3 Calls
 
@@ -78,7 +78,7 @@ What a role may do:
 | Schedule changes | `sched_pri`; or `sched_backup_pri` for backup schedules, `sched_script_pri` for script schedules (verify, message and system-script schedules need `sched_pri`) |
 | Server status, settings, roles, root administrator, certificates | the root administrator only |
 
-A role whose `homeFolder` is not empty sees only the databases whose folder (as `GET /databases` shows it, `filewin:/…` or `filelinux:…`) is it or a folder in it; the others are neither listed nor reachable by id. A refused call gets 403 with code `9`.
+A role whose `homeFolder` is not empty sees only the databases whose folder (as `GET /databases` shows it, `filewin:/…` or `filelinux:…`) is it or is inside it (`…/Data` does not cover `…/Data2`), additional database folders included; the others are neither listed nor reachable by id. Of the clients, it sees, disconnects and sends messages to those with one of its files open, and only its files are listed for them. `POST /databases/upload` needs a home folder that holds the main database folder. A refused call gets 403 with code `9`.
 
 - **Lock-out.** After 5 failed logins in a row with the same name (each within 5 minutes of the one before; `--lockout` and `--lockout-minutes` change both, as for FileMaker Pro clients, [security.md](security.md) §2.7), that name gets 401 with code `214` ("Too many login attempts"), right password or not, until 5 minutes after its last failure. Other names are not affected.
 
@@ -105,11 +105,11 @@ A role whose `homeFolder` is not empty sees only the databases whose folder (as 
 |---|---|
 | `GET /server/metadata` | `serverName`, `serverID`, `productName`, `version` (field names to verify) |
 | `GET /server/status` | `RUNNING` or `STOPPED` |
-| `PATCH /server/status` | `STOPPED` closes every file and disconnects their clients; `RUNNING` opens every file again. While stopped, `OPENED` gets 409 |
+| `PATCH /server/status` | `STOPPED` closes every file and disconnects their clients, after `graceTime` seconds (a whole number, as a number or text; 0 when absent, FileMaker Server's default to verify; anything else: 400, code `960`, nothing closed) or as soon as no client has a file open; `messageText` is logged; `RUNNING` opens every file again. While stopped, `OPENED` gets 409 |
 | `GET`, `PATCH /server/config/general` | the `general` section of the settings ([settings.md](settings.md)): `cacheSize`, `maxFiles`, `maxProConnections` (0 for no limit), `maxPSOS`, the start-up switches, `useSchedules`. A `PATCH` checks every value against its bounds (one out of bounds or an unknown field: 400, code `960`, nothing changed), saves the settings file and answers the whole section. `maxProConnections` (`--max-clients`) applies at once to new logins; `useSchedules` false stops schedules from running at their times (Run Now still works; 409 when the server has no schedules); the rest apply at the next start |
 | `GET`, `PATCH /server/config/security` | `requireSecureDB`: password-protected databases only ([settings.md](settings.md)); applies to the next open. `denyGuestAndAutoLogin`: guest and automatic login denied ([security.md](security.md) §2.9), applied at once. Other fields: 400 |
 | `GET`, `PATCH /fmdapi/config` | `enabled`, saved in the settings. Turned off, every Data API call gets HTTP 503 with code `3` (FileMaker Server's reply to verify) |
-| `POST /server/backup` | basecraft-server's own, not in FileMaker Server's API (used by `fmsadmin backup`): backs up now into the default backup folder, or `folder` (an absolute path), every hosted file, or those of `databases`, with `keep`, `clone`, `verify`; answers `folder`, `databases` and `failed` |
+| `POST /server/backup` | basecraft-server's own, not in FileMaker Server's API (used by `fmsadmin backup`): backs up now into the default backup folder, or `folder` (an absolute path, `filewin:/…` and `filelinux:…` included), every hosted file, or those of `databases`, with `keep`, `clone`, `verify`; answers `folder`, `databases` and `failed` |
 | `DELETE /server/backup` | ours (`fmsadmin cancel backup`): cancels the running backup; answers `cancelled` (false when none runs) |
 | `POST /server/verify` | ours (`fmsadmin verify`): the consistency check of each open or paused file, or those of `databases`; answers `databases` (checked) and `failed` |
 
@@ -118,23 +118,23 @@ The network access settings of [security.md](security.md) (address lists, idle t
 ### 2.4 Databases
 
 - `GET /databases` lists the hosted files: `status` is `NORMAL` (open), `PAUSED` or `CLOSED` (spelling to verify), `clients` counts the FileMaker Pro sessions that have the file open, `enabledExtPrivileges` the extended privileges given to at least one privilege set, `folder` the database folder as a `filewin:/` or `filelinux:` path. `isEncrypted`, `hasSavedDecryptKey` and `decryptHint` describe encrypted files (SEC-04).
-- `PATCH /databases/{id}`: `OPENED`, `PAUSED`, `RESUMED` and `CLOSED` follow HOST-01's states; `FLUSHED` succeeds on an open or paused file (every commit is already on disk); `PRESNAPSHOT` gets 400. The call returns once it is done. `messageText` is logged.
+- `PATCH /databases/{id}`: `OPENED`, `PAUSED`, `RESUMED` and `CLOSED` follow HOST-01's states; `FLUSHED` succeeds on an open or paused file (every commit is already on disk); `PRESNAPSHOT` gets 400. The call returns once it is done. `CLOSED` waits up to `graceTime` seconds (0 by default; checked as for `PATCH /server/status`) for the clients to close the file themselves. `messageText` is logged.
 - **Encrypted files** (SEC-04, [security.md](security.md) §2.8). `OPENED` takes `key`, the encryption password, and `saveKey`: `true` writes it to the key file (`--ear-keys`, 400 without one), `false` removes it from there. Without `key` the saved password is used; with neither, or with a wrong one, the call gets 400 and the file stays closed (the reference says FileMaker Server answers 0 even for a wrong key; basecraft-server says so instead). `PATCH /databases` with `OPENED` leaves encrypted files it cannot open closed.
 - **Close.** The file stops taking commands, and every FileMaker Pro session that has it open is disconnected as in §2.5. Its Data API sessions get errors until it opens again. A session that tries to open it gets "file not found".
 - `PATCH /databases` does the same for every file and lists each one's new status. A file whose state does not allow the change is left as it is.
-- **Download.** `GET /databases/{id}` sends the file as of its last commit, read under its store lock (clients go on working), in a zip archive holding `<name>.fmp12`, stored without compression. Files of 4 GB or more are refused (500).
+- **Download.** `GET /databases/{id}` sends the file as of its last commit, read under its store lock (clients go on working), in a zip archive holding `<name>.fmp12`, stored without compression. An encrypted file is sent as it is on disk, encrypted, open or not. Files of 4 GB or more are refused (500).
 - **Upload.** `POST /databases/upload` takes the `uploadFile` part of a `multipart/form-data` body. `uploadDest` must name the database folder (empty, `Databases`, or the folder's path). The file must open with BaseCraft's reader; it is written into the database folder under its own name (folder parts dropped), never over an existing file, nor under the name of a hosted file in any database folder, in any case (409). The running server hosts it at once, like a file dropped into the folder (HOST-01): closed, or opened when `openOnServer` is `true` (the reference's default is `false`). The reply's `database` gives its `filename`, `id` and `status` (`CLOSED` or `NORMAL`). An `EARKey` (encrypted file) gets 501. The body limit is `--max-body-mb`.
 - **Removal.** `DELETE /databases/{id}` needs a closed file (409 otherwise). The file moves into `Removed_by_admin/` inside the database folder, under a new name (`Name 2.fmp12`…) if that one is taken. Nothing is deleted, and nothing moves outside the database folder. The file is no longer listed or opened. Hosting it again means moving it back and restarting.
 
 ### 2.5 Clients
 
 - `GET /clients` lists the FileMaker Pro sessions connected on port 5003: `id` is the connection id, `userName` the user name sent at login, `computerName` and `appVersion` come from `Connect`, `guestFiles` lists the open files with the account and privilege set of each. `fmproCount` counts them; the other counts are 0. Data API sessions are not listed.
-- `DELETE /clients/{id}` sends a GIOP CloseConnection, closes the TCP connection and ends the session: its locks go, and its connection id is refused afterwards, so it cannot resume ([notifications.md](../protocol/notifications.md) §5). With `graceTime` (seconds) this happens after that delay. FileMaker Pro 26 does connect again by itself at its next action and logs in with the account it used, so the user sees nothing (checked); FileMaker Server's own disconnection message, which would close the file in the client, was not captured.
+- `DELETE /clients/{id}` sends a GIOP CloseConnection, closes the TCP connection and ends the session: its locks go, and its connection id is refused afterwards, so it cannot resume ([notifications.md](../protocol/notifications.md) §5). With `graceTime` (seconds, checked as for `PATCH /server/status`) this happens after that delay. FileMaker Pro 26 does connect again by itself at its next action and logs in with the account it used, so the user sees nothing (checked); FileMaker Server's own disconnection message, which would close the file in the client, was not captured.
 - `POST /clients/{id}/message` checks the text (1 to 200 characters) and the client (404 if not connected), logs the message and replies `client` `{id}`. The message is not shown in FileMaker Pro: how FileMaker Server delivers it over the back channel was not captured. The `messageText` of a disconnection is logged the same way.
 
 ### 2.6 Schedules
 
-The schedule file of [backups.md](backups.md) §3 (`--schedules FILE`) stays the only store. Each call reads it, each change rewrites it (written to a temporary file, then renamed) and the scheduler reads it again. A change the scheduler would refuse, such as a duplicate name, gets 400 and the file is left unchanged. Each schedule gets an `id` key in the file; schedules written by hand get one the first time the API reads the file. Without a schedule file the calls get 409.
+The schedule file of [backups.md](backups.md) §3 (`--schedules FILE`) stays the only store. Each call reads it, each change rewrites it (written to a temporary file, then renamed) and the scheduler reads it again. A change the scheduler would refuse, such as a duplicate name, gets 400 and the file is left unchanged; a wrong schedule elsewhere in the file does not prevent it. Each schedule gets an `id` key in the file; schedules written by hand get one the first time the API reads the file. Without a schedule file the calls get 409.
 
 How the API fields (§1.3) map onto the file:
 
@@ -148,7 +148,7 @@ How the API fields (§1.3) map onto the file:
 | `endDate` (`""` removes it) | `end` |
 | `repeatTask.repeatFrequency`, `repeatInterval` (`MINUTES`, `HOURS`), `endTime` | `every_minutes`, `until` |
 | `resourceType` `ALL_DB` or `DB_IN_FOLDER` / `SINGLE_DB` with `resource` | no `databases` (every file) / `databases` with the file name (the last part of the path) |
-| `backupType.maxBackups`, `backupTarget` (`""`: the default folder), `clone`, `verify` | `backup.keep`, `to`, `clone`, `verify` |
+| `backupType.maxBackups`, `backupTarget` (`""`: the default folder; an absolute path, `filewin:/D:/…` and `filelinux:/…` included, else 400), `clone`, `verify` | `backup.keep`, `to`, `clone`, `verify` |
 | `filemakerScriptType.resource`, `fmScriptName`, `fmScriptAccount`, `fmScriptPassword`, `fmScriptParam`, `timeout`, `autoAbort` | `script.database`, `script`, `account`, `password`, `parameter`, `time_limit_minutes`, `abort` |
 | `verifyType` | `verify` |
 | `messageType.messageText` | `message.text` |
@@ -157,9 +157,9 @@ How the API fields (§1.3) map onto the file:
 
 - `POST /schedules/backup`, `filemakerscript`, `message`, `scriptsequence`, `systemscript` and `verify` create a schedule; the task object of the kind is required (400), and a script sequence needs `osScript` or `osScript2` (400); another kind 404. `osScript` and `osScriptParam` are the pre-processing script and its parameter, `osScript2` and `osScriptParam2` the post-processing ones, as the API reference names them.
 - `POST /schedules?source={id}` duplicates a schedule under the name `<name> copy` (FileMaker Server's name to verify).
-- `PATCH /schedules/{id}` changes the fields given; a timing object replaces the whole timing. With `"status": "RUNNING"` it then runs the schedule at once and returns when it ends.
+- `PATCH /schedules/{id}` changes the fields given; a timing object replaces the whole timing. With `"status": "RUNNING"` it then starts the schedule. A run that fails within 10 seconds gets 500, code `3`; otherwise the reply comes when the run ends, after 10 seconds at most, with `status` `RUNNING` in both cases. A longer run goes on by itself: `GET /schedules/{id}` shows `RUNNING` until it ends, then its `lastError`. When its last run goes on it is not started again: 409 (what FileMaker Server answers in these cases: to verify). The other schedule calls answer meanwhile. An `endTime` that is not a time, or is before the time of `startTimeStamp`, gets 400.
 - `DELETE /schedules/{id}` removes it from the file.
-- Replies give `status` `IDLE` and `lastError` 0; `lastRun` and `nextRun` are not given. The script password is written to the file but never returned.
+- Replies give `status` (`RUNNING` or `IDLE`), `lastRun` (the start of the last run), `lastError` (0, or -1 when that run failed: `Event.log` says why) and `nextRun` (absent when the schedule is disabled, will not run again, or schedules are turned off). `lastRun` and `lastError` cover the time since the server started, scheduled runs included. The times are local, `YYYY-MM-DDTHH:MM:SS`; that format and the error codes are (to verify). The script password is written to the file but never returned.
 - `runOSScriptsAsUser` (system scripts and script sequences) gets 400: system scripts run as the server's user ([backups.md](backups.md) §3.4).
 - Script sequences run system scripts: an administrator role needs the general schedule privilege to create, change or delete one, not only the script schedule privilege. `verifyType.messageText` and `timeDelay` are ignored. `sendEmail` (addresses separated by commas) is the schedule file's `send_email` ([backups.md](backups.md) §3.6).
 

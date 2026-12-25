@@ -87,6 +87,12 @@ fn fmsadmin_commands_settings_and_logs() {
     };
     let e = fmsadmin::run(&bad, &words("list files"), &mut String::new());
     assert!(e.is_err_and(|e| e.starts_with("212")));
+    let ev = ok(std::fs::read_to_string(logs_dir.join("Event.log")));
+    assert!(
+        ev.contains("login refused: \"admin\" from [127.0.0.1]"),
+        "{ev}"
+    );
+    assert!(!ev.contains("nope"));
 
     let out = ok(run("list files"));
     assert!(
@@ -159,6 +165,147 @@ fn fmsadmin_commands_settings_and_logs() {
     assert!(!ev.contains("adm02 test pass"));
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&logs_dir);
+}
+
+/// ADM-02: `open` goes on after a file that does not open and ends with
+/// an error; `--key` opens an encrypted one; a failed schedule is an
+/// error; each kind of schedule has its name.
+#[test]
+fn fmsadmin_failures_are_errors() {
+    let (dir, _) = common::build("adm02c");
+    // First in the list, before Test.fmp12.
+    ok(std::fs::copy(dir.join("Test.fmp12"), dir.join("Ear.fmp12")));
+    common::encrypt(&dir.join("Ear.fmp12"), "Ear pass 1");
+    let host = Arc::new(ok(Host::open_dir(&dir, basecraft_server::random_u64)));
+    let acct = dir.with_extension("admin.json");
+    ok(Account::save(&acct, "admin", "adm02c test pass", 1000));
+    let sched = dir.with_extension("schedules.json");
+    ok(std::fs::write(
+        &sched,
+        r#"{"schedules": [{"name": "Nowhere", "at": "01:00", "backup": {}},
+            {"name": "Check", "verify": {}}, {"name": "Note", "message": {"text": "hi"}}]}"#,
+    ));
+    let mut c = Config::new("adm-host".into(), host.clone());
+    c.admin = Some(ok(Account::load(&acct)));
+    // No backup folder: the backup fails.
+    let s = Arc::new(Scheduler::new(host.clone(), Some(sched.clone()), None));
+    s.reload();
+    c.scheduler = Some(s);
+    let config = Arc::new(c);
+    let l = ok(TcpListener::bind("127.0.0.1:0"));
+    let port = ok(l.local_addr()).port().to_string();
+    let (cert, _) = ok(tls::self_signed(vec!["localhost".into()]));
+    std::thread::spawn(move || http::serve(l, Arc::new(cert), config));
+    let run = |cmd: &[&str]| {
+        let login = ["-u", "admin", "-p", "adm02c test pass", "--port", &port];
+        let args: Vec<String> = login.iter().chain(cmd).map(|s| s.to_string()).collect();
+        let (o, w) = ok(fmsadmin::parse(&args));
+        let mut out = String::new();
+        let r = fmsadmin::run(&o, &w, &mut out);
+        (r, out)
+    };
+    let state = |i: usize| host.files[i].state();
+    assert_eq!(run(&["close", "-y"]).0, Ok(()));
+    assert_eq!(state(1), FileState::Closed);
+    let (r, out) = run(&["open"]);
+    assert!(
+        r.is_err_and(|e| e.starts_with("960") && e.ends_with(": Ear.fmp12")),
+        "{out}"
+    );
+    assert!(out.contains("Test.fmp12: NORMAL"), "{out}");
+    assert_eq!(state(1), FileState::Open);
+    // Already open: a note.
+    assert_eq!(run(&["open", "Test"]).0, Ok(()));
+    assert_eq!(run(&["open", "Ear", "--key", "Ear pass 1"]).0, Ok(()));
+    assert_eq!(state(0), FileState::Open);
+    // So is a paused file, which stays paused.
+    assert_eq!(run(&["pause", "Test"]).0, Ok(()));
+    let (r, out) = run(&["open"]);
+    assert_eq!(r, Ok(()));
+    assert!(out.contains("Test.fmp12: PAUSED"), "{out}");
+    assert_eq!(state(1), FileState::Paused);
+    // Refused by the stopped server.
+    assert_eq!(run(&["stop", "server"]).0, Ok(()));
+    assert!(run(&["open", "Test"]).0.is_err_and(|e| e.starts_with("3 ")));
+
+    let r = run(&["run", "schedule", "1"]).0;
+    assert!(r.is_err_and(|e| e.contains("failed")));
+    let out = run(&["list", "schedules", "-s"]).1;
+    for want in ["Nowhere\tBackup\t", "Check\tVerify\t", "Note\tMessage\t"] {
+        assert!(out.contains(want), "{out}");
+    }
+    assert!(out.contains("\t-1\t"), "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_file(&acct);
+    let _ = std::fs::remove_file(&sched);
+}
+
+/// HOST-03: a run longer than the Admin API waits for goes on by itself,
+/// is not started twice, and its failure still reaches `fmsadmin`.
+#[test]
+fn long_run_is_watched_to_its_end() {
+    let (dir, _) = common::build("host03-long");
+    let host = Arc::new(ok(Host::open_dir(&dir, basecraft_server::random_u64)));
+    let acct = dir.with_extension("admin.json");
+    ok(Account::save(&acct, "admin", "host03 test pass", 1000));
+    let sched = dir.with_extension("schedules.json");
+    ok(std::fs::write(
+        &sched,
+        r#"{"schedules": [{"id": 1, "name": "Long", "at": "01:00", "backup": {}}]}"#,
+    ));
+    let backups = dir.with_extension("backups");
+    let mut c = Config::new("adm-host".into(), host.clone());
+    c.admin = Some(ok(Account::load(&acct)));
+    let s = Arc::new(Scheduler::new(
+        host.clone(),
+        Some(sched.clone()),
+        Some(backups.clone()),
+    ));
+    s.reload();
+    c.scheduler = Some(s.clone());
+    let l = ok(TcpListener::bind("127.0.0.1:0"));
+    let port = ok(l.local_addr()).port();
+    let (cert, _) = ok(tls::self_signed(vec!["localhost".into()]));
+    std::thread::spawn(move || http::serve(l, Arc::new(cert), Arc::new(c)));
+    let run = move || {
+        let args = format!("-u admin --port {port} run schedule 1");
+        let mut args: Vec<String> = args.split(' ').map(String::from).collect();
+        args.extend(["-p".to_string(), "host03 test pass".to_string()]);
+        let (o, w) = ok(fmsadmin::parse(&args));
+        fmsadmin::run(&o, &w, &mut String::new())
+    };
+    // Held: the backup waits, as a long one would.
+    let hold = host.backup_lock.lock();
+    let first = std::thread::spawn(run);
+    while !s.is_running("Long") {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(run().is_err_and(|e| e.contains("already running")));
+    // Gone from the file while it runs, then back: still the same run.
+    let text = ok(std::fs::read_to_string(&sched));
+    ok(std::fs::write(&sched, r#"{"schedules": []}"#));
+    s.reload();
+    ok(std::fs::write(&sched, text));
+    s.reload();
+    assert!(s.is_running("Long"));
+    let api = ok(fmsadmin::Api::login(port, "admin", "host03 test pass"));
+    std::thread::sleep(std::time::Duration::from_secs(11));
+    assert!(!first.is_finished(), "the command waits for the end");
+    let r = ok(api.call("GET", "/schedules/1", None));
+    assert_eq!(r["schedule"]["status"], "RUNNING");
+    // No open file left to back up.
+    assert!(
+        host.files[0]
+            .act(basecraft_server::hosting::Action::Close)
+            .is_some()
+    );
+    drop(hold);
+    let r = first.join().unwrap_or_else(|_| panic!("run"));
+    assert!(r.is_err_and(|e| e.contains("ran and failed")));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&backups);
+    let _ = std::fs::remove_file(&acct);
+    let _ = std::fs::remove_file(&sched);
 }
 
 /// ADM-02: send, verify, remove, backup elsewhere, cancel, schedule

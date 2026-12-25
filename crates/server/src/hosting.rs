@@ -2,7 +2,7 @@
 
 use std::io;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::store::Store;
 
@@ -94,6 +94,9 @@ pub struct Hosted {
     /// The `OPEN_FILE` reply's u64 (commands.md, `0x4E`).
     pub ident: u64,
     pub state: Mutex<FileState>,
+    /// Times it was closed: a script run that sees another count than at
+    /// its start saves nothing, the file opened again or not.
+    pub(crate) closings: Arc<std::sync::atomic::AtomicU64>,
     /// One writer per file: every read and write goes through this lock.
     pub store: Mutex<Store>,
     /// The file loaded for server scripts and the Data API, kept in step
@@ -602,6 +605,7 @@ impl Hosted {
             open_value: seed() as u32,
             ident: identity(name, store.file_value),
             state: Mutex::new(state),
+            closings: Default::default(),
             store: Mutex::new(store),
             db: Mutex::new(None),
             removed: Default::default(),
@@ -684,7 +688,8 @@ impl Hosted {
     }
 
     /// Drops the decrypted file of a closed encrypted file (SEC-04): it
-    /// needs its password again to open.
+    /// needs its password again to open. Waits for the script running on
+    /// it, which ends before its next step.
     pub fn forget_key(&self) {
         use std::sync::atomic::Ordering;
         let Some(ear) = &self.ear else { return };
@@ -740,9 +745,13 @@ impl Hosted {
             );
         }
         *s = new;
+        if action == Action::Close {
+            self.closings
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         drop(s);
         drop(opening);
-        // A write under way ends before the action does.
+        // A write under way ends before the action does; none starts after.
         if matches!(action, Action::Pause | Action::Close) {
             drop(self.lock_store());
         }
