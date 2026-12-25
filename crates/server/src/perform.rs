@@ -119,6 +119,16 @@ pub fn new_owner() -> u64 {
 }
 
 impl Session {
+    /// The messages of `back` that fit a reply's block; the others follow,
+    /// as `Notify` or in the next reply.
+    pub fn first_block<'a>(&self, back: &'a [u8]) -> &'a [u8] {
+        let first = notify::blocks(back).first().map_or(0, |b| b.len());
+        if first < back.len() {
+            self.outbox.post(&back[first..]);
+        }
+        &back[..first]
+    }
+
     pub fn new(salt: [u8; 16]) -> Self {
         Session {
             owner: new_owner(),
@@ -276,6 +286,31 @@ impl Session {
 
 type Login = fmp12::security::Session;
 
+/// The fonts of a file: the catalogue `[25].[1]`, the fonts under `[25].[5]`.
+/// FileMaker Pro adds the ones it lacks for any account that writes in it;
+/// refused, it says nothing and styles the text with a font number that
+/// the file gives to another font (observed).
+fn fonts(node: u8) -> Key {
+    vec![vec![25], vec![node]]
+}
+
+/// The account may create or edit records of some table.
+fn may_write(st: &store::Store, login: Option<&Login>) -> bool {
+    let Some(set) = login.map(Login::privileges) else {
+        return false;
+    };
+    let tables = fmp12::schema::tables(&st.file).unwrap_or_default();
+    let mut of = tables.iter().map(|t| set.table(t.id));
+    of.any(|a| a.create != Level::No || a.edit != Level::No)
+}
+
+/// `new`, a font catalogue, still lists all the fonts of the file's.
+fn keeps_fonts(st: &store::Store, new: &[Entry]) -> bool {
+    let list = fonts(1);
+    let mut old = st.entries.iter().filter(|e| e.path.starts_with(&list));
+    old.all(|e| e.path.len() == list.len() || new.contains(e))
+}
+
 const CREATE: fn(&RecordAccess) -> Level = |a| a.create;
 const EDIT: fn(&RecordAccess) -> Level = |a| a.edit;
 const DELETE: fn(&RecordAccess) -> Level = |a| a.delete;
@@ -419,6 +454,9 @@ pub fn perform(host: &Arc<Host>, s: &mut Session, server: &str, peer: &str, cmd:
         (op, Some(f)) if s.logged_in(f.id) => match op {
             0x5C => download_list(f, s, &mut p),
             0x58 => upload_binary(f, s, &mut p),
+            // `0x55` BUILD_INDEX, before the check of a field validated as
+            // unique: a query here builds the index it needs.
+            0x55 => Some(code(0)),
             0x57 => adjust_refcount(f, s, &mut p),
             0x61 => verify_container(f, &mut p),
             0x5F => download_file(f, s, &mut p),
@@ -616,7 +654,7 @@ fn login(host: &Host, f: &Hosted, s: &mut Session, p: &mut Pop) -> Option<Vec<u8
         );
         return refuse(err::HOST_FULL);
     }
-    let st = f.lock_store().ok()?;
+    let mut st = f.lock_store().ok()?;
     let key = auth::login_key(f.open_value, st.file_value, &s.salt);
     let creds = (|| {
         p.u32()?;
@@ -650,6 +688,7 @@ fn login(host: &Host, f: &Hosted, s: &mut Session, p: &mut Pop) -> Option<Vec<u8
     }
     let result =
         sign_in(host, &st.security, &account, &password).map(|sess| (has_fmapp(&st, &sess), sess));
+    let before = s.view(&mut st, f.id);
     drop(st);
     match &result {
         Err(LoginError::Invalid) => {
@@ -667,7 +706,7 @@ fn login(host: &Host, f: &Hosted, s: &mut Session, p: &mut Pop) -> Option<Vec<u8
     let open = s.open.entry(f.id).or_default();
     match result {
         Ok((true, sess)) => {
-            let set = sess.privileges().id;
+            let (set, id) = (sess.privileges().id, sess.account_id());
             eprintln!("  login to {:?} ok, privilege set {set}", f.name);
             open.login = Some(sess);
             open.external = external;
@@ -686,9 +725,24 @@ fn login(host: &Host, f: &Hosted, s: &mut Session, p: &mut Pop) -> Option<Vec<u8
                     f.name
                 ),
             );
-            // Observed: 2 for set 1 ([Full Access]), 3 for set 2.
-            let tag = set.wrapping_add(1) as u8;
-            Some(Push::default().u16(9).u8(1).u8(tag).u8(2).u16(0).done())
+            // The client keeps the records it has, without what the account
+            // before this one did not get: it must read them again.
+            if let Ok(subs) = host.subs.lock() {
+                for sub in subs.iter().filter(|x| x.file == f.id && x.owner == s.owner) {
+                    for t in before.tables() {
+                        let k = [t.clone(), vec![5]];
+                        s.back.extend(notify::message(
+                            notify::RECORD_EDIT,
+                            sub.session,
+                            sub.id,
+                            &k,
+                        ));
+                    }
+                }
+            }
+            // The key of the account: FileMaker Pro reads its rights there.
+            let id = [fmp12::save::path_elem(id)];
+            Some(Push::default().u16(9).key(&id).u16(0).done())
         }
         Ok(_) => {
             eprintln!("  login to {:?} refused: no fmapp", f.name);
@@ -972,9 +1026,19 @@ fn query(f: &Hosted, s: &Session, p: &mut Pop) -> Option<Vec<u8>> {
         }
     }
     let changes = crate::find::changes(&program);
+    let full = s.full_access(f.id);
+    let new_fonts = || {
+        let st = f.lock_store().ok()?;
+        let new = |c: &Vec<u8>| {
+            let k = [&fonts(5)[..], std::slice::from_ref(c)].concat();
+            !st.entries.iter().any(|e| e.path.starts_with(&k))
+        };
+        let ok = |(k, ids): &(Key, BTreeSet<Vec<u8>>)| *k == fonts(5) && ids.iter().all(new);
+        Some(!changes.is_empty() && changes.iter().all(ok) && may_write(&st, s.login(f.id)))
+    };
     // No node of a file is that deep; each entry is copied under it.
     if changes.iter().any(|(k, _)| k.len() > 16)
-        || !s.full_access(f.id) && crate::find::changes_structure(&program)
+        || !full && crate::find::changes_structure(&program) && new_fonts() != Some(true)
     {
         eprintln!("  query refused: it changes the structure");
         return Some(code(err::NO_PRIVILEGE));
@@ -1134,13 +1198,15 @@ fn upload_temp(s: &mut Session, h: &Header, p: &mut Pop) -> Option<Vec<u8>> {
 /// the top, the key, u8 kind (low 7 bits: 0 delete, 1 set a value, 2
 /// replace a sub-tree), u16 length and the value, then a second key
 /// (empty), u16 `ff ff`, 16 zero octets, u32 length and the stream.
-/// Structure changes: full access only.
+/// Structure changes: full access only, but for a font added to the list.
 fn upload(f: &Hosted, s: &mut Session, h: &Header, p: &mut Pop) -> Option<Vec<u8>> {
-    if !s.full_access(h.file) {
-        return Some(code(err::NO_PRIVILEGE));
-    }
+    let full = s.full_access(h.file);
     let key = p.key()?;
     let kind = p.u8()? & 0x7F;
+    if !full && (key != fonts(1) || kind != 2) {
+        eprintln!("  upload to {} refused: privileges", show(&key));
+        return Some(code(err::NO_PRIVILEGE));
+    }
     let n = p.u16()?;
     let value = p.raw(usize::from(n))?.to_vec();
     p.key()?;
@@ -1156,6 +1222,12 @@ fn upload(f: &Hosted, s: &mut Session, h: &Header, p: &mut Pop) -> Option<Vec<u8
     let Some(mut st) = f.lock_for_write() else {
         return Some(code(err::FILE_LOCKED));
     };
+    if let (false, Upload::Replace(new)) = (full, &op)
+        && !(may_write(&st, s.login(h.file)) && keeps_fonts(&st, new))
+    {
+        eprintln!("  upload to {} refused: privileges", show(&key));
+        return Some(code(err::NO_PRIVILEGE));
+    }
     if let Some(e) = s.structure_refused(&st, h.file, &key) {
         eprintln!("  upload to {} refused: {e}", show(&key));
         return Some(code(e));
@@ -1284,8 +1356,15 @@ fn commit(host: &Host, f: &Hosted, s: &mut Session, h: &Header, p: &mut Pop) -> 
         let rec = [c.table.clone(), vec![5], fmp12::save::path_elem(c.record)];
         let (exists, mut fields) = st.changed_fields(&open.uploads, &rec, &t.fields);
         fields.retain(|f| !enters_itself(&t.fields[f], !exists));
-        let act = if exists { EDIT } else { CREATE };
-        may(&st, l, &c.table, &[act], &fields)
+        if exists {
+            return may(&st, l, &c.table, &[EDIT], &fields);
+        }
+        // Duplicate Record copies the fields the account may not modify. A
+        // hidden one is refused: the answer would tell a guess was right.
+        may(&st, l, &c.table, &[CREATE], &fields) || {
+            fields.retain(|f| view.hides(&c.table, *f) || !st.copied(&open.uploads, &rec, *f));
+            may(&st, l, &c.table, &[CREATE], &fields)
+        }
     };
     let refused = !changes.iter().all(allowed);
     let result = if refused {
@@ -1585,6 +1664,41 @@ mod tests {
     #[path = "../../../tests/common/mod.rs"]
     mod common;
 
+    /// With a limited account in the file, the client's cached records are
+    /// never confirmed: they may lack what was hidden from the account that
+    /// read them. FileMaker Pro 26 lists them by count or by id alone.
+    #[test]
+    fn compare_mod_counts_confirms_no_record_when_an_account_is_limited() {
+        let (dir, fx) = common::build("stale-limited");
+        let st = store::Store::open(&dir.join("Test.fmp12")).unwrap_or_else(|e| panic!("{e}"));
+        let node = vec![fmp12::save::path_elem(fx.table), vec![5]];
+        let rec = st
+            .entries
+            .iter()
+            .find(|e| e.path.len() == 3 && e.path[..2] == node[..]);
+        let rec = rec.unwrap_or_else(|| panic!("no record")).path[2].clone();
+        let ask = |item: Vec<u8>| {
+            let b = st.stale(&[fmp12::write::Entry {
+                path: node.clone(),
+                item,
+            }]);
+            store::parse_stream(&[], &b)
+                .unwrap_or_default()
+                .iter()
+                .filter(|e| e.path == node)
+                .filter_map(|e| store::key_value(&e.item))
+                .collect::<Vec<_>>()
+        };
+        let changed = vec![(rec.clone(), fmp12::save::len_int(1))];
+        let count = st.len_int(&[&node[..], std::slice::from_ref(&rec)].concat(), 252);
+        assert_eq!(
+            ask(fmp12::save::kv_raw(&rec, &fmp12::save::len_int(count))),
+            changed
+        );
+        assert_eq!(ask([&[0][..], &rec].concat()), changed);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     fn frame(op: u8, file: u32, stack: &[u8]) -> Vec<u8> {
         let mut b = vec![op, 0, 0, 0, 0, 0, 0, 1];
         b.extend(1u32.to_be_bytes());
@@ -1735,7 +1849,8 @@ mod tests {
         let (a, b) = loopback();
         let mut s = Session::new(SALT);
         s.peer = "198.51.100.4:50000".into();
-        s.outbox.attach(crate::tls::Link::Plain(Arc::new(a)), 0);
+        s.outbox
+            .attach(crate::tls::Link::Plain(Arc::new(a)), 0, true);
         t.open(&mut s);
         assert_eq!(
             t.login_as(&mut s, claim, "Admin", "test123")[..3],
@@ -1749,7 +1864,7 @@ mod tests {
         let mut s = Session::new(SALT);
         s.peer = "127.0.0.1:443".into();
         let ws = crate::tunnel::Ws::new(crate::tls::Link::Plain(Arc::new(b)), Vec::new());
-        s.outbox.attach(crate::tls::Link::Ws(Arc::new(ws)), 0);
+        s.outbox.attach(crate::tls::Link::Ws(Arc::new(ws)), 0, true);
         t.open(&mut s);
         assert_eq!(
             t.login_as(&mut s, claim, "Admin", "test123")[..3],
@@ -2351,17 +2466,18 @@ mod tests {
             0x20, 2, 0x80, 0x20, 1, 0x80, 0x28, 0x80, 0x05, 0x80, 0x04, 0x03, 0x0e, 0x3b, 0x32,
             0x35, 0x37, 0x3b, 0x40, 0x40, 0x40,
         ];
-        let insert = [
-            kv(0, vec![0x28]),
-            kv(1, comp(&[2, 1])),
-            kv(2, comp(&[25, 5])),
-        ]
-        .concat();
+        let insert = |dest: &[u8]| {
+            let step = [kv(0, vec![0x28]), kv(1, comp(&[2, 1])), kv(2, comp(dest))];
+            step.concat()
+        };
         let alloc = [kv(0, vec![0x2b]), kv(10, vec![1, 4]), kv(13, comp(&[3, 1]))].concat();
         let exists = [kv(0, vec![0x29]), kv(1, comp(&[38])), kv(2, comp(&[3, 1]))].concat();
         let before = t.on_disk();
         let mut u = t.session("user");
-        assert_eq!(run(&mut u, insert, &font), code(err::NO_PRIVILEGE));
+        // A font new to the file is the exception (`fonts_of_a_writing_account`).
+        for dest in [&[25][..], &[25, 6], &[26, 5]] {
+            assert_eq!(run(&mut u, insert(dest), &font), code(err::NO_PRIVILEGE));
+        }
         assert_eq!(run(&mut u, alloc, &[]), code(err::NO_PRIVILEGE));
         assert!(before == t.on_disk());
         // Reading steps go on.
@@ -3424,12 +3540,13 @@ mod tests {
         assert_eq!(r, err::UNAVAILABLE.to_be_bytes());
     }
 
-    /// An account without full access neither adds nor replaces a font, nor
-    /// the whole list.
+    /// An account that writes records adds the fonts its text needs, as
+    /// FileMaker Pro does for it: the font, then the catalogue with it. It
+    /// changes or drops none, and one that only views adds none.
     #[test]
-    fn fonts_need_full_access() {
+    fn fonts_of_a_writing_account() {
         let t = setup("fonts");
-        let mut s = t.session("user");
+        let (mut s, mut v) = (t.session("user"), t.session("view"));
         let refused = err::NO_PRIVILEGE.to_be_bytes();
         let font = insert_stack(&[1, 25, 1, 5]);
         let steps = [step(&[(0, &[0x28]), (1, &[1, 2, 1, 1]), (2, &[1, 25])])];
@@ -3438,15 +3555,31 @@ mod tests {
         ];
         let list = query_stack(&steps, &list);
         let before = t.on_disk();
-        // A font new to the file.
-        assert_eq!(t.run(&mut s, 0x56, &font), refused);
-        assert!(t.on_disk() == before);
-        let r = t.run(&mut t.session("Admin"), 0x56, &font);
-        assert_eq!(r[..2], [0x80, 0x40]);
-        let before = t.on_disk();
-        // The same font again, then the whole list.
-        assert_eq!(t.run(&mut s, 0x56, &font), refused);
+        assert_eq!(t.run(&mut v, 0x56, &font), refused);
         assert_eq!(t.run(&mut s, 0x56, &list), refused);
+        assert!(t.on_disk() == before);
+        assert_eq!(t.run(&mut s, 0x56, &font)[..2], [0x80, 0x40]);
+        // The same font again would change the file's.
+        let before = t.on_disk();
+        assert_eq!(t.run(&mut s, 0x56, &font), refused);
+
+        // The catalogue, with 2 and then 3 fonts in its node `[1]`.
+        let names = |n: u32| -> Vec<u8> {
+            let all = (1..=n).flat_map(|k| step(&[(k, &[k as u8, 7])]));
+            let head = [0x80, 0x20, 1, 0x80].into_iter();
+            head.chain(all).chain([0x40, 0x40]).collect()
+        };
+        let up = |s: &mut Session, node: u8, n: u32| {
+            let key = [vec![25], vec![node]];
+            t.run(s, 0x0D, &upload_stack(&key, 2, &[], &names(n)))
+        };
+        assert_eq!(up(&mut v, 1, 2), refused);
+        assert_eq!(up(&mut s, 5, 2), refused);
+        assert!(t.on_disk() == before);
+        assert_ne!(up(&mut t.session("Admin"), 1, 2), refused);
+        assert_ne!(up(&mut s, 1, 3), refused);
+        let before = t.on_disk();
+        assert_eq!(up(&mut s, 1, 2), refused);
         assert!(t.on_disk() == before);
     }
 
@@ -4009,6 +4142,105 @@ mod tests {
         t.upload_record(&mut n, 1, &[(id, "1"), (name, "Ada B.")]);
         assert_eq!(t.commit(&mut n, &edited(1, city)), DONE);
         assert_eq!(city_of(&t), None);
+    }
+
+    /// The LOGIN reply names the account, by its id: FileMaker Pro reads its
+    /// privilege set there. It is not the set's id + 1.
+    #[test]
+    fn login_names_the_account() {
+        let t = setup("login-key");
+        for name in ["Admin", "user", "view", "nocity"] {
+            let id = t.host.files[0]
+                .lock_store()
+                .ok()
+                .and_then(|st| {
+                    st.security
+                        .accounts
+                        .iter()
+                        .find(|a| a.name == name)
+                        .map(|a| a.id)
+                })
+                .unwrap_or_else(|| panic!("no account"));
+            let mut s = Session::new(SALT);
+            t.open(&mut s);
+            let key = [fmp12::save::path_elem(id)];
+            let want = Push::default().u16(9).key(&key).u16(0).done();
+            assert_eq!(t.login(&mut s, name, "test123"), want, "{name}");
+        }
+    }
+
+    /// After Re-Login the client holds records without what was hidden from
+    /// the first account: it is told to read them again.
+    #[test]
+    fn login_again_announces_the_hidden_fields() {
+        let t = setup("relogin");
+        restrict(&t);
+        let mut n = t.session("nocity");
+        let mut st = Push::default();
+        st.u32(u32::MAX).u32(1).u32(0).u8(1).u32(0xffff_fffd);
+        assert_eq!(t.run(&mut n, 0x3F, &st.done()), [0, 0]);
+        n.back.clear();
+        t.login(&mut n, "Admin", "test123");
+        let table = [t.table(), vec![5]];
+        assert_eq!(n.back, notify::message(notify::RECORD_EDIT, 1, -3, &table));
+        // Nothing was hidden from Admin.
+        n.back.clear();
+        t.login(&mut n, "nocity", "test123");
+        assert!(n.back.is_empty());
+    }
+
+    /// Duplicate Record sends the fields the account may not modify, with
+    /// the values of the record it copies: accepted, and no other value. A
+    /// hidden field is refused whatever its value.
+    #[test]
+    fn a_duplicated_record_keeps_protected_fields() {
+        let t = setup("duplicate");
+        let (name, city) = (t.fx.name, t.fx.city);
+        let mut n = t.session("nocity");
+        let new = [0x01, 0x04, 0x01];
+        t.upload_record(&mut n, 4, &[(name, "Ada"), (city, "Paris")]);
+        assert_eq!(t.commit(&mut n, &new), code(err::NO_PRIVILEGE));
+        t.upload_record(&mut n, 4, &[(name, "Ada"), (city, "London")]);
+        assert_eq!(t.commit(&mut n, &new), DONE);
+        restrict(&t);
+        let mut n = t.session("nocity");
+        t.upload_record(&mut n, 5, &[(name, "Ada"), (city, "London")]);
+        assert_eq!(
+            t.commit(&mut n, &[0x01, 0x05, 0x01]),
+            code(err::NO_PRIVILEGE)
+        );
+    }
+
+    /// Step `12`, asked before the commit of a field validated as unique:
+    /// 1 when a record, but for those named, holds the value.
+    #[test]
+    fn a_value_in_use_is_found() {
+        let t = setup("unique");
+        let mut s = t.session("user");
+        let asked = |s: &mut Session, value: &str, own: u8, found: u8| {
+            use fmstore::index::{Lang, Sub, index_key};
+            let k = index_key(value, Lang::English, Sub::Whole).unwrap_or_default();
+            let k = k.into_iter().next().unwrap_or_else(|| panic!("no key")).key;
+            let step = [
+                (0, vec![0x12]),
+                (1, comp(&[&[2], &[1]])),
+                (2, comp(&[&[3], &[1]])),
+                (5, comp(&[&t.table()])),
+                (9, comp(&[&fmp12::save::path_elem(t.fx.city)])),
+                (16, comp(&[&[2], &[2]])),
+            ];
+            let mut input = vec![0x20, 2, 0x80, 0x20, 1, 0x80, 0x18, k.len() as u8];
+            input.extend(k);
+            input.extend([0x40, 0x20, 2, 0x80, 1, own, 0, 0x40, 0x40]);
+            let r = ask(&t, s, &step, &input);
+            // Under [3]: 80 20 01 80 <key 0: the answer> 40 40
+            assert_eq!(r[4..10], [2, 0, 1, found, 0x40, 0x40], "{value} {own}");
+        };
+        asked(&mut s, "London", 9, 1);
+        asked(&mut s, "London", 1, 0);
+        asked(&mut s, "Paris", 9, 0);
+        // `0x55`, which comes first, has nothing to do here.
+        assert_eq!(t.run(&mut s, 0x55, &[]), code(0));
     }
 
     /// The test file rewritten by `edit` before it is hosted.

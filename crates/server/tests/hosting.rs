@@ -26,16 +26,23 @@ struct Client {
     notified: Vec<Vec<u8>>,
     /// The host's LocateRequest / Notify request ids, in order.
     host_ids: Vec<u32>,
+    /// Sends no `BI_DIR_IIOP` context: takes no call from the host.
+    one_way: bool,
 }
 
 impl Client {
     fn call(&mut self, op: &str, body: &[u8]) -> Vec<u8> {
+        let two_way = giop::ServiceContext {
+            id: 5,
+            data: vec![1, 0, 0, 0, 0, 0, 0, 0],
+        };
+        let first = self.id == 2 && !self.one_way;
         let h = RequestHeader {
             request_id: self.id,
             response_expected: true,
             object_key: fm::OBJECT_KEY.to_vec(),
             operation: op.into(),
-            service_contexts: vec![],
+            service_contexts: first.then_some(two_way).into_iter().collect(),
         };
         self.id += 2;
         ok(self.s.write_all(&giop::encode_request(2, true, &h, body)));
@@ -93,6 +100,10 @@ impl Client {
     }
 
     fn connect(addr: std::net::SocketAddr) -> Client {
+        Client::connect_as(addr, false)
+    }
+
+    fn connect_as(addr: std::net::SocketAddr, one_way: bool) -> Client {
         let s = ok(TcpStream::connect(addr));
         ok(s.set_read_timeout(Some(Duration::from_secs(10))));
         let mut c = Client {
@@ -102,6 +113,7 @@ impl Client {
             salt: [0; 16],
             notified: Vec::new(),
             host_ids: Vec::new(),
+            one_way,
         };
         let body = include_str!("vectors/net02_v1_connect_body.hex");
         let hex: String = body
@@ -121,8 +133,15 @@ impl Client {
         c
     }
 
-    /// One command; returns the reply stack.
+    /// One command; returns the reply stack. Nothing is in the back channel.
     fn perform(&mut self, op: u8, file: u32, stack: &[u8]) -> Vec<u8> {
+        let (reply, back) = self.perform_back(op, file, stack);
+        assert_eq!(back, [0xFE, 0x00]);
+        reply
+    }
+
+    /// One command; returns the reply stack and the back channel.
+    fn perform_back(&mut self, op: u8, file: u32, stack: &[u8]) -> (Vec<u8>, Vec<u8>) {
         let mut cmd = vec![op, 0, 0, 0, 0, 0, 0, 1];
         cmd.extend(1u32.to_be_bytes());
         cmd.extend(file.to_be_bytes());
@@ -136,8 +155,7 @@ impl Client {
         let r = self.call("Perform", &e.into_bytes());
         let mut d = Decoder::new(&r, 0, true);
         let reply = ok(d.octets()).to_vec();
-        assert_eq!(ok(d.octets()), [0xFE, 0x00]);
-        reply
+        (reply, ok(d.octets()).to_vec())
     }
 
     fn protect(&self, text: &str, key: &[u8]) -> Vec<u8> {
@@ -214,6 +232,16 @@ fn open_as_pw(c: &mut Client, user: &str, account: &str, password: &str) -> (u32
     (file, r)
 }
 
+fn tickle(c: &Client) -> Vec<u8> {
+    let mut e = Encoder::new(true);
+    e.ulong(c.conn);
+    e.ulong(1);
+    e.raw(fm::CFM);
+    e.raw(&[10, 0, 0, 0]);
+    e.raw(&[0, 0, 0, 1, 0, 0, 0, 0x3d, 0, 0]);
+    e.into_bytes()
+}
+
 /// SEC-01 session timeout: at its next `Tickle`, an idle client whose
 /// privilege set has "Disconnect user from server when idle" gets a
 /// CloseConnection and its TCP connection is closed; [Full Access] stays.
@@ -232,15 +260,6 @@ fn idle_clients_disconnected() {
     open_login(&mut admin, "a");
     let mut idle = Client::connect(addr);
     assert_eq!(open_as(&mut idle, "b", "idle").1[..3], [0, 9, 1]);
-    let tickle = |c: &Client| {
-        let mut e = Encoder::new(true);
-        e.ulong(c.conn);
-        e.ulong(1);
-        e.raw(fm::CFM);
-        e.raw(&[10, 0, 0, 0]);
-        e.raw(&[0, 0, 0, 1, 0, 0, 0, 0x3d, 0, 0]);
-        e.into_bytes()
-    };
     // Busy: both stay (`call` checks the reply has no exception).
     for c in [&mut admin, &mut idle] {
         let b = tickle(c);
@@ -495,6 +514,7 @@ fn two_clients_lock_notify_resume() {
         salt,
         notified: Vec::new(),
         host_ids: Vec::new(),
+        one_way: false,
     };
     let mut st = Push::default();
     st.raw(&[0; 20]).raw(&[0xff, 0xff, 0]).key(&rec);
@@ -514,6 +534,7 @@ fn two_clients_lock_notify_resume() {
         salt: a.salt,
         notified: Vec::new(),
         host_ids: Vec::new(),
+        one_way: false,
     };
     let mut st = Push::default();
     st.raw(&[0; 20]).raw(&[0xff, 0xff, 0]).key(&rec);
@@ -522,6 +543,61 @@ fn two_clients_lock_notify_resume() {
     drop(extra);
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(lock(&mut a, file, &rec)[..2], [1, 0]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// FileMaker Pro on the server's own machine sends no `BI_DIR_IIOP` context,
+/// and drops a connection that brings it a `Notify`: what changed comes in
+/// the back channel of its next `Perform` or `Tickle`.
+#[test]
+fn a_one_way_client_is_told_in_its_replies() {
+    let (dir, fx) = common::build("oneway");
+    let host = ok(Host::open_dir(&dir, basecraft_server::random_u64));
+    let l = ok(TcpListener::bind("127.0.0.1:0"));
+    let addr = ok(l.local_addr());
+    let config = Arc::new(Config::new("test-host".into(), Arc::new(host)));
+    std::thread::spawn(move || serve(l, config));
+    let mut a = Client::connect(addr);
+    let file = open_login(&mut a, "alice");
+    let mut b = Client::connect_as(addr, true);
+    open_login(&mut b, "");
+    let mut st = Push::default();
+    st.u32(u32::MAX)
+        .u32(1)
+        .u32(0)
+        .u8(file as u8)
+        .u32(0xffff_fffd);
+    assert_eq!(b.perform(0x3F, file, &st.done()), [0, 0]);
+
+    // A deletes a record, B asks for another, then another delete.
+    let tp = fmp12::save::path_elem(fx.table);
+    let mut delete = |rec: u8| {
+        let mut st = Push::default();
+        st.data(&[
+            0x80, 0x28, tp[0], tp[1], 0x80, 0x20, 5, 0x80, 1, rec, 3, 0x40, 0x40, 0x40,
+        ]);
+        st.raw(&[0; 16]).u16(0xffff).u16(1).u32(3);
+        a.perform(0x46, file, &st.done());
+        // Longer than notifications wait.
+        std::thread::sleep(Duration::from_millis(600));
+        let rec = [tp.clone(), vec![5], vec![rec]];
+        let msg = basecraft_server::notify::message(0x401, 1, -3, &rec);
+        [&[0xff, 0x00][..], &msg].concat()
+    };
+    let told = delete(2);
+    let mut st = Push::default();
+    let rec = [fmp12::save::path_elem(fx.table), vec![5], vec![1]];
+    st.raw(&[0; 20]).raw(&[0xff, 0xff, 0]).key(&rec);
+    let st = st.done();
+    let (_, back) = b.perform_back(0x5A, file, &st);
+    assert_eq!(back, told);
+    let told = delete(3);
+    let body = tickle(&b);
+    let r = b.call("Tickle", &body);
+    assert_eq!(ok(Decoder::new(&r, 0, true).octets()), told);
+    // Told once, and the host called nobody.
+    b.perform(0x5A, file, &st);
+    assert!(b.host_ids.is_empty());
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -548,6 +624,7 @@ fn sessions_belong_to_their_address() {
             salt: [0; 16],
             notified: Vec::new(),
             host_ids: Vec::new(),
+            one_way: false,
         };
         let h = RequestHeader {
             request_id: 2,
@@ -1489,6 +1566,7 @@ fn resumed(c: &Client, addr: std::net::SocketAddr) -> Client {
         salt: c.salt,
         notified: Vec::new(),
         host_ids: Vec::new(),
+        one_way: false,
     }
 }
 

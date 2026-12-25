@@ -24,6 +24,7 @@ const FIND: u8 = 0x0A;
 const PROJECT: u8 = 0x0B;
 const JOIN: u8 = 0x0C;
 const SUM: u8 = 0x0F;
+const SAME_VALUE: u8 = 0x12;
 const VALUE_LIST: u8 = 0x13;
 /// Structure steps (schema.md §5).
 const INSERT: u8 = 0x28;
@@ -112,6 +113,21 @@ pub fn run(st: &mut Seen, program: &[Entry]) -> Option<Vec<u8>> {
             }
             return None;
         };
+        if op == SAME_VALUE {
+            let found = !same_value(st, program, &table, &src, &step).is_empty();
+            vals.push(Entry {
+                path: dest.clone(),
+                item: vec![0x80],
+            });
+            vals.push(Entry {
+                path: dest,
+                item: fmp12::write::encode(&fmp12::write::Item::Kv {
+                    key: 0,
+                    data: fmp12::save::len_int(u64::from(found)),
+                }),
+            });
+            continue;
+        }
         let ids = match op {
             FIND => {
                 let master = match path(13) {
@@ -162,6 +178,40 @@ pub fn run(st: &mut Seen, program: &[Entry]) -> Option<Vec<u8>> {
     }
     fmp12::write::sort(&mut es);
     Some(store::stream(es.iter(), 1))
+}
+
+/// The check of a field validated as unique, asked before the commit: the
+/// records that hold the value whose index key is at `src`, but for the
+/// ones named at key 16 (the record being committed).
+fn same_value(
+    st: &mut Seen,
+    program: &[Entry],
+    table: &[u8],
+    src: &[Vec<u8>],
+    step: &BTreeMap<u32, Vec<u8>>,
+) -> Ids {
+    let int = |v: &Vec<u8>| fmp12::path_int(store::components(v).first()?);
+    let Some(field) = step.get(&9).and_then(int) else {
+        return Ids::new();
+    };
+    // `18`, the length, the key.
+    let mut keys = program.iter().filter(|e| e.path == src);
+    let key = keys.find_map(|e| e.item.strip_prefix(&[0x18]).and_then(|b| b.get(1..)));
+    let mut ids = key
+        .and_then(|k| st.index(table, field).get(&(0, k.to_vec())).cloned())
+        .unwrap_or_default();
+    let own = step
+        .get(&16)
+        .map(|v| store::components(v))
+        .unwrap_or_default();
+    for e in program.iter().filter(|e| e.path == own) {
+        if let Some((k, _)) = store::entry_item(e)
+            && let Some(id) = k.full.last().and_then(|k| fmp12::path_int(k))
+        {
+            ids.remove(&id);
+        }
+    }
+    ids
 }
 
 /// The program holds a step that writes: an insertion or a new id.
@@ -688,6 +738,9 @@ pub enum Atom {
     Any,
     /// Zero or one character.
     Optional,
+    /// Where a word starts: the text that follows, if it starts with a
+    /// letter or digit, has none just before it.
+    Start,
 }
 
 impl Finder {
@@ -724,6 +777,7 @@ impl Finder {
                         2 => Atom::Digit,
                         3 | 5 => Atom::Any,
                         4 => Atom::Optional,
+                        6 => Atom::Start,
                         _ => return None,
                     });
                 }
@@ -915,12 +969,18 @@ enum Unit {
     Any,
     /// At most this many characters.
     Optional(usize),
+    /// No letter or digit just before.
+    Start,
 }
 
 fn compile(pattern: &[Atom], lang: Lang) -> Vec<Unit> {
     let mut out: Vec<Unit> = Vec::new();
-    for a in pattern {
+    for (i, a) in pattern.iter().enumerate() {
         let next = match a {
+            Atom::Start => match pattern.get(i + 1) {
+                Some(Atom::Text(t)) if t.starts_with(char::is_alphanumeric) => Unit::Start,
+                _ => continue,
+            },
             Atom::Text(t) => Unit::Text(units(t, lang).into_iter().map(|c| c.1).collect()),
             Atom::One => Unit::One,
             Atom::Digit => Unit::Digit,
@@ -960,6 +1020,9 @@ fn matches(pattern: &[Unit], u: &[(char, Vec<u8>)]) -> bool {
                         && at[i - t.len()]
                         && u[i - t.len()..i].iter().zip(t).all(|(a, b)| a.1 == *b)
                 })
+                .collect(),
+            Unit::Start => (0..=n)
+                .map(|i| at[i] && (i == 0 || !u[i - 1].0.is_alphanumeric()))
                 .collect(),
             Unit::One => step(&at, &|_| true),
             Unit::Digit => step(&at, &|c| c.is_ascii_digit()),
@@ -1062,6 +1125,12 @@ mod tests {
                 Atom::Text("es".into())
             ]
         );
+        // `06`: the start of a word.
+        let m = Finder::parse(&hex(
+            "08 00 00 03 02 80 01 02 01 08 00 01 00 02 06 00 00 02 3f 29 00",
+        ))
+        .unwrap_or_else(|| panic!());
+        assert_eq!(m.pattern, [Atom::Start, Atom::Text("es".into())]);
     }
 
     #[test]
@@ -1079,6 +1148,10 @@ mod tests {
         let p = [text("colo"), Atom::Optional, text("r")];
         assert!(hit(&p, "color") && hit(&p, "colour") && !hit(&p, "coloxxr"));
         assert!(hit(&[], "") && !hit(&[], "a") && hit(&[Atom::Any], ""));
+        // A word starts there; before punctuation it asks nothing.
+        let p = |t| [Atom::Any, Atom::Start, text(t), Atom::Any];
+        assert!(hit(&p("two"), "S-two") && hit(&p("two"), "two-S"));
+        assert!(!hit(&p("wo"), "S-two") && hit(&p("-two"), "S-two"));
     }
 
     /// Patterns made to be slow or to nest: neither the stack nor the time

@@ -262,6 +262,11 @@ impl View {
         v
     }
 
+    /// Tables (their keys) of which something is hidden.
+    pub fn tables(&self) -> BTreeSet<&Vec<u8>> {
+        self.fields.keys().chain(self.items.keys()).collect()
+    }
+
     /// Whether the account does not get `field` of the table `table`.
     pub fn hides(&self, table: &[u8], field: u32) -> bool {
         self.fields.get(table).is_some_and(|f| f.contains(&field))

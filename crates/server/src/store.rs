@@ -650,6 +650,11 @@ impl Store {
     /// count of `[P].[1]`, value `i` of `[P].[5]` the count of `[P].[5].[i]`
     /// (a long key for long ids). A bare id (a data item) has no count: an
     /// item is then not compared, a node `[P]` the file lacks reads as 0.
+    ///
+    /// FileMaker Pro keeps one cache for all accounts, and a record without
+    /// the fields hidden from one has the record's own count. In a file with
+    /// an active account that is not [Full Access], every cached record is
+    /// listed: another account, or the same with new rights, reads it again.
     pub fn stale(&self, cached: &[Entry]) -> Vec<u8> {
         // One pass over the file for all the listed items: their counts, and
         // the nodes that exist.
@@ -670,6 +675,8 @@ impl Store {
                 counts.entry(&e.path).or_insert(n);
             }
         }
+        let accounts = &self.security.accounts;
+        let limited = accounts.iter().any(|a| a.active && a.privilege_set != 1);
         let mut out = vec![mark(&[])];
         let mut marked: HashSet<Key> = HashSet::new();
         for e in cached {
@@ -678,9 +685,16 @@ impl Store {
             let Some((key, count)) = key_value(&e.item) else {
                 continue;
             };
+            let record = e.path.len() == 2 && fmp12::path_int(&e.path[0]).is_some_and(|t| t >= 128);
             let item = e.path.last().is_some_and(|l| *l == [5]);
+            // FileMaker Pro also uses cached records it lists by id alone.
+            let again = limited && record && item;
             let count = (!count.is_empty()).then(|| fmp12::save::read_len_int(&count));
-            if if item { count.is_none() } else { key != [1] } {
+            if if item {
+                count.is_none() && !again
+            } else {
+                key != [1]
+            } {
                 continue;
             }
             let count = count.flatten();
@@ -691,8 +705,8 @@ impl Store {
             let full = [&e.path[..], &[elem]].concat();
             let server = counts.get(&full[..]).copied().unwrap_or(0);
             let changed = match count {
-                Some(n) => n != server,
-                None => !item && !nodes.contains(&e.path[..]),
+                Some(n) => again || n != server,
+                None => again || !item && !nodes.contains(&e.path[..]),
             };
             if !changed {
                 continue;
@@ -705,7 +719,6 @@ impl Store {
             // A changed record of a table's record node `[T].[5]` that the
             // host has comes back as 1, not as the host's count, as
             // FileMaker Server answers (client-cache.md §3.2).
-            let record = e.path.len() == 2 && fmp12::path_int(&e.path[0]).is_some_and(|t| t >= 128);
             let data = fmp12::save::len_int(if record && item && nodes.contains(&full[..]) {
                 1
             } else {
@@ -879,6 +892,32 @@ impl Store {
             .filter(|f| defs.contains_key(f))
             .collect();
         (!old.is_empty(), fields)
+    }
+
+    /// Whether `uploads` gives `field` of the record `rec` the very value
+    /// that another record of its table has, as a duplicated record does.
+    // ponytail: reads the table's records once per field the account may
+    // not modify; ask the index if large tables show it.
+    pub fn copied(&self, uploads: &[Entry], rec: &[Vec<u8>], field: u32) -> bool {
+        let table = &rec[..2];
+        let of = |es: &mut dyn Iterator<Item = &Entry>| {
+            let mut by: BTreeMap<Vec<u8>, BTreeSet<(Key, Vec<u8>)>> = BTreeMap::new();
+            for (k, v) in es.filter_map(entry_item) {
+                let f = k
+                    .full
+                    .get(3)
+                    .and_then(|k| fmstore::record::parse_field_key(k));
+                if f.is_some_and(|(f, _)| u32::from(f) == field) {
+                    by.entry(k.full[2].clone())
+                        .or_default()
+                        .insert((k.full[3..].to_vec(), v));
+                }
+            }
+            by
+        };
+        let new = of(&mut uploads.iter().filter(|e| e.path.starts_with(rec)));
+        let old = of(&mut self.entries.iter().filter(|e| e.path.starts_with(table)));
+        new.values().all(|n| old.values().any(|o| o == n))
     }
 
     /// The commit's file, written in place: the changed leaf items only
