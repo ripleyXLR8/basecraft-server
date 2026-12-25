@@ -525,6 +525,55 @@ fn two_clients_lock_notify_resume() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A connection id is good only from the address its session was opened
+/// from.
+#[test]
+fn sessions_belong_to_their_address() {
+    let (dir, _) = common::build("addr");
+    let host = ok(Host::open_dir(&dir, basecraft_server::random_u64));
+    let l = ok(TcpListener::bind("127.0.0.1:0"));
+    let addr = ok(l.local_addr());
+    let config = Arc::new(Config::new("test-host".into(), Arc::new(host)));
+    let c = config.clone();
+    std::thread::spawn(move || serve(l, c));
+    let mut a = Client::connect(addr);
+    open_login(&mut a, "alice");
+    let tickle = |conn: u32| {
+        let s = ok(TcpStream::connect(addr));
+        ok(s.set_read_timeout(Some(Duration::from_secs(10))));
+        let mut c = Client {
+            s,
+            id: 2,
+            conn,
+            salt: [0; 16],
+            notified: Vec::new(),
+            host_ids: Vec::new(),
+        };
+        let h = RequestHeader {
+            request_id: 2,
+            response_expected: true,
+            object_key: fm::OBJECT_KEY.to_vec(),
+            operation: "Disconnect".into(),
+            service_contexts: vec![],
+        };
+        let mut e = Encoder::new(true);
+        e.ulong(conn);
+        ok(c.s.write_all(&giop::encode_request(2, true, &h, &e.into_bytes())));
+        let m = c.next_reply();
+        ok(giop::parse_reply(&m)).0.reply_status
+    };
+    let set = |ip: [u8; 4]| {
+        if let Ok(mut m) = config.addresses.lock() {
+            m.insert(a.conn, ip.into());
+        }
+    };
+    set([192, 0, 2, 1]);
+    assert_eq!(tickle(a.conn), giop::REPLY_SYSTEM_EXCEPTION);
+    set([127, 0, 0, 1]);
+    assert_eq!(tickle(a.conn), 0);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// A schema edit as FileMaker Pro sends it from Manage Database
 /// (docs/protocol/schema.md §1): A adds a field; B, watching the file, is
 /// told and downloads the new field catalogue.

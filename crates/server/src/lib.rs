@@ -34,7 +34,8 @@ pub mod web_console;
 use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
 use std::io::{self, BufReader};
-use std::net::{SocketAddr, TcpListener};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -45,8 +46,13 @@ use basecraft_wire::ior::read_ior;
 use tls::Link;
 
 /// Largest message body accepted. NET-01 U2: FileMaker Server's own limit is
-/// unknown; this one only stops a peer from making us buffer without bound.
-pub const MAX_MESSAGE: usize = 64 << 20;
+/// unknown; this one only stops a peer from making us buffer without bound,
+/// login or not. A command holds at most 2 MiB (interfaces.md §1.4).
+pub const MAX_MESSAGE: usize = 4 << 20;
+
+/// Requests quoting an unknown connection id after which a TCP connection
+/// is closed.
+const MAX_UNKNOWN: u32 = 5;
 
 /// Default of `--max-body-mb`: 256 MB.
 pub const DEFAULT_MAX_BODY: u64 = 256 << 20;
@@ -66,6 +72,13 @@ pub struct Config {
     /// Sessions on a TCP connection, by connection id: FileMaker Pro may
     /// send a request for one on another TCP connection (find.md §8).
     pub live: Mutex<HashMap<u32, Shared>>,
+    /// The address each of these sessions was opened from: only requests
+    /// from there may quote its connection id.
+    pub addresses: Mutex<HashMap<u32, IpAddr>>,
+    /// TCP connections open on both ports. Past `max_connections`, a new
+    /// one is closed at once.
+    pub connections: AtomicUsize,
+    pub max_connections: usize,
     /// Set: clients that open with a TLS handshake get TLS, the others are
     /// served in clear (NET-14, tls.md).
     pub tls: Option<Arc<rustls::ServerConfig>>,
@@ -118,6 +131,9 @@ impl Config {
             host,
             parked: Mutex::default(),
             live: Mutex::default(),
+            addresses: Mutex::default(),
+            connections: AtomicUsize::new(0),
+            max_connections: 4_000,
             tls: None,
             https_port: 443,
             https_tunnel: false,
@@ -262,10 +278,6 @@ impl Config {
     }
 }
 
-/// Not cryptographic. NET-02 B-3 leaves open whether connection ids must be
-/// unpredictable.
-// ponytail: the connection salt comes from here too; it only keys the
-// credential obfuscation, real confidentiality needs TLS (authentication.md §1).
 /// A session, used by the TCP connection that carries it and by the extra
 /// TCP connections FileMaker Pro opens for it.
 pub type Shared = Arc<Mutex<perform::Session>>;
@@ -280,8 +292,53 @@ pub fn lock(s: &Shared) -> std::sync::MutexGuard<'_, perform::Session> {
     s.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// From the system's secure generator: a connection id is all a request
+/// quotes to act for its session.
 pub fn random_u64() -> u64 {
-    RandomState::new().hash_one(Instant::now())
+    let mut b = [0u8; 8];
+    match rustls::crypto::ring::default_provider()
+        .secure_random
+        .fill(&mut b)
+    {
+        Ok(()) => u64::from_le_bytes(b),
+        Err(_) => RandomState::new().hash_one(Instant::now()),
+    }
+}
+
+/// Runs `run` for an accepted connection on a thread of its own, with the
+/// limits of both ports: how many are open, and how long a read or a write
+/// may wait.
+pub(crate) fn on_thread(
+    config: &Arc<Config>,
+    sock: TcpStream,
+    peer: SocketAddr,
+    run: impl FnOnce(TcpStream, &Arc<Config>) + Send + 'static,
+) {
+    struct Open(Arc<Config>);
+    impl Drop for Open {
+        fn drop(&mut self) {
+            self.0.connections.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+    let before = config.connections.fetch_add(1, Ordering::Relaxed);
+    let open = Open(config.clone());
+    if before >= config.max_connections {
+        eprintln!("{peer} refused: {before} connections open");
+        return;
+    }
+    let wait = Some(config.idle_timeout);
+    let started = sock
+        .set_read_timeout(wait)
+        .and_then(|()| sock.set_write_timeout(wait))
+        .and_then(|()| {
+            std::thread::Builder::new().spawn(move || {
+                let open = open;
+                run(sock, &open.0);
+            })
+        });
+    if let Err(e) = started {
+        eprintln!("{peer} refused: {e}");
+    }
 }
 
 /// Accepts connections forever, one thread per connection.
@@ -291,6 +348,8 @@ pub fn serve(listener: TcpListener, config: Arc<Config>) -> io::Result<()> {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("accept: {e}");
+                // Out of handles, say: not a busy loop.
+                std::thread::sleep(Duration::from_millis(100));
                 continue;
             }
         };
@@ -302,20 +361,15 @@ pub fn serve(listener: TcpListener, config: Arc<Config>) -> io::Result<()> {
             eprintln!("{peer} refused: address not allowed");
             continue;
         }
-        let config = config.clone();
-        std::thread::spawn(move || {
-            let link = stream
-                .set_read_timeout(Some(config.idle_timeout))
-                .and_then(|()| Link::accept(stream, config.tls.as_ref()));
-            let link = match link {
-                Ok(l) => l,
-                Err(e) => {
-                    eprintln!("{peer}: {e}");
-                    return;
-                }
-            };
-            session(link, peer, config);
-        });
+        on_thread(
+            &config,
+            stream,
+            peer,
+            move |stream, config| match Link::accept(stream, config.tls.as_ref()) {
+                Ok(link) => session(link, peer, config.clone()),
+                Err(e) => eprintln!("{peer}: {e}"),
+            },
+        );
     }
     Ok(())
 }
@@ -340,6 +394,7 @@ pub fn session(link: Link, peer: SocketAddr, config: Arc<Config>) {
         active: None,
         connected_at: Instant::now(),
         session: shared(session),
+        unknown: 0,
     };
     let end = c.run(&link);
     c.end();
@@ -359,6 +414,8 @@ struct Connection {
     active: Option<u32>,
     connected_at: Instant,
     session: Shared,
+    /// Requests that quoted an unknown connection id.
+    unknown: u32,
 }
 
 type Reply = (u32, Vec<u8>);
@@ -398,6 +455,9 @@ impl Connection {
             }
             _ => lock(&s).close(host),
         }
+        if let (Ok(live), Ok(mut a)) = (self.config.live.lock(), self.config.addresses.lock()) {
+            a.retain(|id, _| live.contains_key(id) || parked.contains_key(id));
+        }
     }
 
     fn write(&self, b: &[u8]) -> io::Result<()> {
@@ -409,6 +469,9 @@ impl Connection {
     fn list(&self, id: u32) {
         if let Ok(mut l) = self.config.live.lock() {
             l.insert(id, self.session.clone());
+            if let Ok(mut a) = self.config.addresses.lock() {
+                a.insert(id, self.peer.ip().to_canonical());
+            }
         }
     }
 
@@ -447,6 +510,9 @@ impl Connection {
                     last_minor = minor;
                     if let Some(out) = self.request(&msg)? {
                         self.write(&out)?;
+                    }
+                    if self.unknown >= MAX_UNKNOWN {
+                        return Ok("too many unknown connection ids");
                     }
                 }
                 MsgType::LocateRequest => {
@@ -728,10 +794,25 @@ impl Connection {
     /// one is in progress, quoting the same connection id (find.md §8). An id
     /// this host never issued, or one that ended, is refused (`None`):
     /// FileMaker Server answers it with `BAD_PARAM` and the client makes a
-    /// fresh `Connect` (interfaces.md §1.3).
+    /// fresh `Connect` (interfaces.md §1.3). So is one quoted from another
+    /// address than its session's.
     fn check_id(&mut self, id: u32) -> Option<Shared> {
         if self.active == Some(id) {
             return Some(self.session.clone());
+        }
+        let from = self
+            .config
+            .addresses
+            .lock()
+            .ok()
+            .and_then(|a| a.get(&id).copied());
+        if from != Some(self.peer.ip().to_canonical()) {
+            eprintln!(
+                "{} warning: connection id {id:08x} is unknown from this address: refused",
+                self.peer
+            );
+            self.unknown += 1;
+            return None;
         }
         let parked = self
             .config
@@ -767,6 +848,7 @@ impl Connection {
                 "{} warning: connection id {id:08x} is unknown: refused",
                 self.peer
             );
+            self.unknown += 1;
         }
         live
     }

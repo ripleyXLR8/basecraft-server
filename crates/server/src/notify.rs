@@ -63,7 +63,12 @@ pub fn message(code: u32, session: u32, sub: i32, key: &[Vec<u8>]) -> Vec<u8> {
 /// Where a logical connection writes: replies from its own thread, and
 /// notifications from the sessions that commit.
 #[derive(Default)]
-pub struct Outbox(Mutex<State>);
+pub struct Outbox {
+    /// Never held during a write: posting does not wait for the client.
+    state: Mutex<State>,
+    /// Held by the thread that writes: one message at a time.
+    writing: Mutex<()>,
+}
 
 #[derive(Default)]
 struct State {
@@ -79,7 +84,7 @@ struct State {
 impl Outbox {
     /// A (new) TCP connection now carries this logical connection.
     pub fn attach(&self, stream: Link, conn: u32) {
-        if let Ok(mut s) = self.0.lock() {
+        if let Ok(mut s) = self.state.lock() {
             *s = State {
                 stream: Some(stream),
                 conn,
@@ -91,13 +96,13 @@ impl Outbox {
 
     /// The connection is the HTTPS tunnel (NET-15).
     pub fn tunnel(&self) -> bool {
-        self.0
+        self.state
             .lock()
             .is_ok_and(|s| matches!(s.stream, Some(Link::Ws(_))))
     }
 
     pub fn detach(&self) {
-        if let Ok(mut s) = self.0.lock() {
+        if let Ok(mut s) = self.state.lock() {
             s.stream = None;
         }
     }
@@ -105,24 +110,37 @@ impl Outbox {
     /// Sends a GIOP CloseConnection and shuts the TCP connection down
     /// (an administrator's disconnect).
     pub fn hang_up(&self) {
-        let Ok(s) = self.0.lock() else { return };
-        if let Some(mut w) = s.stream.as_ref() {
-            let _ = w.write_all(&giop::encode_close_connection(2));
-            let _ = w.socket().shutdown(std::net::Shutdown::Both);
+        let Some(link) = self.stream() else { return };
+        // A write that is under way may never end: no CloseConnection then.
+        if let Ok(_one) = self.writing.try_lock() {
+            let _ = (&link).write_all(&giop::encode_close_connection(2));
         }
+        let _ = link.socket().shutdown(std::net::Shutdown::Both);
+    }
+
+    fn stream(&self) -> Option<Link> {
+        self.state.lock().ok()?.stream.clone()
     }
 
     pub fn send(&self, b: &[u8]) -> io::Result<()> {
-        let s = self.0.lock().map_err(|_| io::ErrorKind::Other)?;
-        match s.stream.as_ref() {
-            Some(mut w) => w.write_all(b),
-            None => Err(io::ErrorKind::NotConnected.into()),
-        }
+        let _one = self.writing.lock().map_err(|_| io::ErrorKind::Other)?;
+        let link = self.stream().ok_or(io::ErrorKind::NotConnected)?;
+        self.write(&link, b)
+    }
+
+    /// Writes to `link`. After a failure (the write timeout included) part
+    /// of the message may be out: the connection ends there.
+    fn write(&self, link: &Link, b: &[u8]) -> io::Result<()> {
+        let mut w = link;
+        w.write_all(b).inspect_err(|_| {
+            let _ = link.socket().shutdown(std::net::Shutdown::Both);
+            self.detach();
+        })
     }
 
     /// Queues a message; the queue goes out as one `Notify` after [`DELAY`].
     pub fn post(self: &Arc<Self>, msg: &[u8]) {
-        let Ok(mut s) = self.0.lock() else { return };
+        let Ok(mut s) = self.state.lock() else { return };
         s.pending.extend_from_slice(msg);
         if !s.scheduled {
             s.scheduled = true;
@@ -135,14 +153,17 @@ impl Outbox {
     }
 
     fn flush(&self) {
-        let Ok(mut s) = self.0.lock() else { return };
+        let Ok(_one) = self.writing.lock() else {
+            return;
+        };
+        let Ok(mut s) = self.state.lock() else { return };
         s.scheduled = false;
         let data = [&[0xff, 0x00][..], &std::mem::take(&mut s.pending)].concat();
         // ponytail: messages for a session without a TCP connection are dropped;
         // keep them for the reconnection if clients turn out to need them.
-        if s.stream.is_none() || data.len() == 2 {
+        let Some(link) = s.stream.clone().filter(|_| data.len() > 2) else {
             return;
-        }
+        };
         let mut out = Vec::new();
         if !s.located {
             s.located = true;
@@ -151,11 +172,11 @@ impl Outbox {
         }
         out.extend(notify_request(s.next_id, s.conn, &data));
         s.next_id += 2;
-        if let Some(mut w) = s.stream.as_ref() {
-            match w.write_all(&out) {
-                Ok(()) => eprintln!("notify: {} octets to connection {:#x}", data.len(), s.conn),
-                Err(e) => eprintln!("notify: {e}"),
-            }
+        let conn = s.conn;
+        drop(s);
+        match self.write(&link, &out) {
+            Ok(()) => eprintln!("notify: {} octets to connection {conn:#x}", data.len()),
+            Err(e) => eprintln!("notify: {e}"),
         }
     }
 }
@@ -206,6 +227,36 @@ mod tests {
             message(SCHEMA, 1, -3, &[vec![8]]),
             hex("00000003 001b 00000001 00000000 00000003 0002 0019 fffffffd 0004 02 0108 0003")
         );
+    }
+
+    /// A client that stops reading holds up nobody: notifications queue at
+    /// once, and its connection is given up after the write timeout.
+    #[test]
+    fn stuck_client_does_not_block_others() {
+        use std::net::{TcpListener, TcpStream};
+        use std::time::Instant;
+        let ok = |r: io::Result<TcpStream>| r.unwrap_or_else(|e| panic!("{e}"));
+        let l = TcpListener::bind("127.0.0.1:0").unwrap_or_else(|e| panic!("{e}"));
+        let stuck = ok(l.local_addr().and_then(TcpStream::connect));
+        let sock = ok(l.accept().map(|x| x.0));
+        let _ = sock.set_write_timeout(Some(Duration::from_secs(2)));
+        let outbox = Arc::new(Outbox::default());
+        outbox.attach(Link::Plain(Arc::new(sock)), 1);
+        let o = outbox.clone();
+        let writer = std::thread::spawn(move || while o.send(&[0; 64 << 10]).is_ok() {});
+        std::thread::sleep(Duration::from_millis(300));
+        let t = Instant::now();
+        outbox.post(&[1]);
+        assert!(
+            t.elapsed() < Duration::from_millis(500),
+            "{:?}",
+            t.elapsed()
+        );
+        assert!(writer.join().is_ok());
+        // Half a message went out: nothing may follow it.
+        let e = outbox.send(&[0]).map_err(|e| e.kind());
+        assert_eq!(e, Err(io::ErrorKind::NotConnected));
+        drop(stuck);
     }
 
     #[test]
