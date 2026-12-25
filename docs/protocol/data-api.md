@@ -173,6 +173,7 @@ A Data API call runs as its account on the file's shared database and saves what
 ## 9. Limits
 
 - **Body size.** Request bodies above `--max-body-mb` (default 256 MB) are refused with HTTP 413 before they are read. The limit also covers FileMaker Pro's container uploads on the same port.
+- **Before a login.** A body over 64 KB is refused at once, with the answer the missing login gets.
 - **Encoding.** Chunked bodies are refused with 411; every client seen sends a length.
 - **CORS.** No `OPTIONS` or CORS, as on FileMaker Server.
 

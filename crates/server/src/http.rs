@@ -12,6 +12,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::containers::safe_join;
 use crate::tls::Link;
@@ -21,22 +22,36 @@ use crate::{Config, dataapi};
 /// it; its URI is `MainDB/UploadTemp_FMS/<session key>/…`.
 pub const UPLOAD_DIR: &str = "UploadTemp_FMS";
 
+/// Longest request line and headers, in octets.
+const MAX_HEAD: usize = 64 << 10;
+
+/// How long a request head may take once it has begun; a body gets as
+/// much, and one second more per KiB.
+const HEAD_TIME: Duration = Duration::from_secs(60);
+
+/// Largest body read for a request that is not logged in: login requests
+/// are far smaller.
+const UNSIGNED_BODY: u64 = 64 << 10;
+
 /// Accepts connections forever, one thread per connection; TLS when the
 /// client starts with a handshake.
 pub fn serve(listener: TcpListener, tls: Arc<rustls::ServerConfig>, config: Arc<Config>) {
-    for sock in listener.incoming().flatten() {
+    for sock in listener.incoming() {
+        let Ok(sock) = sock else {
+            // Out of handles, say: not a busy loop.
+            std::thread::sleep(Duration::from_millis(100));
+            continue;
+        };
         let Ok(addr) = sock.peer_addr() else { continue };
         if !config.access.admits(addr.ip()) {
             eprintln!("{addr} https refused: address not allowed");
             continue;
         }
-        let (tls, config) = (tls.clone(), config.clone());
-        std::thread::spawn(move || {
-            let peer = addr.to_string();
-            let _ = sock.set_read_timeout(Some(config.idle_timeout));
-            let r = Link::accept(sock, Some(&tls)).and_then(|l| connection(&l, &config));
+        let tls = tls.clone();
+        crate::on_thread(&config, sock, addr, move |sock, config| {
+            let r = Link::accept(sock, Some(&tls)).and_then(|l| connection(&l, config));
             if let Err(e) = r {
-                eprintln!("{peer} https: {e}");
+                eprintln!("{addr} https: {e}");
             }
         });
     }
@@ -55,22 +70,71 @@ impl Request {
             .find(|(k, _)| k.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.as_str())
     }
+
+    /// The body's length; `None` when the head can be read in two ways
+    /// (RFC 9112 §5 and §6): a malformed header line, a length that is no
+    /// number, two lengths, a length beside a transfer coding.
+    fn body_len(&self) -> Option<u64> {
+        let odd = |n: &str| n.is_empty() || n.contains(char::is_whitespace);
+        if self.headers.iter().any(|(k, _)| odd(k)) {
+            return None;
+        }
+        let mut len = None;
+        for (_, v) in self
+            .headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("Content-Length"))
+        {
+            // `parse` alone takes a sign.
+            let digits = v.bytes().all(|b| b.is_ascii_digit());
+            let n: u64 = v.parse().ok().filter(|_| digits)?;
+            if len.is_some_and(|l| l != n) {
+                return None;
+            }
+            len = Some(n);
+        }
+        if len.is_some() && self.header("Transfer-Encoding").is_some() {
+            return None;
+        }
+        Some(len.unwrap_or(0))
+    }
+}
+
+/// What has arrived, waiting for some if need be; an error past `end`, so
+/// that a peer sending an octet at a time does not hold its connection
+/// for ever.
+fn arrived(r: &mut impl BufRead, end: Option<Instant>) -> io::Result<&[u8]> {
+    if end.is_some_and(|e| Instant::now() > e) {
+        return Err(io::Error::new(io::ErrorKind::TimedOut, "request too slow"));
+    }
+    r.fill_buf()
 }
 
 /// The request line and headers, `None` at the end of the connection.
-fn read_head(r: &mut impl BufRead) -> io::Result<Option<Request>> {
+/// The wait for a first octet does not count in `time`.
+fn read_head(r: &mut impl BufRead, time: Duration) -> io::Result<Option<Request>> {
     let mut lines = Vec::new();
+    let mut line = Vec::new();
     let mut total = 0;
+    let mut end = None;
     loop {
-        let mut l = String::new();
-        let n = r.read_line(&mut l)?;
-        if n == 0 {
+        let b = arrived(r, end)?;
+        if b.is_empty() {
             return Ok(None);
         }
+        end.get_or_insert_with(|| Instant::now() + time);
+        let nl = b.iter().position(|&c| c == b'\n');
+        let n = nl.map_or(b.len(), |i| i + 1);
+        line.extend_from_slice(&b[..n]);
+        r.consume(n);
         total += n;
-        if total > 64 << 10 {
+        if total > MAX_HEAD {
             return Err(io::Error::other("request head too long"));
         }
+        if nl.is_none() {
+            continue;
+        }
+        let l = String::from_utf8(std::mem::take(&mut line)).map_err(io::Error::other)?;
         let l = l.trim_end_matches(['\r', '\n']).to_string();
         if l.is_empty() {
             if lines.is_empty() {
@@ -85,8 +149,9 @@ fn read_head(r: &mut impl BufRead) -> io::Result<Option<Request>> {
     let path = first.next().unwrap_or_default().to_string();
     let headers = lines[1..]
         .iter()
-        .filter_map(|l| l.split_once(':'))
-        .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+        // A line without a name is refused by `body_len`.
+        .map(|l| l.split_once(':').unwrap_or_default())
+        .map(|(k, v)| (k.to_string(), v.trim().to_string()))
         .collect();
     Ok(Some(Request {
         method,
@@ -136,6 +201,8 @@ fn send(w: &mut impl Write, r: &dataapi::Reply, close: bool) -> io::Result<()> {
         if close { "close" } else { "keep-alive" }
     );
     for (k, v) in &r.headers {
+        // A value (a stored file's name, say) stays on its line.
+        let v = v.replace(|c: char| c.is_control(), " ");
         head.push_str(&format!("{k}: {v}\r\n"));
     }
     head.push_str("\r\n");
@@ -144,19 +211,37 @@ fn send(w: &mut impl Write, r: &dataapi::Reply, close: bool) -> io::Result<()> {
     w.flush()
 }
 
+/// The APIs carry passwords and tokens: over clear HTTP they answer this
+/// machine only, as the Admin API does.
+fn needs_https(path: &str, tls: bool, local: bool) -> bool {
+    !tls && !local && (path.starts_with("/fmi/") || path.starts_with("/Streaming"))
+}
+
+/// Why a request under `/fmi/` or `/Streaming` may not send a large body:
+/// the refusal its missing login gets. Judged on the head alone.
+fn unsigned(config: &Config, req: &dataapi::Req) -> Option<dataapi::Reply> {
+    if req.target.starts_with("/fmi/odata/") {
+        crate::odata::refusal(config, req)
+    } else if req.target.starts_with("/fmi/admin/") {
+        crate::admin::session(config, req).err()
+    } else {
+        dataapi::session(config, req, None).err()
+    }
+}
+
 fn connection(link: &Link, config: &Arc<Config>) -> io::Result<()> {
     let mut r = BufReader::new(link);
     let mut w = link;
-    while let Some(req) = read_head(&mut r)? {
-        let len: u64 = req
-            .header("Content-Length")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0);
+    while let Some(req) = read_head(&mut r, HEAD_TIME)? {
         let refuse = |status: u16| dataapi::Reply {
             status,
             content_type: "text/plain",
             headers: Vec::new(),
             body: status_text(status).as_bytes().to_vec(),
+        };
+        let Some(len) = req.body_len() else {
+            eprintln!("https {}: ambiguous request refused", req.method);
+            return send(&mut w, &refuse(400), true);
         };
         // ponytail: chunked bodies are refused; every client seen sends a length.
         if req
@@ -185,7 +270,18 @@ fn connection(link: &Link, config: &Arc<Config>) -> io::Result<()> {
         if req.path == crate::tunnel::PATH {
             return tunnel(link, r, &req, config);
         }
+        if needs_https(&req.path, link.is_tls(), local) {
+            eprintln!(
+                "https {} {}: clear HTTP refused",
+                req.method,
+                dataapi::loggable(&req.path)
+            );
+            return send(&mut w, &refuse(403), true);
+        }
         if crate::web_console::wants(&req.path) {
+            if len > UNSIGNED_BODY {
+                return send(&mut w, &refuse(413), true);
+            }
             discard(&mut r, len)?;
             eprintln!("https {} {}", req.method, dataapi::loggable(&req.path));
             let secure = link.is_tls() || local;
@@ -197,22 +293,32 @@ fn connection(link: &Link, config: &Arc<Config>) -> io::Result<()> {
             continue;
         }
         if req.path.starts_with("/fmi/") || req.path.starts_with("/Streaming") {
+            let mut dreq = dataapi::Req {
+                method: &req.method,
+                target: &req.path,
+                headers: &req.headers,
+                body: &[],
+                tls: link.is_tls(),
+            };
+            if len > UNSIGNED_BODY
+                && let Some(refused) = unsigned(config, &dreq)
+            {
+                eprintln!(
+                    "https {} {}: body of {len} octets refused, not logged in",
+                    req.method,
+                    dataapi::loggable(&req.path)
+                );
+                return send(&mut w, &refused, true);
+            }
             if req
                 .header("Expect")
                 .is_some_and(|v| v.eq_ignore_ascii_case("100-continue"))
             {
                 w.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
             }
-            let mut body = Vec::new();
-            (&mut r).take(len).read_to_end(&mut body)?;
+            let body = read_body(&mut r, len)?;
+            dreq.body = &body;
             eprintln!("https {} {}", req.method, dataapi::loggable(&req.path));
-            let dreq = dataapi::Req {
-                method: &req.method,
-                target: &req.path,
-                headers: &req.headers,
-                body: &body,
-                tls: link.is_tls(),
-            };
             let reply = if req.path.starts_with("/fmi/odata/") {
                 crate::odata::handle(config, &dreq)
             } else if req.path.starts_with("/fmi/admin/") {
@@ -227,16 +333,27 @@ fn connection(link: &Link, config: &Arc<Config>) -> io::Result<()> {
         }
         let key = req.header("X-FMS-Session-Key").unwrap_or_default();
         // The session key is the connection id (high 32 bits) and the
-        // header session id: only live sessions may use this port.
-        let live = key.parse::<u64>().ok().is_some_and(|k| {
-            config
-                .live
-                .lock()
-                .is_ok_and(|l| l.contains_key(&((k >> 32) as u32)))
-        });
+        // header session id: only a live session logged in to a file may
+        // use this port.
+        let files: Vec<u32> = key
+            .parse::<u64>()
+            .ok()
+            .and_then(|k| config.live.lock().ok()?.get(&((k >> 32) as u32)).cloned())
+            .map(|s| crate::lock(&s).files())
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|(id, who)| who.map(|_| id))
+            .collect();
         let command = req.header("X-FMS-Command").unwrap_or_default();
-        eprintln!("https {} {} {command}", req.method, req.path);
-        if !live {
+        eprintln!(
+            "https {} {} {command}",
+            req.method,
+            dataapi::loggable(&req.path)
+        );
+        if files.is_empty() {
+            if len > UNSIGNED_BODY {
+                return send(&mut w, &refuse(403), true);
+            }
             discard(&mut r, len)?;
             respond(&mut w, "403 Forbidden", 1, "")?;
             continue;
@@ -244,7 +361,7 @@ fn connection(link: &Link, config: &Arc<Config>) -> io::Result<()> {
         let rel = req.path.strip_prefix("/fmws").unwrap_or("/");
         match (req.method.as_str(), command) {
             ("GET", "getfilelist") => {
-                let body = file_list(config);
+                let body = file_list(config, &files);
                 respond(&mut w, "200 OK", 0, &body)?;
             }
             ("GET", "getdatabaseuploadinfo") => {
@@ -389,6 +506,23 @@ fn save(r: &mut impl Read, path: &PathBuf, len: u64) -> io::Result<()> {
     Ok(())
 }
 
+/// A body of `len` octets, at 1 KiB per second or better.
+fn read_body(r: &mut impl BufRead, len: u64) -> io::Result<Vec<u8>> {
+    let end = Instant::now() + HEAD_TIME + Duration::from_secs(len >> 10);
+    let mut body = Vec::new();
+    while (body.len() as u64) < len {
+        let b = arrived(r, Some(end))?;
+        if b.is_empty() {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        let left = usize::try_from(len - body.len() as u64).unwrap_or(usize::MAX);
+        let n = left.min(b.len());
+        body.extend_from_slice(&b[..n]);
+        r.consume(n);
+    }
+    Ok(body)
+}
+
 fn discard(r: &mut impl Read, len: u64) -> io::Result<()> {
     io::copy(&mut r.take(len), &mut io::sink()).map(|_| ())
 }
@@ -397,8 +531,10 @@ fn json(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-/// The database folder and each hosted file, as FileMaker Server lists them.
-fn file_list(config: &Config) -> String {
+/// The database folder and the hosted files, as FileMaker Server lists
+/// them: the session's own `files`, or every file when "Filter databases"
+/// is off (docs/admin/security.md §2.4).
+fn file_list(config: &Config, files: &[u32]) -> String {
     let entry = |path: &str, sub: bool| {
         format!(
             "\t\t{{\n\t\t\t\"AcceptEARPassword\" : false,\n\t\t\t\"AcceptEncrypted\" : true,\n\t\t\t\"AcceptUnencrypted\" : true,\n\t\t\t\"DenyGuestAndAutoLogin\" : false,\n\t\t\t\"RequiresDBPasswords\" : true,\n\t\t\t\"SupportSubfolder\" : {sub},\n\t\t\t\"displayPath\" : \"Databases/{p}\",\n\t\t\t\"uri\" : \"MainDB/{p}\"\n\t\t}}",
@@ -406,9 +542,63 @@ fn file_list(config: &Config) -> String {
         )
     };
     let mut items = vec![entry("", true)];
-    items.extend(config.host.files.iter().map(|f| entry(&f.name, false)));
+    items.extend(
+        config
+            .host
+            .files
+            .iter()
+            .filter(|f| config.host.list_all_files || files.contains(&f.id))
+            .map(|f| entry(&f.name, false)),
+    );
     format!(
         "{{\n\t\"data\" : \n\t[\n{}\n\t],\n\t\"result\" : 0\n}}\n",
         items.join(",\n")
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apis_need_https_from_other_machines() {
+        for p in [
+            "/fmi/data/v1/databases",
+            "/fmi/odata/v4",
+            "/Streaming_SSL/x",
+        ] {
+            assert!(needs_https(p, false, false), "{p}");
+            assert!(!needs_https(p, true, false) && !needs_https(p, false, true));
+        }
+        assert!(!needs_https("/fmws", false, false));
+    }
+
+    /// An octet at a time: the head's time runs out.
+    #[test]
+    fn slow_head_is_cut() {
+        struct Drip;
+        impl Read for Drip {
+            fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+                std::thread::sleep(Duration::from_millis(5));
+                b[0] = b'a';
+                Ok(1)
+            }
+        }
+        let r = read_head(&mut BufReader::new(Drip), Duration::from_millis(50));
+        let e = r.map(|_| ()).map_err(|e| e.kind());
+        assert_eq!(e, Err(io::ErrorKind::TimedOut));
+    }
+
+    #[test]
+    fn header_values_stay_on_their_line() {
+        let r = dataapi::Reply {
+            status: 200,
+            content_type: "text/plain",
+            headers: vec![("Content-Disposition", "a\r\nX-Other: b".into())],
+            body: Vec::new(),
+        };
+        let mut out = Vec::new();
+        assert!(send(&mut out, &r, false).is_ok());
+        assert!(!String::from_utf8_lossy(&out).contains("\nX-Other"));
+    }
 }

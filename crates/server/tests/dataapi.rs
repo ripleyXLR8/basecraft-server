@@ -1224,3 +1224,91 @@ fn edits_keep_styled_text() {
     }
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// [`fixture`] where the account `view` may use the Data API and `edit`
+/// changes its privilege set.
+fn view_fixture(
+    tag: &str,
+    edit: impl FnOnce(&mut security::PrivilegeSet),
+) -> (std::path::PathBuf, Arc<Host>) {
+    fixture_with(tag, |file| {
+        let sec = ok(Security::load(&file));
+        let admin = ok(sec.login("Admin", "test123"));
+        let mut new = sec.clone();
+        let set = new
+            .sets
+            .iter_mut()
+            .find(|s| s.name == "View")
+            .unwrap_or_else(|| panic!("no set"));
+        edit(set);
+        let id = set.id;
+        for x in new.extended.iter_mut().filter(|x| x.keyword == "fmrest") {
+            x.sets.insert(id);
+        }
+        ok(fmp12::File::from_bytes(ok(security::save(
+            &file, &admin, &new,
+        ))))
+    })
+}
+
+/// Layout and script access of the account's privilege set.
+#[test]
+fn layout_and_script_access() {
+    let login = |h: &Http| {
+        // view:test123
+        let (s, j) = h.json(
+            "POST",
+            &format!("{DB}/sessions"),
+            "Basic dmlldzp0ZXN0MTIz",
+            Some(json!({})),
+        );
+        assert_eq!(s, 200, "{j}");
+        format!("Bearer {}", j["response"]["token"].as_str().unwrap_or("?"))
+    };
+    // No layout, no script: neither listed nor usable.
+    let (dir, host) = view_fixture("dataapi-hidden", |_| {});
+    let h = Http {
+        addr: serve(host, 1 << 20).0,
+    };
+    let auth = login(&h);
+    let get = |p: &str| h.json("GET", &format!("{DB}/{p}"), &auth, None).1;
+    assert_eq!(get("layouts")["response"]["layouts"], json!([]));
+    assert_eq!(get("scripts")["response"]["scripts"], json!([]));
+    assert_eq!(code(&get("layouts/Contacts/records")), "105");
+    let _ = std::fs::remove_dir_all(dir);
+
+    // Every record right, on a layout whose records are view only.
+    let (dir, host) = view_fixture("dataapi-viewonly", |set| {
+        set.records = Some(security::RecordAccess::ALL);
+        set.set_item(
+            security::LAYOUTS,
+            None,
+            security::MODIFIABLE,
+            security::VIEW_ONLY,
+        );
+    });
+    let h = Http {
+        addr: serve(host, 1 << 20).0,
+    };
+    let auth = login(&h);
+    let rec = format!("{DB}/layouts/Contacts/records");
+    let edit = json!({"fieldData": {"Name": "Changed"}});
+    for (m, p, b) in [
+        ("POST", rec.clone(), Some(edit.clone())),
+        ("PATCH", format!("{rec}/1"), Some(edit)),
+        ("POST", format!("{rec}/1"), Some(json!({}))),
+        ("DELETE", format!("{rec}/1"), None),
+    ] {
+        let (_, j) = h.json(m, &p, &auth, b);
+        assert_eq!(code(&j), "9", "{m} {p}: {j}");
+    }
+    let (_, j) = h.json("GET", &rec, &auth, None);
+    assert_eq!(j["response"]["dataInfo"]["totalRecordCount"], 3, "{j}");
+    assert_eq!(j["response"]["data"][0]["fieldData"]["Name"], "Ada");
+    // The script it has no access to.
+    let p = format!("{DB}/layouts/Contacts/script/Echo");
+    let (_, j) = h.json("GET", &p, &auth, None);
+    assert_eq!(j["response"]["scriptError"], "9", "{j}");
+    assert!(j["response"].get("scriptResult").is_none(), "{j}");
+    let _ = std::fs::remove_dir_all(dir);
+}

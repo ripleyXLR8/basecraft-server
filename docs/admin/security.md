@@ -132,6 +132,29 @@ The public Claris documentation describes a server preference, `DenyGuestAndAuto
 
 Not checked with FileMaker Pro 26 (the alert FileMaker Pro shows is not known).
 
+### 2.10 What a logged-in account may do
+
+The rights below are those of the account's privilege set. How FileMaker Server answers in these cases is to verify; ours is error 9.
+
+| Door | Check |
+|---|---|
+| Port 5003, record commands (create, next serial number, commit, delete, container data) | the set's create, edit and delete rights on the table, and its rights on the fields changed. Rights limited by a calculation are let through: the calculation is not evaluated here |
+| Port 5003, structure commands, and `QUERY` steps that write | [Full Access] |
+| Scripts, at every door | a script the set has no access to does not run; the Data API and OData do not list it |
+| Data API | a layout the set has no access to is missing (105); one whose records are view only refuses changes |
+
+A file that holds a script set to run with full access privileges is an exception: its commits cannot be told from the script's, so an account that may run such a script is not held to the record rights at port 5003.
+
+### 2.11 Limits before a login
+
+- At most 4,000 TCP connections are open at once, on both ports together; the next is closed at once and logged. No option sets it yet. A read or a write that waits longer than the idle time-out (150 s) ends its connection.
+- A connection id is served only to the address its session was opened from; from another it is unknown, and FileMaker Pro makes a new `Connect`. After 5 requests with an unknown id the TCP connection is closed.
+- HTTPS port: a request head holds at most 64 KB and takes at most 60 s; a request whose length can be read in two ways gets 400. A body over 64 KB is read only for a request that is logged in; otherwise the refusal comes at once.
+- The Data API, OData and container URLs answer clear HTTP to the same machine only (403 otherwise), as the Admin API does.
+- FileMaker Pro's container uploads (`/fmws`) need a session logged in to a file; it lists that session's files only (all with `--list-all-files`), and a session can insert only what it uploaded itself.
+- The log holds no query string of a request, and only the lengths of script parameters and results.
+- The settings, schedule, administrator, key and certificate files are written with mode 600 on Unix, from their creation.
+
 ## 3. Server certificate (SEC-02)
 
 | Option | Effect |

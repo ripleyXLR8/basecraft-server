@@ -562,9 +562,12 @@ fn large_data_over_https() {
     let mut config = basecraft_server::Config::new("test-host".into(), t.host.clone());
     // A live session with connection id 7: session key 7 << 32 | 1.
     let key = (7u64 << 32 | 1).to_string();
+    // Connection id 9 is live too, and logged in to nothing.
     if let Ok(l) = config.live.get_mut() {
-        l.insert(7, Arc::new(std::sync::Mutex::new(Session::new(SALT))));
+        l.insert(7, Arc::new(std::sync::Mutex::new(t.session())));
+        l.insert(9, Arc::new(std::sync::Mutex::new(Session::new(SALT))));
     }
+    s.conn = Some(7);
     let config = Arc::new(config);
     let l = ok(std::net::TcpListener::bind("127.0.0.1:0"));
     let addr = ok(l.local_addr());
@@ -583,6 +586,26 @@ X-FMS-Session-Key: 99
 ",
     ));
     assert!(http_reply(&mut r).0.starts_with("HTTP/1.1 403"));
+    // So is a session without a login.
+    let nobody = (9u64 << 32 | 1).to_string();
+    for (method, path, command) in [
+        ("GET", "/fmws".to_string(), "getfilelist"),
+        (
+            "PUT",
+            format!("/fmws/MainDB/UploadTemp_FMS/{nobody}/x"),
+            "upload",
+        ),
+    ] {
+        ok(write!(
+            w,
+            "{method} {path} HTTP/1.1\r\nX-FMS-Command: {command}\r\nX-FMS-Session-Key: {nobody}\r\nContent-Length: 1\r\n\r\nx"
+        ));
+        assert!(
+            http_reply(&mut r).0.starts_with("HTTP/1.1 403"),
+            "{command}"
+        );
+    }
+    assert!(!t.dir.join("UploadTemp_FMS").join(&nobody).exists());
     // The folders, then where to upload for the file.
     ok(write!(
         w,
@@ -631,6 +654,12 @@ Expect: 100-continue
         ok(w.write_all(&big));
         assert!(http_reply(&mut r).0.starts_with(status));
     }
+
+    // Another session cannot name it.
+    s.conn = Some(8);
+    let r8 = t.upload(&mut s, t.pic, "", &item_uploaded("big.png", &folder));
+    assert_ne!(r8[r8.len() - 2..], [0, 0]);
+    s.conn = Some(7);
 
     // `UPLOAD_BINARY` names the uploaded file: the host stores it inside
     // the file (sliced) and removes the upload.

@@ -751,7 +751,7 @@ fn upload_binary(f: &Hosted, s: &Session, p: &mut Pop) -> Option<Vec<u8>> {
         eprintln!("  container of field {field} refused: privileges");
         return Some(code(err::NO_PRIVILEGE));
     }
-    match st.upload_binary(&table, field, &folder, &item) {
+    match st.upload_binary(&table, field, &folder, &item, s.conn) {
         Ok((id, again)) => {
             let note = if again { " (stored already)" } else { "" };
             eprintln!("  container of field {field} -> id {id}{note}");
@@ -1045,11 +1045,7 @@ fn commit(host: &Host, f: &Hosted, s: &mut Session, h: &Header, p: &mut Pop) -> 
     let t = std::time::Instant::now();
     // Judged by what the file holds, not by what the list says.
     let allowed = |c: &Change| {
-        let rec = [
-            c.table.clone(),
-            vec![5],
-            fmp12::save::path_elem(c.record),
-        ];
+        let rec = [c.table.clone(), vec![5], fmp12::save::path_elem(c.record)];
         let l = open.login.as_ref();
         if c.delete || l.is_some_and(Login::full_access) {
             return may(&st, l, &c.table, &[DELETE], &[].into());
@@ -2124,12 +2120,7 @@ mod tests {
         ]
         .concat();
         let alloc = [kv(0, vec![0x2b]), kv(10, vec![1, 4]), kv(13, comp(&[3, 1]))].concat();
-        let exists = [
-            kv(0, vec![0x29]),
-            kv(1, comp(&[38])),
-            kv(2, comp(&[3, 1])),
-        ]
-        .concat();
+        let exists = [kv(0, vec![0x29]), kv(1, comp(&[38])), kv(2, comp(&[3, 1]))].concat();
         let before = t.on_disk();
         let mut u = t.session("user");
         assert_eq!(run(&mut u, insert, &font), code(err::NO_PRIVILEGE));
@@ -2139,13 +2130,24 @@ mod tests {
         assert_eq!(run(&mut u, exists, &[])[..2], [0x80, 0x20]);
     }
 
+    /// An edited record in a commit list, `field` in its set of fields.
+    fn edited(r: u8, field: u32) -> Vec<u8> {
+        let set = store::id_set_entries(&[], &[field].into());
+        let set = set.into_iter().flat_map(|e| e.item);
+        [0x20, r, 0x80]
+            .into_iter()
+            .chain(set)
+            .chain([0x40])
+            .collect()
+    }
+
     /// Record commands follow the privilege set's table and field rights.
     #[test]
     fn record_commands_follow_the_privilege_set() {
         let t = setup("sec-records");
         let fx = &t.fx;
         let refused = code(err::NO_PRIVILEGE);
-        let edit = |r: u8| [&[0x20, r, 0x80][..], &[0x40]].concat();
+        let edit = |r| edited(r, fx.city);
         let ada = |city| [(fx.id, "1"), (fx.name, "Ada"), (fx.city, city)];
         let before = t.on_disk();
         let mut v = t.session("view");
@@ -2164,6 +2166,8 @@ mod tests {
         assert_eq!(t.run(&mut v, 0x57, &st.done()), refused);
         let mut st = Push::default();
         st.data(&[0x80, 0x40])
+            .raw(&[0; 16])
+            .u16(0xffff)
             .u8(0)
             .key(&[t.table()])
             .key(&[fmp12::save::path_elem(fx.name)])
@@ -2187,7 +2191,9 @@ mod tests {
         assert_eq!(t.commit(&mut u, &edit(1)), DONE);
         assert_eq!(t.commit(&mut u, &[0x01, 0x03, 0x03]), DONE);
         let before = t.on_disk();
-        let list = [0x80, 0x20, 0x19, 0x80, 0x20, 5, 0x80, 1, 1, 3, 0x40, 0x40, 0x40];
+        let list = [
+            0x80, 0x20, 0x19, 0x80, 0x20, 5, 0x80, 1, 1, 3, 0x40, 0x40, 0x40,
+        ];
         let mut st = Push::default();
         st.data(&list).raw(&[0; 16]).u16(0xffff).u16(1).u32(3);
         assert_eq!(t.run(&mut u, 0x46, &st.done()), refused);
@@ -2199,8 +2205,7 @@ mod tests {
     /// run one is not refused.
     #[test]
     fn full_access_scripts_may_commit() {
-        let edit = [0x20, 1, 0x80, 0x40];
-        for (flags, want) in [(0u32, code(err::NO_PRIVILEGE)), (1, DONE.to_vec())] {
+        for (flags, want) in [(0u64, code(err::NO_PRIVILEGE)), (1, DONE.to_vec())] {
             let t = with_scripts("sec-elevated");
             // Script 1, key F1: "Run with full access privileges".
             let key = vec![vec![17], vec![5], vec![1], vec![0xf1]];
@@ -2210,7 +2215,7 @@ mod tests {
             }
             let mut n = t.session("nocity");
             t.upload_record(&mut n, 1, &[(t.fx.name, "Ada"), (t.fx.city, "Paris")]);
-            assert_eq!(t.commit(&mut n, &edit), want, "{flags}");
+            assert_eq!(t.commit(&mut n, &edited(1, t.fx.city)), want, "{flags}");
         }
     }
 

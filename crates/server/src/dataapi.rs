@@ -176,7 +176,8 @@ pub(crate) fn short(t: &str) -> String {
     format!("{}…", t.chars().take(6).collect::<String>())
 }
 
-/// A request path for the log: session tokens and container URLs cut.
+/// A request path for the log: session tokens and container URLs cut, no
+/// query (it holds values and script parameters).
 pub fn loggable(target: &str) -> String {
     let path = target.split('?').next().unwrap_or_default();
     match path.rsplit_once('/') {
@@ -187,7 +188,7 @@ pub fn loggable(target: &str) -> String {
         {
             format!("{head}/{}", short(last))
         }
-        _ => target.to_string(),
+        _ => path.to_string(),
     }
 }
 
@@ -539,7 +540,11 @@ fn logout(cfg: &Config, db: &str, token: &str) -> Reply {
 
 /// The session of the request's token, its idle time reset. With `db`,
 /// the token must be for that file.
-fn session(cfg: &Config, req: &Req, db: Option<&str>) -> Result<(String, Session), Reply> {
+pub(crate) fn session(
+    cfg: &Config,
+    req: &Req,
+    db: Option<&str>,
+) -> Result<(String, Session), Reply> {
     let token = bearer(req).unwrap_or_default();
     let mut sessions = cfg
         .data_api
@@ -658,8 +663,22 @@ fn to_name(db: &Database, to: u32) -> String {
         .unwrap_or_default()
 }
 
+/// The layout for a request that changes records through it: refused when
+/// the account may only view them there (FileMaker Server's code is to
+/// verify).
+fn editable(db: &Database, name: &str) -> R<Shape> {
+    let sh = shape(db, name)?;
+    match db.layout_records(sh.id) {
+        fmp12::security::MODIFIABLE => Ok(sh),
+        _ => Err(NO_PRIVILEGE),
+    }
+}
+
+/// A layout the account has no access to is missing.
 fn shape(db: &Database, name: &str) -> R<Shape> {
-    let usable = |l: &&fmp12::layouts::Layout| l.table_occurrence != 0;
+    let usable = |l: &&fmp12::layouts::Layout| {
+        l.table_occurrence != 0 && db.layout_access(l.id) != fmp12::security::NO_ACCESS
+    };
     let l = db
         .layouts
         .iter()
@@ -1706,7 +1725,7 @@ fn layouts_list(db: &Database) -> Json {
                 Some(Entry::Folder(l.name.clone()))
             } else if l.flags & setup::FOLDER_END != 0 {
                 Some(Entry::End)
-            } else if l.is_layout() {
+            } else if l.is_layout() && db.layout_access(l.id) != fmp12::security::NO_ACCESS {
                 Some(Entry::Item(json!({
                     "name": l.name,
                     "table": to_name(db, (l.table_occurrence & 0xFFF) as u32),
@@ -1719,8 +1738,11 @@ fn layouts_list(db: &Database) -> Json {
     json!({ "layouts": nest(entries, "folderLayoutNames") })
 }
 
-fn scripts_list(file: &fmp12::File) -> R<Json> {
-    let list = fmp12::scripts::scripts(file).map_err(|_| UNSUPPORTED)?;
+fn scripts_list(db: &Database, file: &fmp12::File) -> R<Json> {
+    let mut list = fmp12::scripts::scripts(file).map_err(|_| UNSUPPORTED)?;
+    list.retain(|s| {
+        s.is_folder() || s.is_separator() || db.script_access(s.id) != fmp12::security::NO_ACCESS
+    });
     Ok(scripts_json(&list))
 }
 
@@ -2012,7 +2034,7 @@ fn call(cfg: &Config, req: &Req, token: &str, s: &Session, rest: &[&str], p: &Js
     let ok = |r: R<Json>| done(r.map(|j| (0, j)));
     match (req.method, rest) {
         ("GET", ["layouts"]) => ok(run(cfg, s, |db, _| Ok(layouts_list(db)))),
-        ("GET", ["scripts"]) => ok(run(cfg, s, |_, file| scripts_list(file))),
+        ("GET", ["scripts"]) => ok(run(cfg, s, |db, file| scripts_list(db, file))),
         ("GET", ["layouts", l] | ["layouts", l, "metadata"]) => {
             ok(run(cfg, s, |db, _| Ok(metadata(db, &shape(db, l)?))))
         }
@@ -2046,7 +2068,7 @@ fn call(cfg: &Config, req: &Req, token: &str, s: &Session, rest: &[&str], p: &Js
             Ok((code, sc.into(j)))
         })),
         ("POST", ["layouts", l, "records"]) => ok(run(cfg, s, |db, file| {
-            let sh = shape(db, l)?;
+            let sh = editable(db, l)?;
             let mut sc = Scripts::new(p);
             sc.run(db, file, "prerequest", &sh, &[])?;
             let r = db.new_record(sh.table);
@@ -2058,7 +2080,7 @@ fn call(cfg: &Config, req: &Req, token: &str, s: &Session, rest: &[&str], p: &Js
             Ok(sc.into(json!({"recordId": id.to_string(), "modId": m.to_string()})))
         })),
         ("PATCH", ["layouts", l, "records", id]) => ok(run(cfg, s, |db, file| {
-            let sh = shape(db, l)?;
+            let sh = editable(db, l)?;
             let mut sc = Scripts::new(p);
             let r = record_index(db, sh.table, id)?;
             sc.run(db, file, "prerequest", &sh, &[r])?;
@@ -2075,7 +2097,7 @@ fn call(cfg: &Config, req: &Req, token: &str, s: &Session, rest: &[&str], p: &Js
             Ok(sc.into(json!({"modId": m.to_string()})))
         })),
         ("POST", ["layouts", l, "records", id]) => ok(run(cfg, s, |db, file| {
-            let sh = shape(db, l)?;
+            let sh = editable(db, l)?;
             let mut sc = Scripts::new(p);
             let r = record_index(db, sh.table, id)?;
             sc.run(db, file, "prerequest", &sh, &[r])?;
@@ -2088,7 +2110,7 @@ fn call(cfg: &Config, req: &Req, token: &str, s: &Session, rest: &[&str], p: &Js
             Ok(sc.into(json!({"recordId": nid.to_string(), "modId": m.to_string()})))
         })),
         ("DELETE", ["layouts", l, "records", id]) => ok(run(cfg, s, |db, file| {
-            let sh = shape(db, l)?;
+            let sh = editable(db, l)?;
             let mut sc = Scripts::new(p);
             let r = record_index(db, sh.table, id)?;
             sc.run(db, file, "prerequest", &sh, &[r])?;
@@ -2121,7 +2143,7 @@ fn call(cfg: &Config, req: &Req, token: &str, s: &Session, rest: &[&str], p: &Js
                     .map(|st| crate::containers::hosting_dir(&st.path))
             });
             ok(run(cfg, s, |db, _| {
-                let sh = shape(db, l)?;
+                let sh = editable(db, l)?;
                 let r = record_index(db, sh.table, id)?;
                 let (to, f, _) = field_ref(db, sh.home, field)?;
                 let is_container = db
@@ -2349,6 +2371,11 @@ mod tests {
         assert_eq!(
             loggable("/fmi/data/vLatest/databases/T/sessions/abcdef0123456789"),
             "/fmi/data/vLatest/databases/T/sessions/abcdef…"
+        );
+        // Queries hold values and script parameters.
+        assert_eq!(
+            loggable("/fmi/odata/v4/T/Contacts?$filter=Name%20eq%20'Ada'"),
+            "/fmi/odata/v4/T/Contacts"
         );
         let a = random_token().unwrap_or_default();
         assert_eq!(a.len(), 64);

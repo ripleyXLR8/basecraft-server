@@ -40,6 +40,10 @@ const BAD_PARAMETER: u32 = 960;
 /// rather than run out of stack.
 const MAX_DEPTH: usize = 100;
 
+/// Words and signs of one `$filter` or `$search`: a chain (`a or b or …`)
+/// is computed one call deep per operator.
+const MAX_TOKENS: usize = 2_000;
+
 /// Pseudo field ids of the record id and its modification count.
 const ROWID: u32 = u32::MAX;
 const ROWMODID: u32 = u32::MAX - 1;
@@ -130,9 +134,9 @@ pub fn handle(cfg: &Config, req: &Req) -> Reply {
             let ns = dataapi::stem(db).to_string();
             match json_wanted {
                 true => dataapi::run(cfg, &s, |d, f| {
-                    Ok(ok_json(200, metadata_json(d, &script_ids(f), &ns)))
+                    Ok(ok_json(200, metadata_json(d, &script_ids(d, f), &ns)))
                 }),
-                false => dataapi::run(cfg, &s, |d, f| Ok(metadata(d, &script_ids(f), &ns))),
+                false => dataapi::run(cfg, &s, |d, f| Ok(metadata(d, &script_ids(d, f), &ns))),
             }
         }
         ("POST", ["$batch"]) => Ok(batch(cfg, req, path)),
@@ -194,6 +198,17 @@ fn auth(cfg: &Config, req: &Req, db: &str) -> R<Session> {
         last: Instant::now(),
         globals: Vec::new(),
     })
+}
+
+/// The answer to a request whose credentials do not open the file its path
+/// names; `None` when they do.
+pub(crate) fn refusal(cfg: &Config, req: &Req) -> Option<Reply> {
+    let path = req.target.split('?').next().unwrap_or_default();
+    let db = path.split('/').filter(|s| !s.is_empty()).nth(3);
+    match db.and_then(|d| dataapi::percent_decode(d, false)) {
+        Some(db) => auth(cfg, req, &db).err().map(error),
+        None => Some(error(BAD_PARAMETER)),
+    }
 }
 
 /// `GET /fmi/odata/v4`: the open files the credentials can log in to.
@@ -398,11 +413,12 @@ fn field_annotations(db: &Database, ns: &str, f: &engine::Field) -> Vec<(&'stati
 }
 
 /// The file's scripts as `(id, name)`, folders and separators left out.
-fn script_ids(file: &fmp12::File) -> Vec<(u32, String)> {
+fn script_ids(db: &Database, file: &fmp12::File) -> Vec<(u32, String)> {
     fmp12::scripts::scripts(file)
         .unwrap_or_default()
         .into_iter()
         .filter(|s| !s.is_folder() && !s.is_separator())
+        .filter(|s| db.script_access(s.id) != fmp12::security::NO_ACCESS)
         .map(|s| (s.id, s.name))
         .collect()
 }
@@ -805,6 +821,9 @@ fn tokens(s: &str) -> R<Vec<Tok>> {
                 out.push(Tok::Word(w));
             }
         }
+    }
+    if out.len() > MAX_TOKENS {
+        return Err(BAD_PARAMETER);
     }
     Ok(out)
 }
@@ -2960,6 +2979,18 @@ mod tests {
         assert_eq!(parse_filter(&nots, &names), Err(BAD_PARAMETER));
         let ok = format!("{}Age eq 36{}", "(".repeat(50), ")".repeat(50));
         assert!(check(&ok));
+        // So is a flat chain past MAX_TOKENS; the longest one accepted is
+        // read, computed and dropped on a connection's stack.
+        for (first, more) in [("Age eq 36", " or Age eq 1"), ("Age", " add 1")] {
+            let long = format!("{first}{}", more.repeat(200_000));
+            assert_eq!(parse_filter(&long, &names), Err(BAD_PARAMETER));
+        }
+        let long = format!("36 eq 36 add 0{}", " sub 0".repeat(MAX_TOKENS / 2 - 3));
+        assert!(check(&long));
+        let long = "a ".repeat(200_000);
+        assert_eq!(parse_search(&long, &[1]), Err(BAD_PARAMETER));
+        let e = parse_search(&"ada ".repeat(MAX_TOKENS), &[1]).unwrap_or(Expr::Lit(Lit::Null));
+        assert_eq!(eval(&e, &row), Lit::Bool(true));
     }
 
     /// A record: its values and, by navigation property, its related

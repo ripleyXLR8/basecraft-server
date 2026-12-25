@@ -159,13 +159,15 @@ impl Store {
     /// `UPLOAD_BINARY`: stores a container of field `field` of table
     /// `table` and returns its id in the table's store, and whether the
     /// store already held the same content (its use count then goes up).
-    /// `folder` is the open-storage folder the client computed.
+    /// `folder` is the open-storage folder the client computed, `conn` its
+    /// connection id: data sent over HTTPS is taken from its uploads only.
     pub fn upload_binary(
         &mut self,
         table: &[u8],
         field: u32,
         folder: &str,
         item: &[Entry],
+        conn: Option<u32>,
     ) -> Result<(u32, bool)> {
         let t = fmp12::path_int(table).ok_or("bad table key")?;
         let (mut streams, http) = streams(item);
@@ -176,7 +178,11 @@ impl Store {
             let rel = up
                 .folder
                 .strip_prefix("MainDB/")
-                .filter(|r| r.starts_with(crate::http::UPLOAD_DIR))
+                .filter(|r| {
+                    r.strip_prefix(crate::http::UPLOAD_DIR)
+                        .and_then(|r| r.strip_prefix('/')?.split('/').next()?.parse::<u64>().ok())
+                        .is_some_and(|key| Some((key >> 32) as u32) == conn)
+                })
                 .ok_or("upload outside the upload folder")?;
             let dir = self.path.parent().unwrap_or(Path::new("."));
             for tag in up.tags {
