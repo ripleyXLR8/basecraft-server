@@ -1275,6 +1275,16 @@ fn scripts_and_closing() {
         j["response"]["token"].as_str().unwrap_or_default()
     );
     let f = &host.files[0];
+    let run = |name: &str| {
+        let url = format!("{DB}/layouts/Contacts/script/{name}");
+        let (_, j) = h.json("GET", &url, &auth, None);
+        assert_eq!(code(&j), "0", "{j}");
+        let url = format!("{DB}/layouts/Contacts/records");
+        let (_, j) = h.json("GET", &url, &auth, None);
+        j["response"]["dataInfo"]["totalRecordCount"].as_u64()
+    };
+    // Loads the file for scripts: the next one starts at once.
+    assert_eq!(run("Echo"), Some(3));
     let (tx, rx) = std::sync::mpsc::channel();
     let a = auth.clone();
     std::thread::spawn(move || {
@@ -1286,19 +1296,13 @@ fn scripts_and_closing() {
         assert!(t.elapsed().as_secs() < 60, "the script starts");
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
+    // Into its loop: closed sooner, it would not have run at all.
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    assert!(f.db.try_lock().is_err(), "the script runs");
     assert_eq!(f.act(Action::Close), Some(FileState::Closed));
     let (_, j) = ok(rx.recv_timeout(std::time::Duration::from_secs(60)));
     assert_eq!(code(&j), "3", "{j}");
     assert_eq!(f.act(Action::Open), Some(FileState::Open));
-
-    let run = |name: &str| {
-        let url = format!("{DB}/layouts/Contacts/script/{name}");
-        let (_, j) = h.json("GET", &url, &auth, None);
-        assert_eq!(code(&j), "0", "{j}");
-        let url = format!("{DB}/layouts/Contacts/records");
-        let (_, j) = h.json("GET", &url, &auth, None);
-        j["response"]["dataInfo"]["totalRecordCount"].as_u64()
-    };
     assert_eq!(run("Echo"), Some(3));
     assert_eq!(run("Leave"), Some(4));
     let _ = std::fs::remove_dir_all(&dir);
