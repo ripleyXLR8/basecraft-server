@@ -839,7 +839,50 @@ fn with_lines(file: fmp12::File) -> fmp12::File {
     let mut rel = RelationshipSpec::equal(oto, oid, lto, lid);
     rel.right_options.create = true;
     ok(ed.add_relationship(&rel));
-    ok(fmp12::File::from_bytes(ok(ed.finish())))
+    let file = ok(fmp12::File::from_bytes(ok(ed.finish())));
+    show(
+        file,
+        &[
+            ("Lines", "Lines", "Sku"),
+            ("Contacts", "Contacts", "Locked"),
+        ],
+    )
+}
+
+/// `file` with fields (occurrence, table, name) added to the Contacts
+/// layout.
+fn show(file: fmp12::File, fields: &[(&str, &str, &str)]) -> fmp12::File {
+    let ed = ok(Editor::open(&file));
+    let mut ls = ok(fmp12::layouts::layouts(&file));
+    let l = ls
+        .iter_mut()
+        .find(|l| l.name == "Contacts")
+        .unwrap_or_else(|| panic!("no layout"));
+    let base = l.table_occurrence & !0xFFF;
+    for (occurrence, table, name) in fields {
+        let to = ed
+            .occurrence_id(occurrence)
+            .unwrap_or_else(|| panic!("no occurrence"));
+        let f = ed
+            .table_id(table)
+            .and_then(|t| ed.field_id(t, name))
+            .unwrap_or_else(|| panic!("no field"));
+        l.objects.push(fmp12::layouts::LayoutObject {
+            id: l.objects.iter().map(|o| o.id).max().unwrap_or(0) + 1,
+            kind: 1,
+            bounds: fmp12::layouts::Bounds {
+                top: 200.0,
+                left: 10.0,
+                bottom: 220.0,
+                right: 200.0,
+            },
+            field: Some((base | u64::from(to), u64::from(f), 1)),
+            ..Default::default()
+        });
+    }
+    ok(fmp12::File::from_bytes(ok(fmp12::save::save_layouts(
+        &file, &ls,
+    ))))
 }
 
 /// API-01 leftovers: related records created through two relationships
@@ -1336,7 +1379,7 @@ fn layout_and_script_access() {
     // The script it has no access to.
     let p = format!("{DB}/layouts/Contacts/script/Echo");
     let (_, j) = h.json("GET", &p, &auth, None);
-    assert_eq!(j["response"]["scriptError"], "9", "{j}");
+    assert_eq!(code(&j), "9", "{j}");
     assert!(j["response"].get("scriptResult").is_none(), "{j}");
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -1422,4 +1465,511 @@ fn scripts_and_closing() {
     assert_eq!(run("Echo"), Some(3));
     assert_eq!(run("Leave"), Some(4));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// [`with_lines`] plus Contacts::Shout (a calculation, on the layout),
+/// the container calculation Contacts::Copy, the global Contacts::gStatus,
+/// value list Towns, lists from fields on four fields, Contacts::Name in the
+/// portal, a second portal `Window` of the second order alone, script Hop
+/// (deletes the record, then leaves the layout), and account `lim` /
+/// test123 (`fmrest`, `fmodata`): no Orders, no City, only the contacts
+/// other than Grace, no Echo, no layout Lines.
+fn with_audit(file: fmp12::File) -> fmp12::File {
+    use fmp12::layouts::LayoutObject;
+    use fmp12::scripts::LayoutDest;
+    use fmp12::security::{Level, NO_ACCESS, SCRIPTS, TableAccess};
+    let file = with_lines(file);
+    let mut ed = ok(Editor::open(&file));
+    let contacts = ed
+        .table_id("Contacts")
+        .unwrap_or_else(|| panic!("no table"));
+    let orders = ed.table_id("Orders").unwrap_or_else(|| panic!("no Orders"));
+    ok(ed.add_field(
+        contacts,
+        &FieldSpec::calculated("Shout", DataType::Text, "Upper ( Name )"),
+    ));
+    ok(ed.add_field(
+        contacts,
+        &FieldSpec::calculated("Copy", DataType::Container, "Photo"),
+    ));
+    let mut global = FieldSpec::new("gStatus", DataType::Text);
+    global.storage.global = true;
+    ok(ed.add_field(contacts, &global));
+    ok(ed.add_value_list(
+        "Towns",
+        &fmp12::valuelists::Source::Custom("Wilmslow\rLondon\rArlington".into()),
+    ));
+    let cto = ed.occurrence_id("Contacts").unwrap_or_default();
+    let oto = ed.occurrence_id("Orders").unwrap_or_default();
+    let name = ed.field_id(contacts, "Name").unwrap_or_default();
+    let city = ed.field_id(contacts, "City").unwrap_or_default();
+    let item = ed.field_id(orders, "Item").unwrap_or_default();
+    // Lists from a field, each on a field of the layout.
+    let mut lists = Vec::new();
+    for (list, on, to, field, second) in [
+        ("Names", "Name", cto, name, None),
+        ("Cities", "City", cto, city, None),
+        ("Items", "Shout", oto, item, None),
+        ("NameCity", "Age", cto, name, Some((cto, city))),
+    ] {
+        let source = fmp12::valuelists::Source::Field {
+            to,
+            field,
+            second,
+            second_only: false,
+            sort_by_second: false,
+            related_from: None,
+            resort: None,
+        };
+        let on = ed.field_id(contacts, on).unwrap_or_default();
+        lists.push((u64::from(on), ok(ed.add_value_list(list, &source))));
+    }
+    let file = ok(fmp12::File::from_bytes(ok(ed.finish())));
+    let file = show(file, &[("Contacts", "Contacts", "Shout")]);
+
+    let mut ls = ok(fmp12::layouts::layouts(&file));
+    let id_of = |ls: &[fmp12::layouts::Layout], n: &str| {
+        ls.iter().find(|l| l.name == n).map_or(0, |l| l.id)
+    };
+    let (orders_layout, lines_layout) = (id_of(&ls, "Orders"), id_of(&ls, "Lines"));
+    let l = ls
+        .iter_mut()
+        .find(|l| l.name == "Contacts")
+        .unwrap_or_else(|| panic!("no layout"));
+    for o in l.objects.iter_mut().filter(|o| o.parent.is_none()) {
+        let list = lists.iter().find(|x| o.field.is_some_and(|f| f.1 == x.0));
+        o.value_list = list.map(|x| x.1).or(o.value_list);
+    }
+    let portal = l
+        .objects
+        .iter()
+        .find(|o| o.portal.is_some())
+        .cloned()
+        .unwrap_or_else(|| panic!("no portal"));
+    let id = l.objects.iter().map(|o| o.id).max().unwrap_or(0) + 1;
+    l.objects.push(LayoutObject {
+        id,
+        kind: 1,
+        parent: Some(portal.id),
+        bounds: portal.bounds.clone(),
+        field: Some((0x10_4000 | u64::from(cto), u64::from(name), 1)),
+        ..Default::default()
+    });
+    l.objects.push(LayoutObject {
+        id: id + 1,
+        name: "Window".into(),
+        portal: Some((0x10_4000 | u64::from(oto), 1, 2)),
+        ..portal.clone()
+    });
+    l.objects.push(LayoutObject {
+        id: id + 2,
+        kind: 1,
+        parent: Some(id + 1),
+        bounds: portal.bounds.clone(),
+        field: Some((0x10_4000 | u64::from(oto), u64::from(item), 1)),
+        ..Default::default()
+    });
+    let file = ok(fmp12::File::from_bytes(ok(fmp12::save::save_layouts(
+        &file, &ls,
+    ))));
+
+    let mut list = ok(fmp12::scripts::scripts(&file));
+    let echo = list.iter().find(|s| s.name == "Echo").map_or(0, |s| s.id);
+    let mut delete = Step::new(id::DELETE_RECORD);
+    delete.params = StepParams::Records {
+        dialog: false,
+        count: None,
+    };
+    let mut go = Step::new(id::GO_TO_LAYOUT);
+    go.params = StepParams::GoToLayout {
+        dest: LayoutDest::Layout(orders_layout),
+        animation: 0,
+    };
+    list.push(Script {
+        id: list.iter().map(|s| s.id).max().unwrap_or(0) + 1,
+        name: "Hop".into(),
+        options: 8,
+        steps: vec![delete, go],
+    });
+    let file = ok(fmp12::File::from_bytes(ok(
+        fmp12::scripts_save::save_scripts(&file, &list),
+    )));
+
+    let names = ok(fmp12::calc::FileNames::load(&file));
+    let sec = ok(Security::load(&file));
+    let admin = ok(sec.login("Admin", "test123"));
+    let mut new = sec.clone();
+    let mut set = sec
+        .sets
+        .iter()
+        .find(|s| !s.full_access() && s.records.is_some_and(|r| r.edit == Level::Yes))
+        .cloned()
+        .unwrap_or_else(|| panic!("no data entry set"));
+    set.name = "Limited".into();
+    let all = set.records.unwrap_or(security::RecordAccess::ALL);
+    let mut contacts_access = TableAccess {
+        access: security::RecordAccess {
+            view: Level::Limited,
+            fields: security::FIELDS_LIMITED,
+            ..all
+        },
+        ..Default::default()
+    };
+    for f in ok(fmp12::schema::tables(&file))
+        .iter()
+        .filter(|t| t.id == contacts)
+        .flat_map(|t| t.fields.keys())
+    {
+        let access = if *f == city {
+            NO_ACCESS
+        } else {
+            security::MODIFIABLE
+        };
+        contacts_access.fields.insert(*f, access);
+    }
+    contacts_access.limits[1] = Some(ok(security::limit("Name <> \"Grace\"", cto, &names)));
+    set.tables.insert(contacts, contacts_access);
+    set.tables.insert(
+        orders,
+        TableAccess {
+            access: security::RecordAccess::NONE,
+            ..Default::default()
+        },
+    );
+    set.set_item_access(SCRIPTS, Some(echo), NO_ACCESS);
+    set.set_item(security::LAYOUTS, Some(lines_layout), NO_ACCESS, NO_ACCESS);
+    let set = new.add_set(set);
+    new.add_account(Account::new("lim", "test123", set));
+    for x in new.extended.iter_mut() {
+        if x.keyword == "fmrest" || x.keyword == "fmodata" {
+            x.sets.insert(set);
+        }
+    }
+    ok(fmp12::File::from_bytes(ok(security::save(
+        &file, &admin, &new,
+    ))))
+}
+
+const BASIC_LIM: &str = "Basic bGltOnRlc3QxMjM="; // lim:test123
+const CONTACTS: &str = "/fmi/data/vLatest/databases/Test/layouts/Contacts";
+
+/// Serves [`with_audit`] and logs `basic` in.
+fn audited(tag: &str, basic: &str) -> (std::path::PathBuf, Http, String) {
+    let (dir, host) = fixture_with(tag, with_audit);
+    let (addr, _config) = serve(host, 1 << 20);
+    let h = Http { addr };
+    let (_, j) = h.json("POST", &format!("{DB}/sessions"), basic, Some(json!({})));
+    let token = j["response"]["token"].as_str();
+    let auth = format!("Bearer {}", token.unwrap_or_else(|| panic!("{j}")));
+    (dir, h, auth)
+}
+
+/// Text `field` of each record of a reply.
+fn column(j: &Json, field: &str) -> Vec<String> {
+    let data = j["response"]["data"].as_array().cloned();
+    data.unwrap_or_default()
+        .iter()
+        .map(|r| r["fieldData"][field].as_str().unwrap_or("?").to_string())
+        .collect()
+}
+
+/// An account reads only what its privilege set shows, through the Data
+/// API and OData alike.
+#[test]
+fn reads_follow_the_privileges() {
+    let (dir, h, auth) = audited("dataapi-reads", BASIC_LIM);
+    let get = |path: &str| h.json("GET", path, &auth, None);
+    let post = |path: &str, b: Json| h.json("POST", path, &auth, Some(b));
+
+    // Grace is not listed, City and the orders are not shown.
+    let (_, j) = get(&format!("{CONTACTS}/records"));
+    assert_eq!(column(&j, "Name"), ["Ada", "Alan"], "{j}");
+    assert_eq!(column(&j, "City"), ["", ""], "{j}");
+    assert_eq!(j["response"]["dataInfo"]["foundCount"], 2);
+    let rows = &j["response"]["data"][0]["portalData"]["OrderRows"];
+    assert_eq!(rows, &json!([]), "{j}");
+    let (_, j) = get(&format!("{CONTACTS}/records/2"));
+    assert_eq!(code(&j), "200", "{j}");
+    // Nor told by a find or a sort.
+    let find = format!("{CONTACTS}/_find");
+    let (_, j) = post(&find, json!({"query": [{"Name": "*"}]}));
+    assert_eq!(column(&j, "Name"), ["Ada", "Alan"], "{j}");
+    // A find that only a hidden record matches is one that matches nothing.
+    let none = post(&find, json!({"query": [{"Name": "Nobody"}]}));
+    assert_eq!(code(&none.1), "401", "{none:?}");
+    assert_eq!(post(&find, json!({"query": [{"Name": "Grace"}]})), none);
+    for field in ["City", "Orders::Item"] {
+        let (_, j) = post(&find, json!({"query": [{field: "*"}]}));
+        assert_eq!(code(&j), "202", "{field} {j}");
+    }
+    let (_, j) = post(
+        &find,
+        json!({"query": [{"Name": "*"}], "sort": [{"fieldName": "City"}]}),
+    );
+    assert_eq!(code(&j), "202", "{j}");
+    // Value lists: from the records and fields the account may see.
+    let lists = |auth: &str| {
+        let (_, j) = h.json("GET", CONTACTS, auth, None);
+        let of = |name: &str| -> Vec<String> {
+            let lists = j["response"]["valueLists"].as_array();
+            let list = lists.and_then(|a| a.iter().find(|l| l["name"] == name));
+            let list = list.unwrap_or_else(|| panic!("no {name}: {j}"));
+            let values = list["values"].as_array().cloned().unwrap_or_default();
+            let text = |v: &Json| v["displayValue"].as_str().unwrap_or("?").to_string();
+            values.iter().map(text).collect()
+        };
+        ["Names", "Cities", "Items", "NameCity"].map(of)
+    };
+    let [names, cities, items, both] = lists(&auth);
+    assert_eq!(names, ["Ada", "Alan"]);
+    assert_eq!([cities, items, both], [const { Vec::<String>::new() }; 3]);
+    let (_, j) = h.json(
+        "POST",
+        &format!("{DB}/sessions"),
+        BASIC_API,
+        Some(json!({})),
+    );
+    let full = format!("Bearer {}", j["response"]["token"].as_str().unwrap_or("?"));
+    let [names, cities, items, both] = lists(&full);
+    assert_eq!(names, ["Ada", "Alan", "Grace"]);
+    assert!(cities.len() == 3 && !items.is_empty() && both.len() == 3);
+    // Layouts and scripts without access are not listed, nor used.
+    let (_, j) = get(&format!("{DB}/layouts"));
+    let list = j["response"]["layouts"].to_string();
+    assert!(
+        list.contains("\"Contacts\"") && !list.contains("\"Lines\""),
+        "{j}"
+    );
+    let (_, j) = get(&format!("{DB}/layouts/Lines/records"));
+    assert_eq!(code(&j), "105", "{j}");
+    let (_, j) = get(&format!("{DB}/scripts"));
+    let list = j["response"]["scripts"].to_string();
+    assert!(list.contains("Hop") && !list.contains("Echo"), "{j}");
+    let (_, j) = get(&format!("{CONTACTS}/script/Echo"));
+    assert_eq!(code(&j), "9", "{j}");
+    let (_, j) = get(&format!("{CONTACTS}/records/1?script=Echo"));
+    assert_eq!(j["response"]["scriptError"], "9", "{j}");
+    assert_eq!(j["response"]["scriptResult"], Json::Null, "{j}");
+
+    // OData.
+    let od = |path: &str| {
+        let url = format!("/fmi/odata/v4/Test/{path}");
+        let head = [("Authorization", BASIC_LIM.to_string())];
+        let (status, _, out) = h.raw("GET", &url, &head, b"");
+        (status, String::from_utf8_lossy(&out).into_owned())
+    };
+    let (_, t) = od("Contacts");
+    assert!(t.contains("Ada") && t.contains("Alan"), "{t}");
+    assert!(!t.contains("Grace") && !t.contains("London"), "{t}");
+    assert_eq!(od("Contacts/$count").1, "2");
+    let (_, t) = od("Contacts?$filter=City%20eq%20'London'");
+    assert!(!t.contains("Ada"), "{t}");
+    assert_eq!(od("Contacts?$orderby=City").0, 403);
+    assert_eq!(od("Contacts(2)").0, 404);
+    let (_, t) = od("Orders");
+    assert!(!t.contains("Pen"), "{t}");
+    // A hidden record is not written through a filter; one the account
+    // makes and may not view does not come back, nor does its URL.
+    let write = |method: &str, path: &str, b: Json| {
+        let url = format!("/fmi/odata/v4/Test/{path}");
+        let head = [("Authorization", BASIC_LIM.to_string())];
+        let (status, hs, out) = h.raw(method, &url, &head, b.to_string().as_bytes());
+        (status, hs + &String::from_utf8_lossy(&out))
+    };
+    let by_id = "Contacts?$filter=ROWID%20eq%202";
+    assert_eq!(write("PATCH", by_id, json!({"Name": "Eve"})).0, 204);
+    assert_eq!(write("DELETE", by_id, json!({})).0, 204);
+    let (_, j) = h.json("GET", &format!("{CONTACTS}/records/2"), &full, None);
+    assert_eq!(column(&j, "Name"), ["Grace"], "{j}");
+    let (status, t) = write("POST", "Contacts", json!({"Name": "Grace"}));
+    assert_eq!(status, 204, "{t}");
+    let low = t.to_lowercase();
+    assert!(
+        !low.contains("location") && !low.contains("entityid"),
+        "{t}"
+    );
+    assert!(!low.contains("grace"), "{t}");
+    let (_, j) = h.json("GET", &format!("{CONTACTS}/records"), &full, None);
+    let made = column(&j, "Name").iter().filter(|n| *n == "Grace").count();
+    assert_eq!(made, 2, "{j}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Portals: a field of another occurrence, rows out of view, either name.
+#[test]
+fn portal_rows_as_the_layout_shows_them() {
+    let (dir, h, auth) = audited("dataapi-rows", BASIC_API);
+    let rec = format!("{CONTACTS}/records/1");
+    let rows = |query: &str| {
+        let (_, j) = h.json("GET", &format!("{rec}{query}"), &auth, None);
+        j["response"]["data"][0]["portalData"].clone()
+    };
+    let items = |j: &Json| -> Vec<String> {
+        let rows = j.as_array().cloned().unwrap_or_default();
+        rows.iter()
+            .map(|r| r["Orders::Item"].as_str().unwrap_or("?").to_string())
+            .collect()
+    };
+    let all = rows("");
+    assert_eq!(items(&all["OrderRows"]), ["Pen", "Ink"]);
+    assert_eq!(all["OrderRows"][0]["Contacts::Name"], "Ada", "{all}");
+    assert_eq!(items(&all["Window"]), ["Ink"], "{all}");
+    // By the related table's name (%5B%22…%22%5D is ["…"]).
+    let by_table = rows("?portal=%5B%22Orders%22%5D&_limit.Orders=1");
+    assert_eq!(items(&by_table["OrderRows"]), ["Pen"], "{by_table}");
+    // A field of another occurrence is not written into the row.
+    let id = all["OrderRows"][0]["recordId"].clone();
+    let (_, j) = h.json(
+        "PATCH",
+        &rec,
+        &auth,
+        Some(json!({"portalData": {"OrderRows": [{"recordId": id, "Contacts::Name": "X"}]}})),
+    );
+    assert_eq!(code(&j), "102", "{j}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// What a request may write, and when the record counts as modified.
+#[test]
+fn writes_are_checked() {
+    let (dir, h, auth) = audited("dataapi-writes", BASIC_API);
+    let rec = format!("{CONTACTS}/records/1");
+    let patch = |b: Json| h.json("PATCH", &rec, &auth, Some(b)).1;
+    let mod_id = || {
+        let (_, j) = h.json("GET", &rec, &auth, None);
+        j["response"]["data"][0]["modId"].clone()
+    };
+    let before = mod_id();
+    // A calculation, whatever the mode; a field not on the layout.
+    for mode in ["user", "script"] {
+        let j = patch(json!({"fieldData": {"Shout": "x"}, "options": {"prohibitmode": mode}}));
+        assert_eq!(code(&j), "201", "{j}");
+    }
+    let j = patch(json!({"fieldData": {"gStatus": "x"}}));
+    assert_eq!(code(&j), "102", "{j}");
+    // Portal rows alone leave the record as it was.
+    let j = patch(json!({"fieldData": {}, "portalData": {"OrderRows": [{"Item": "Nib"}]}}));
+    assert_eq!(code(&j), "0", "{j}");
+    assert_eq!(j["response"]["modId"], before);
+    assert_eq!(mod_id(), before);
+
+    // Numbers between -1 and 1, and longer than 64 bits.
+    let long: Json = ok(serde_json::from_str("12345678901234567890123"));
+    for (given, back) in [
+        (json!(0.5), "0.5"),
+        (json!("-.25"), "-0.25"),
+        (long, "12345678901234567890123"),
+    ] {
+        let j = patch(json!({"fieldData": {"Age": given}}));
+        assert_eq!(code(&j), "0", "{j}");
+        let (_, j) = h.json("GET", &rec, &auth, None);
+        let age = &j["response"]["data"][0]["fieldData"]["Age"];
+        assert_eq!(age.to_string(), back, "{j}");
+    }
+
+    // Containers: repetitions the field does not have, a stale modId.
+    let upload = |path: &str, body: &[u8]| {
+        let head = [
+            ("Authorization", auth.clone()),
+            ("Content-Type", "multipart/form-data; boundary=b".into()),
+        ];
+        let (_, _, out) = h.raw("POST", &format!("{rec}/containers/{path}"), &head, body);
+        ok(serde_json::from_slice::<Json>(&out))
+    };
+    let body: &[u8] =
+        b"--b\r\nContent-Disposition: form-data; name=\"upload\"; filename=\"a.txt\"\r\n\r\nhello\r\n--b--\r\n";
+    for rep in ["2", "300", "65536"] {
+        let j = upload(&format!("Photo/{rep}"), body);
+        assert_eq!(code(&j), "102", "{rep} {j}");
+    }
+    assert_eq!(code(&upload("Photo/1?modId=999", body)), "306");
+    assert_eq!(code(&upload("Photo/1", &body[..body.len() - 9])), "960");
+    let now = mod_id().as_str().unwrap_or_default().to_string();
+    let j = upload(&format!("Photo/1?modId={now}"), body);
+    assert_eq!(code(&j), "0", "{j}");
+    // The client goes away before the end of the body.
+    let after = mod_id();
+    let mut c = ok(TcpStream::connect(h.addr));
+    let head = format!(
+        "POST {rec}/containers/Photo/1 HTTP/1.1\r\nAuthorization: {auth}\r\nContent-Type: multipart/form-data; boundary=b\r\nContent-Length: {}\r\n\r\n",
+        body.len() + 100
+    );
+    ok(c.write_all(head.as_bytes()));
+    ok(c.write_all(body));
+    ok(c.shutdown(std::net::Shutdown::Write));
+    let mut reply = String::new();
+    let _ = c.read_to_string(&mut reply);
+    assert!(!reply.contains("200 OK"), "{reply}");
+    assert_eq!(mod_id(), after);
+
+    // OData: a calculation, in a JSON body or as a file; a repetition the
+    // field does not have.
+    let shout: &[u8] = br#"{"Shout": "x"}"#;
+    let second: &[u8] = br#"{"Name[2]": "x"}"#;
+    for (method, path, body, want) in [
+        ("PATCH", "", shout, (403, "201")),
+        ("PATCH", "", second, (400, "102")),
+        ("PUT", "/Copy", b"hello", (403, "201")),
+        ("PATCH", "/Copy/$value", b"hello", (403, "201")),
+    ] {
+        let url = format!("/fmi/odata/v4/Test/Contacts(1){path}");
+        let head = [("Authorization", BASIC_LIM.to_string())];
+        let (status, _, out) = h.raw(method, &url, &head, body);
+        let j: Json = ok(serde_json::from_slice(&out));
+        let code = j["error"]["code"].as_str().unwrap_or("?");
+        assert_eq!((status, code), want, "{method} {path} {j}");
+    }
+
+    // Globals: a repetition the field does not have.
+    for (name, want) in [("Contacts::gStatus(9)", "102"), ("Contacts::gStatus", "0")] {
+        let b = json!({"globalFields": {name: "x"}});
+        let (_, j) = h.json("PATCH", &format!("{DB}/globals"), &auth, Some(b));
+        assert_eq!(code(&j), want, "{name} {j}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Sorts by recordId and by a value list, a global criterion, a response
+/// layout of another table, and the script slots.
+#[test]
+fn sorts_criteria_and_script_slots() {
+    let (dir, h, auth) = audited("dataapi-sorts", BASIC_API);
+    let find = |b: Json| {
+        h.json("POST", &format!("{CONTACTS}/_find"), &auth, Some(b))
+            .1
+    };
+    let sorted = |sort: Json| find(json!({"query": [{"Name": "*"}], "sort": sort}));
+    let j = sorted(json!([{"fieldName": "recordId", "sortOrder": "descend"}]));
+    assert_eq!(column(&j, "Name"), ["Alan", "Grace", "Ada"], "{j}");
+    let j = sorted(json!([{"fieldName": "City", "sortOrder": "Towns"}]));
+    let towns = ["Wilmslow", "London", "Arlington"];
+    assert_eq!(column(&j, "City"), towns, "{j}");
+    let j = sorted(json!([{"fieldName": "City", "sortOrder": "descnd"}]));
+    assert_eq!(code(&j), "960", "{j}");
+    let j = find(json!({"query": [{"City": "London", "gStatus": "open"}]}));
+    assert_eq!(code(&j), "400", "{j}");
+    let j = find(json!({"query": [{"Name": "*"}], "layout.response": "Orders"}));
+    assert_eq!(code(&j), "105", "{j}");
+
+    // Every write runs script.presort too.
+    let path = format!("{CONTACTS}/records");
+    let slot = json!({"fieldData": {}, "script.presort": "Echo", "script.presort.param": "p"});
+    let (_, j) = h.json("POST", &path, &auth, Some(slot.clone()));
+    assert_eq!(j["response"]["scriptResult.presort"], "echo:p", "{j}");
+    let id = j["response"]["recordId"].as_str().unwrap_or_default();
+    let rec = format!("{path}/{id}");
+    for method in ["PATCH", "POST"] {
+        let (_, j) = h.json(method, &rec, &auth, Some(slot.clone()));
+        assert_eq!(j["response"]["scriptError.presort"], "0", "{method} {j}");
+    }
+    let del = format!("{rec}?script.presort=Echo");
+    let (_, j) = h.json("DELETE", &del, &auth, None);
+    assert_eq!(j["response"]["scriptError.presort"], "0", "{j}");
+
+    // A script that deletes the first record and ends on another layout:
+    // the others are still the ones listed.
+    let j = find(json!({"query": [{"Id": "<4"}], "script.presort": "Hop"}));
+    assert_eq!(j["response"]["scriptError.presort"], "0", "{j}");
+    assert_eq!(column(&j, "Name"), ["Grace", "Alan"], "{j}");
+    let _ = std::fs::remove_dir_all(dir);
 }

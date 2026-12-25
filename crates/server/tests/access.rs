@@ -205,3 +205,28 @@ fn data_api_lockout() {
     }
     assert_eq!(login("QWRtaW46dGVzdDEyMw=="), (401, "214".into()));
 }
+
+/// Listing the databases tries the credentials on every file: that locks
+/// no account of the files they are not meant for, and guessing through
+/// the list ends with the list's own lock.
+#[test]
+fn database_list_locks_no_file() {
+    let (_, web) = start(host("net04-list"), Access::default());
+    let call = |method: &str, path: &str, basic: &str| {
+        let path = format!("/fmi/data/vLatest/databases{path}");
+        get(web, method, &path, &format!("Basic {basic}")).1
+    };
+    // nofmapp:wrong, then its real password (test123).
+    for _ in 0..6 {
+        let j = call("GET", "", "bm9mbWFwcDp3cm9uZw==");
+        assert_eq!(j["response"]["databases"], serde_json::json!([]));
+    }
+    let j = call("POST", "/Test/sessions", "bm9mbWFwcDp0ZXN0MTIz");
+    assert_ne!(j["messages"][0]["code"], "214", "{j}");
+    // Admin:wrong; Admin's list is then closed for a while.
+    for _ in 0..5 {
+        call("GET", "", "QWRtaW46d3Jvbmc=");
+    }
+    let j = call("GET", "", "QWRtaW46dGVzdDEyMw==");
+    assert_eq!(j["response"]["databases"], serde_json::json!([]), "{j}");
+}

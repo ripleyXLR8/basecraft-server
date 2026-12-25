@@ -102,6 +102,7 @@ A FileMaker Pro client counts from its first successful LOGIN until its session 
 | `--lockout-minutes N` | How close together the failures must be, and how long the lock lasts. | 5 |
 
 - Counted per file and account name (names compare ignoring case), across port 5003 (LOGIN and the file list) and the Data API: an account guessed through one door is locked at the other. Only a wrong password (or an unknown name) counts; an inactive account or a missing privilege does not.
+- Listing the databases with credentials (Data API, OData) tries them on every file and counts nothing against the files; credentials no file takes count one failure for the list alone, which then answers empty for that account name until the window has passed.
 - After N failures in a row, each within the window of the one before, the account gets 214 ("Too many login attempts") until the window has passed since its last failure, even with the right password: its password is not checked while it is locked. A successful login clears the count. Other accounts, and the same account in other files, are not affected.
 - The file list: a file whose account is locked is left out; if that leaves none, the reply is 214. The Data API answers 401 with code 214.
 - The log says when an account is locked, never the password.
@@ -188,5 +189,5 @@ basecraft-server certificate import --certs DIR --cert issued.pem [--chain inter
 
 - FileMaker Server's own message to a client disconnected for idleness (§2.6).
 - Admin Console address restrictions (no Admin Console yet).
-- The other doors (`fmodata`, `fmxml`, `fmwebdirect`): not served.
+- The other doors (`fmxml`, `fmwebdirect`): not served.
 - Giving an encryption password from the server console: `open` there works only for a file whose password is in the key file (the Admin API takes one).

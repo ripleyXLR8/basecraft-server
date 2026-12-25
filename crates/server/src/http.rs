@@ -144,9 +144,12 @@ fn read_head(r: &mut impl BufRead, time: Duration) -> io::Result<Option<Request>
         }
         lines.push(l);
     }
-    let mut first = lines[0].split(' ');
-    let method = first.next().unwrap_or_default().to_string();
-    let path = first.next().unwrap_or_default().to_string();
+    // The target is all that is between the method and the version: cut at
+    // a raw space, an OData `$filter` would keep other records than meant.
+    let line = lines[0].as_str();
+    let line = line.rsplit_once(" HTTP/").map_or(line, |(l, _)| l);
+    let (method, path) = line.split_once(' ').unwrap_or((line, ""));
+    let (method, path) = (method.to_string(), path.to_string());
     let headers = lines[1..]
         .iter()
         // A line without a name is refused by `body_len`.
@@ -178,11 +181,13 @@ pub(crate) fn status_text(status: u16) -> &'static str {
         200 => "OK",
         201 => "Created",
         204 => "No Content",
+        304 => "Not Modified",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         409 => "Conflict",
+        412 => "Precondition Failed",
         411 => "Length Required",
         413 => "Payload Too Large",
         501 => "Not Implemented",

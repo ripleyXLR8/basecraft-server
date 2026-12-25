@@ -820,6 +820,14 @@ impl Engine {
     pub fn script_named(&self, name: &str) -> Option<u32> {
         self.run.script_named(name)
     }
+
+    /// Script `id` exists and is not a folder.
+    pub fn has_script(&self, id: u32) -> bool {
+        self.run
+            .scripts
+            .iter()
+            .any(|s| s.id == id && !s.is_folder())
+    }
 }
 
 /// The file's scripts for the host: steps FileMaker Server does not run

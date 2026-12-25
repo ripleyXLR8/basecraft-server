@@ -1411,6 +1411,9 @@ fn key_forgotten_during_a_script() {
     common::encrypt(&path, "Ear pass 1");
     let host = Arc::new(ok(Host::open_dir(&dir, basecraft_server::random_u64)));
     ok(host.files[0].unlock("Ear pass 1"));
+    // No script starts on a closed file.
+    let open = host.files[0].act(basecraft_server::hosting::Action::Open);
+    assert!(open.is_some());
     let (started, wait) = std::sync::mpsc::channel();
     let (done, ended) = std::sync::mpsc::channel();
     let (h, d) = (host.clone(), done.clone());

@@ -356,6 +356,27 @@ fn file_closed_and_replaced_during_a_run() {
     assert_eq!(t.values(t.fx.id).len(), 4);
 }
 
+/// A run that ends while the file is paused saves nothing, and gives its
+/// serial number back.
+#[test]
+fn file_paused_during_a_run() {
+    let t = start("ss-paused", false);
+    let f = &t.host.files[0];
+    let path = t.dir.join("Test.fmp12");
+    let before = ok(std::fs::read(&path));
+    let (_, saved) = ok(scripts::transact(f, 1, "Admin", "test123", |db, _| {
+        assert!(db.new_record(t.fx.table).is_some());
+        assert_eq!(f.act(Action::Pause), Some(FileState::Paused));
+        Ok(())
+    }));
+    assert_eq!((saved.error, saved.changes.len()), (3, 0));
+    assert!(ok(std::fs::read(&path)) == before, "the file was changed");
+    assert_eq!(f.act(Action::Resume), Some(FileState::Open));
+    assert_eq!(t.run(ADD, "").error, 0);
+    let ids = t.values(t.fx.id);
+    assert_eq!((ids.len(), ids.last().map(String::as_str)), (4, Some("4")));
+}
+
 /// An endless script holds up neither the other schedules nor, once the
 /// file is closed, the file.
 #[test]
