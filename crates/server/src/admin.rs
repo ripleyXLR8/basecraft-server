@@ -16,6 +16,7 @@ use serde_json::{Map, Value as Json, json};
 
 use crate::dataapi::{self, Reply, Req};
 use crate::hosting::{Action, FileState, Hosted};
+use crate::logs::{INFO, WARNING, event};
 use crate::schedule::LocalTime;
 use crate::{Config, lock};
 
@@ -402,9 +403,19 @@ fn conflict(msg: &str) -> Reply {
     reply_text(409, UNAVAILABLE, msg, json!({}))
 }
 
-/// Answers a request under `/fmi/admin/`. `local`: the peer is on this
-/// machine, the one case where a login may travel without TLS.
-pub fn handle(cfg: &Config, req: &Req, local: bool) -> Reply {
+/// An administrator event of `Event.log`; 0: FileMaker Server's number
+/// is not known.
+fn log(message: &str) {
+    event(INFO, 0, message);
+}
+
+fn warn(message: &str) {
+    event(WARNING, 0, message);
+}
+
+/// Answers a request under `/fmi/admin/` from `peer`. On this machine,
+/// the one case, a login may travel without TLS.
+pub fn handle(cfg: &Config, req: &Req, peer: Option<std::net::IpAddr>) -> Reply {
     let (path, query) = req.target.split_once('?').unwrap_or((req.target, ""));
     let seg: Option<Vec<String>> = path
         .split('/')
@@ -418,11 +429,11 @@ pub fn handle(cfg: &Config, req: &Req, local: bool) -> Reply {
     let ["fmi", "admin", "api", "v2", rest @ ..] = seg.as_slice() else {
         return reply(404, UNAVAILABLE, json!({}));
     };
-    if !req.tls && !local {
+    if !req.tls && !peer.is_some_and(|p| p.is_loopback()) {
         return reply_text(403, UNAVAILABLE, "The Admin API needs HTTPS", json!({}));
     }
     match (req.method, rest) {
-        ("POST", ["user", "auth"]) => return login(cfg, req),
+        ("POST", ["user", "auth"]) => return login(cfg, req, peer),
         ("DELETE", ["user", "auth", token]) => return logout(cfg, token),
         _ => {}
     }
@@ -441,16 +452,20 @@ pub fn handle(cfg: &Config, req: &Req, local: bool) -> Reply {
     if let Some(r) = &role
         && !allowed(cfg, r, req.method, rest)
     {
-        eprintln!(
-            "admin api: role {:?} refused {} {}",
-            r.name, req.method, path
-        );
+        warn(&format!(
+            "Administrator role {:?} refused: {} {path:?}.",
+            r.name, req.method
+        ));
         return reply(403, NO_PRIVILEGE, json!({}));
     }
     let role = role.as_ref();
+    let by = role.map_or_else(
+        || "the root administrator".to_string(),
+        |r| format!("administrator role {:?}", r.name),
+    );
     // Multipart, not JSON.
     if let ("POST", ["databases", "upload"]) = (req.method, rest) {
-        return upload(cfg, req);
+        return upload(cfg, req, &by);
     }
     let empty = req.body.iter().all(u8::is_ascii_whitespace);
     let body = if req.method == "GET" || (req.method == "DELETE" && empty) {
@@ -507,8 +522,9 @@ pub fn handle(cfg: &Config, req: &Req, local: bool) -> Reply {
         ("GET", ["databases"]) => databases(cfg, role),
         ("PATCH", ["databases"]) => {
             let mut out = Vec::new();
-            for f in cfg.host.files.iter().filter(|f| visible(cfg, role, f)) {
-                match act(cfg, f, &body) {
+            let until = deadline(&body);
+            for f in cfg.host.files.iter().filter(|f| visible(role, f)) {
+                match act(cfg, f, &body, until) {
                     Ok(()) | Err((409, _)) => out.push(short_db(f)),
                     // An encrypted file without its password stays closed.
                     Err(_) if f.ear.is_some() => out.push(short_db(f)),
@@ -518,7 +534,7 @@ pub fn handle(cfg: &Config, req: &Req, local: bool) -> Reply {
             ok(json!({"databases": out}))
         }
         ("PATCH", ["databases", id]) => match file(cfg, role, id) {
-            Some(f) => match act(cfg, f, &body) {
+            Some(f) => match act(cfg, f, &body, deadline(&body)) {
                 Ok(()) => ok(json!({"database": short_db(f)})),
                 Err((409, m)) => conflict(m),
                 Err((_, m)) => bad(m),
@@ -526,31 +542,31 @@ pub fn handle(cfg: &Config, req: &Req, local: bool) -> Reply {
             None => reply(404, NO_FILE, json!({})),
         },
         ("GET", ["databases", id]) => match file(cfg, role, id) {
-            Some(f) => download(f),
+            Some(f) => download(f, &by),
             None => reply(404, NO_FILE, json!({})),
         },
         ("DELETE", ["databases", id]) => match file(cfg, role, id) {
-            Some(f) => remove(cfg, f),
+            Some(f) => remove(f, &by),
             None => reply(404, NO_FILE, json!({})),
         },
-        ("GET", ["clients"]) => clients(cfg),
+        ("GET", ["clients"]) => clients(cfg, role),
         ("DELETE", ["clients", id]) => {
-            let grace = body["graceTime"]
-                .as_str()
-                .and_then(|g| g.parse::<u64>().ok())
-                .unwrap_or(0);
+            let grace = grace(&body);
             let msg = body["messageText"].as_str().unwrap_or_default();
             match id.parse::<u32>() {
-                Ok(c) if cfg.disconnect(c, Duration::from_secs(grace)) => {
+                Ok(c) if known(cfg, role, c) && cfg.disconnect(c, grace) => {
                     // ponytail: the text is not shown in FileMaker Pro: how
                     // FileMaker Server sends it was not captured.
-                    eprintln!("admin api: client {c} disconnected in {grace} s, message {msg:?}");
+                    log(&format!(
+                        "Client {c} disconnected by {by} in {} s, message {msg:?}.",
+                        grace.as_secs()
+                    ));
                     ok(json!({"client": {"id": id}}))
                 }
                 _ => reply(404, UNAVAILABLE, json!({})),
             }
         }
-        ("POST", ["clients", id, "message"]) => message_client(cfg, id, &body),
+        ("POST", ["clients", id, "message"]) => message_client(cfg, role, id, &body),
         ("GET", ["server", "adminrole"]) => roles_reply(cfg),
         ("POST", ["server", "adminrole"]) => edit_role(cfg, None, &body),
         ("PATCH", ["server", "adminrole"]) => match body["id"].as_u64() {
@@ -665,8 +681,8 @@ fn backup(cfg: &Config, b: &Json) -> Reply {
     let to = b["folder"]
         .as_str()
         .filter(|f| !f.trim().is_empty())
-        .map(Path::new);
-    if to.is_some_and(|t| !t.is_absolute()) {
+        .map(crate::schedule::disk_path);
+    if to.as_ref().is_some_and(|t| !t.is_absolute()) {
         return bad("folder must be an absolute path");
     }
     let opts = crate::backup::Options {
@@ -674,7 +690,7 @@ fn backup(cfg: &Config, b: &Json) -> Reply {
         verify: b["verify"].as_bool().unwrap_or(false),
         clone: b["clone"].as_bool().unwrap_or(false),
     };
-    match s.backup_now(&only, opts, to) {
+    match s.backup_now(&only, opts, to.as_deref()) {
         Ok(r) => ok(json!({
             "folder": r.dir.display().to_string(),
             "databases": r.files,
@@ -684,22 +700,30 @@ fn backup(cfg: &Config, b: &Json) -> Reply {
     }
 }
 
-fn login(cfg: &Config, req: &Req) -> Reply {
+fn login(cfg: &Config, req: &Req, peer: Option<std::net::IpAddr>) -> Reply {
     let Some((user, password)) = dataapi::basic(req) else {
         return reply(401, BAD_LOGIN, json!({}));
     };
+    // As logged: quoted (no control character), cut, never the password.
+    let who = format!(
+        "{:?} from [{}]",
+        user.chars().take(100).collect::<String>(),
+        peer.map(|p| p.to_string()).unwrap_or_default()
+    );
     // Repeated failures lock the name out (SEC-05); a locked name's
     // password is not checked.
     let lk = crate::lockout::Lockout::key("admin api", &user);
     if cfg.admin_api.lockout.locked(&lk) {
-        eprintln!("admin api: login refused: {user:?} locked out");
+        warn(&format!("Administrator login refused: {who}, locked out."));
         return reply(401, crate::lockout::LOCKED.into(), json!({}));
     }
-    let Some(who) = cfg.admin.as_ref().and_then(|a| a.check(&user, &password)) else {
+    let Some(admin) = cfg.admin.as_ref().and_then(|a| a.check(&user, &password)) else {
         if cfg.admin_api.lockout.failed(&lk) {
-            eprintln!("admin api: {user:?} locked out after repeated failures");
+            warn(&format!(
+                "Administrator {who}: locked out after repeated failures."
+            ));
         }
-        eprintln!("admin api: login refused");
+        warn(&format!("Administrator login refused: {who}."));
         return reply(401, BAD_LOGIN, json!({}));
     };
     cfg.admin_api.lockout.succeeded(&lk);
@@ -709,9 +733,9 @@ fn login(cfg: &Config, req: &Req) -> Reply {
     if let Ok(mut s) = cfg.admin_api.sessions.lock() {
         let idle = cfg.admin_api.idle;
         s.retain(|_, t| t.0.elapsed() < idle);
-        s.insert(token.clone(), (Instant::now(), who));
+        s.insert(token.clone(), (Instant::now(), admin));
     }
-    eprintln!("admin api: token {} for {user}", dataapi::short(&token));
+    log(&format!("Administrator login: {who}."));
     ok(json!({"token": token}))
 }
 
@@ -764,7 +788,35 @@ fn server_status(cfg: &Config) -> &'static str {
     }
 }
 
-/// STOPPED closes every file (their clients are disconnected); RUNNING
+/// `graceTime`, in seconds, as a number or text; none by default.
+fn grace(b: &Json) -> Duration {
+    let g = &b["graceTime"];
+    let s = g.as_u64().or_else(|| g.as_str()?.trim().parse().ok());
+    // A day at most: an Instant is computed from it.
+    Duration::from_secs(s.unwrap_or(0).min(86_400))
+}
+
+/// When the clients of a file being closed are disconnected at the latest.
+fn deadline(b: &Json) -> Instant {
+    Instant::now() + grace(b)
+}
+
+/// Waits until no client has one of `files` open, at most until `until`.
+fn drain(cfg: &Config, files: &[&Hosted], until: Instant) {
+    while files
+        .iter()
+        .any(|f| f.state() != FileState::Closed && clients_of(cfg, f.id) > 0)
+    {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        std::thread::sleep(left.min(Duration::from_millis(100)));
+    }
+}
+
+/// STOPPED closes every file (their clients are disconnected, after
+/// `graceTime` if they stay that long); RUNNING
 /// opens every file that was not removed.
 fn set_server_status(cfg: &Config, body: &Json) -> Reply {
     let stop = match body["status"].as_str() {
@@ -773,6 +825,11 @@ fn set_server_status(cfg: &Config, body: &Json) -> Reply {
         _ => return bad("status must be RUNNING or STOPPED"),
     };
     if stop {
+        if let Some(m) = body["messageText"].as_str() {
+            log(&format!("Stopping the Database Server, message {m:?}."));
+        }
+        let files: Vec<&Hosted> = cfg.host.files.iter().collect();
+        drain(cfg, &files, deadline(body));
         stop_server(cfg);
     } else {
         cfg.admin_api.stopped.store(false, Ordering::Relaxed);
@@ -782,7 +839,7 @@ fn set_server_status(cfg: &Config, body: &Json) -> Reply {
                 let _ = open(cfg, f, None, None);
             }
         }
-        crate::logs::event(crate::logs::INFO, 486, "Database Server started.");
+        event(INFO, 486, "Database Server started.");
     }
     eprintln!("admin api: server {}", server_status(cfg));
     ok(json!({"status": server_status(cfg)}))
@@ -796,7 +853,6 @@ fn removed(f: &Hosted) -> bool {
 /// closed (140, then its close events) and its clients disconnected,
 /// 490. The process goes on (the Admin API and the console stay).
 pub fn stop_server(cfg: &Config) {
-    use crate::logs::{INFO, event};
     cfg.admin_api.stopped.store(true, Ordering::Relaxed);
     event(INFO, 488, "Stopping Database Server...");
     for f in cfg.host.files.iter().filter(|f| !removed(f)) {
@@ -809,14 +865,36 @@ pub fn stop_server(cfg: &Config) {
 }
 
 fn file<'a>(cfg: &'a Config, role: Option<&Role>, id: &str) -> Option<&'a Hosted> {
-    let f = cfg.host.by_id(id.parse().ok()?)?;
-    visible(cfg, role, f).then_some(f)
+    shown(cfg, role, id.parse().ok()?)
 }
 
 /// Not removed, and inside the role's home folder (SEC-05).
-fn visible(cfg: &Config, role: Option<&Role>, f: &Hosted) -> bool {
-    !removed(f)
-        && role.is_none_or(|r| r.home.is_empty() || folder(&cfg.host.dir).starts_with(&r.home))
+fn visible(role: Option<&Role>, f: &Hosted) -> bool {
+    !removed(f) && role.is_none_or(|r| in_home(r, &f.dir))
+}
+
+/// Database folder `dir` is the role's home folder or inside it.
+fn in_home(r: &Role, dir: &Path) -> bool {
+    r.home.is_empty() || folder(dir).starts_with(&format!("{}/", r.home.trim_end_matches('/')))
+}
+
+/// File `id`, if the role sees it.
+fn shown<'a>(cfg: &'a Config, role: Option<&Role>, id: u32) -> Option<&'a Hosted> {
+    cfg.host.by_id(id).filter(|f| visible(role, f))
+}
+
+/// Whether the role sees a client with `files` open: one with a home
+/// folder only sees the clients of its files.
+fn sees<T>(cfg: &Config, role: Option<&Role>, files: &[(u32, T)]) -> bool {
+    role.is_none_or(|r| r.home.is_empty())
+        || files.iter().any(|(f, _)| shown(cfg, role, *f).is_some())
+}
+
+/// Client `id` is connected, and the role sees it.
+fn known(cfg: &Config, role: Option<&Role>, id: u32) -> bool {
+    cfg.sessions()
+        .iter()
+        .any(|(c, s)| *c == id && sees(cfg, role, &lock(s).files()))
 }
 
 /// What a role may call (SEC-05): reads, except the role list; database
@@ -831,9 +909,7 @@ fn allowed(cfg: &Config, r: &Role, method: &str, rest: &[&str]) -> bool {
         (_, ["server", "certificate", ..]) => false,
         // Uploads land in the database folder: only a role whose home
         // folder holds it.
-        ("POST", ["databases", "upload"]) => {
-            r.has(Database) && (r.home.is_empty() || folder(&cfg.host.dir).starts_with(&r.home))
-        }
+        ("POST", ["databases", "upload"]) => r.has(Database) && in_home(r, &cfg.host.dir),
         // A download hands over the whole file.
         ("GET", ["databases", _]) => r.has(Database),
         ("GET", _) => true,
@@ -954,10 +1030,11 @@ fn edit_role(cfg: &Config, id: Option<u64>, b: &Json) -> Reply {
     });
     match r {
         Ok(()) => {
-            eprintln!(
-                "admin api: administrator role {}",
+            log(&format!(
+                "Administrator role {} {}.",
+                id.map_or_else(|| b["name"].to_string(), |id| id.to_string()),
                 if id.is_some() { "changed" } else { "created" }
-            );
+            ));
             roles_reply(cfg)
         }
         Err(e) => bad(&e),
@@ -983,7 +1060,11 @@ fn delete_roles(cfg: &Config, b: &Json) -> Reply {
     });
     match r {
         Ok(()) => {
-            eprintln!("admin api: administrator role(s) deleted");
+            log(&format!(
+                "Administrator roles deleted: names {}, ids {}.",
+                json!(names),
+                json!(ids)
+            ));
             roles_reply(cfg)
         }
         Err(e) => reply_text(404, UNAVAILABLE, &e, json!({})),
@@ -1018,7 +1099,7 @@ fn root_admin(cfg: &Config, b: &Json) -> Reply {
     });
     match r {
         Ok(()) => {
-            eprintln!("admin api: root administrator changed to {user:?}");
+            log(&format!("Root administrator changed to {user:?}."));
             ok(json!({"newUsername": user}))
         }
         Err(e) => bad(&e),
@@ -1056,12 +1137,7 @@ fn folder(dir: &Path) -> String {
 }
 
 fn databases(cfg: &Config, role: Option<&Role>) -> Reply {
-    let files: Vec<&Hosted> = cfg
-        .host
-        .files
-        .iter()
-        .filter(|f| visible(cfg, role, f))
-        .collect();
+    let files: Vec<&Hosted> = cfg.host.files.iter().filter(|f| visible(role, f)).collect();
     let list: Vec<Json> = files
         .iter()
         .map(|f| {
@@ -1129,7 +1205,10 @@ fn open(
         let pw = key.map(str::to_string).or_else(|| saved_key(cfg, f));
         match pw {
             Some(pw) => f.unlock(&pw).map_err(|_| {
-                eprintln!("admin api: {:?}: wrong encryption password", f.name);
+                warn(&format!(
+                    "Database {:?}: wrong encryption password.",
+                    f.name
+                ));
                 (400, "The encryption password is wrong")
             })?,
             None if f.needs_key() => {
@@ -1146,11 +1225,11 @@ fn open(
                 eprintln!("admin api: key file: {e}");
                 (500, "The key file could not be written")
             })?;
-            eprintln!(
-                "admin api: {:?}: encryption password {}",
+            log(&format!(
+                "Database {:?}: encryption password {}.",
                 f.name,
                 if k { "saved" } else { "cleared" }
-            );
+            ));
         } else if save == Some(true) {
             return Err((400, "No key file: start with --ear-keys FILE"));
         }
@@ -1160,7 +1239,8 @@ fn open(
 
 /// `PATCH /databases[/{id}]`: `status` OPENED, PAUSED, RESUMED, CLOSED or
 /// FLUSHED. Err((409, …)) when the file's state does not allow it.
-fn act(cfg: &Config, f: &Hosted, body: &Json) -> Result<(), (u16, &'static str)> {
+/// `until`: how long CLOSED leaves its clients to close it themselves.
+fn act(cfg: &Config, f: &Hosted, body: &Json, until: Instant) -> Result<(), (u16, &'static str)> {
     let wrong = (409, "Not possible in the database's current state");
     let done = match body["status"].as_str() {
         Some("OPENED") if cfg.admin_api.stopped.load(Ordering::Relaxed) => return Err(wrong),
@@ -1171,8 +1251,9 @@ fn act(cfg: &Config, f: &Hosted, body: &Json) -> Result<(), (u16, &'static str)>
         Some("RESUMED") => f.act(Action::Resume).is_some(),
         Some("CLOSED") => {
             if let Some(m) = body["messageText"].as_str() {
-                eprintln!("admin api: closing {:?}, message {m:?}", f.name);
+                log(&format!("Closing database {:?}, message {m:?}.", f.name));
             }
+            drain(cfg, &[f], until);
             close(cfg, f)
         }
         // Every commit is already on disk.
@@ -1185,7 +1266,7 @@ fn act(cfg: &Config, f: &Hosted, body: &Json) -> Result<(), (u16, &'static str)>
 
 /// Removes a closed file from hosting: it moves to `Removed_by_admin/`
 /// inside the database folder; nothing is deleted.
-fn remove(_cfg: &Config, f: &Hosted) -> Reply {
+fn remove(f: &Hosted, by: &str) -> Reply {
     if f.state() != FileState::Closed {
         return conflict("Close the database first");
     }
@@ -1213,7 +1294,11 @@ fn remove(_cfg: &Config, f: &Hosted) -> Reply {
     match moved {
         Ok(to) => {
             f.removed.store(true, Ordering::Relaxed);
-            eprintln!("admin api: {:?} removed to {}", f.name, to.display());
+            log(&format!(
+                "Database {:?} removed by {by} to {}.",
+                f.name,
+                to.display()
+            ));
             ok(
                 json!({"database": {"filename": f.name, "id": f.id.to_string(), "status": "REMOVED"}}),
             )
@@ -1242,15 +1327,19 @@ fn stamp(t: SystemTime) -> String {
     )
 }
 
-fn clients(cfg: &Config) -> Reply {
+fn clients(cfg: &Config, role: Option<&Role>) -> Reply {
     let list: Vec<Json> = cfg
         .sessions()
         .iter()
-        .map(|(id, s)| {
+        .filter_map(|(id, s)| {
             let s = lock(s);
-            let files: Vec<Json> = s
-                .files()
+            let open = s.files();
+            if !sees(cfg, role, &open) {
+                return None;
+            }
+            let files: Vec<Json> = open
                 .into_iter()
+                .filter(|(fid, _)| role.is_none() || shown(cfg, role, *fid).is_some())
                 .map(|(fid, who)| {
                     let (account, set) = who.unwrap_or_default();
                     json!({
@@ -1263,7 +1352,7 @@ fn clients(cfg: &Config) -> Reply {
                 })
                 .collect();
             let up = s.since.elapsed().map_or(0, |d| d.as_secs());
-            json!({
+            Some(json!({
                 "id": id.to_string(),
                 "userName": s.user,
                 "computerName": s.machine,
@@ -1280,7 +1369,7 @@ fn clients(cfg: &Config) -> Reply {
                 "concurrent": false,
                 "teamLicensed": false,
                 "guestFiles": files,
-            })
+            }))
         })
         .collect();
     ok(json!({
@@ -1297,19 +1386,18 @@ fn clients(cfg: &Config) -> Reply {
 
 /// `POST /clients/{id}/message`: logged. How FileMaker Server shows a
 /// message in FileMaker Pro was not captured, so it is not sent.
-fn message_client(cfg: &Config, id: &str, b: &Json) -> Reply {
+fn message_client(cfg: &Config, role: Option<&Role>, id: &str, b: &Json) -> Reply {
     let text = b["messageText"].as_str().unwrap_or_default();
     if text.trim().is_empty() || text.chars().count() > 200 {
         return bad("messageText needs 1 to 200 characters");
     }
-    let known = id
-        .parse::<u32>()
-        .is_ok_and(|c| cfg.sessions().iter().any(|(x, _)| *x == c));
-    if !known {
+    if !id.parse().is_ok_and(|c| known(cfg, role, c)) {
         return reply(404, UNAVAILABLE, json!({}));
     }
     // ponytail: logged only; deliver once the back-channel message is captured.
-    eprintln!("admin api: message for client {id}: {text:?} (not shown in FileMaker Pro)");
+    log(&format!(
+        "Message for client {id}: {text:?} (not shown in FileMaker Pro)."
+    ));
     ok(json!({"client": {"id": id}}))
 }
 
@@ -1369,15 +1457,17 @@ fn zip_one(name: &str, data: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// `GET /databases/{id}`: the file as of its last commit, read under its
-/// store lock, in a zip (as the public reference gives it).
-fn download(f: &Hosted) -> Reply {
-    let zip = f
-        .lock_store()
-        .ok()
-        .and_then(|st| zip_one(&f.name, st.file.bytes()));
+/// store lock, in a zip (as the public reference gives it). An encrypted
+/// file goes out as it is on disk, encrypted (SEC-04): the store holds it
+/// decrypted, or a stand-in while its password is not given.
+fn download(f: &Hosted, by: &str) -> Reply {
+    let zip = f.lock_store().ok().and_then(|st| match &f.ear {
+        Some(_) => zip_one(&f.name, &std::fs::read(&st.path).ok()?),
+        None => zip_one(&f.name, st.file.bytes()),
+    });
     match zip {
         Some(body) => {
-            eprintln!("admin api: {:?} downloaded", f.name);
+            log(&format!("Database {:?} downloaded by {by}.", f.name));
             Reply {
                 status: 200,
                 content_type: "application/zip",
@@ -1400,7 +1490,7 @@ fn download(f: &Hosted) -> Reply {
 /// written into the database folder under its own name, never over an
 /// existing file. The running server hosts it at once, closed, or open
 /// with `openOnServer` true.
-fn upload(cfg: &Config, req: &Req) -> Reply {
+fn upload(cfg: &Config, req: &Req, by: &str) -> Reply {
     let ct = req.header("Content-Type").unwrap_or_default();
     let Some((name, data)) = dataapi::form_part(ct, req.body, "uploadFile") else {
         return bad("uploadFile is missing");
@@ -1451,7 +1541,10 @@ fn upload(cfg: &Config, req: &Req) -> Reply {
     });
     match written {
         Ok(()) => {
-            eprintln!("admin api: {name:?} uploaded ({} octets)", data.len());
+            log(&format!(
+                "Database {name:?} uploaded by {by} ({} octets).",
+                data.len()
+            ));
             // Hosted like a file dropped into the folder: listed closed.
             cfg.host.rescan();
             let Some(f) = cfg.host.by_name(&name) else {
@@ -1553,13 +1646,33 @@ fn api_schedule(cfg: &Config, s: &Json) -> Json {
     let id = s["id"]
         .as_u64()
         .map_or_else(|| s["id"].to_string(), |n| n.to_string());
+    let name = s["name"].as_str().unwrap_or_default();
+    let sched = cfg.scheduler.as_ref();
+    let runs = sched.map(|x| x.runs(name)).unwrap_or_default();
     let mut o = json!({
         "id": id,
         "name": s["name"],
         "enabled": s["enabled"].as_bool().unwrap_or(true),
-        "status": "IDLE",
-        "lastError": 0,
+        "status": if runs.running { "RUNNING" } else { "IDLE" },
+        // FileMaker's "Unknown error" for any failure: Event.log says why.
+        "lastError": if runs.last.is_some_and(|(_, ok)| !ok) { -1 } else { 0 },
     });
+    if let Some((t, _)) = runs.last {
+        o["lastRun"] = json!(stamp(t).replace(' ', "T"));
+    }
+    let next = sched
+        .filter(|x| !x.paused.load(Ordering::Relaxed))
+        .and_then(|x| x.named(name)?.next_run(&today));
+    if let Some(n) = next {
+        o["nextRun"] = json!(format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}:00",
+            n.year,
+            n.month,
+            n.day,
+            n.minute / 60,
+            n.minute % 60
+        ));
+    }
     if let Some(l) = s["send_email"].as_array().filter(|l| !l.is_empty()) {
         let l: Vec<&str> = l.iter().filter_map(Json::as_str).collect();
         o["sendEmail"] = json!(l.join(","));
@@ -1800,12 +1913,17 @@ fn apply(s: &mut Map<String, Json>, b: &Json) -> Result<(), String> {
                 .and_then(Json::as_u64)
                 .ok_or("repeatTask needs repeatFrequency")?;
             let n = match r.get("repeatInterval").and_then(Json::as_str) {
-                Some("HOURS") => n * 60,
+                Some("HOURS") => n.saturating_mul(60),
                 Some("MINUTES") | None => n,
                 Some(_) => return Err("repeatInterval is MINUTES or HOURS".into()),
             };
             s.insert("every_minutes".into(), json!(n));
-            if let Some(t) = r.get("endTime").and_then(hhmm) {
+            if let Some(t) = r.get("endTime").filter(|t| !t.is_null()) {
+                let t = hhmm(t).ok_or("endTime is not HH:MM:SS")?;
+                // It would never run.
+                if s.get("at").and_then(hhmm).is_some_and(|at| t < at) {
+                    return Err("endTime is before the time of startTimeStamp".into());
+                }
                 s.insert("until".into(), json!(t));
             }
         }
@@ -1824,9 +1942,17 @@ fn apply(s: &mut Map<String, Json>, b: &Json) -> Result<(), String> {
             ],
         );
         if let Some(Json::Object(o)) = s.get_mut("backup")
-            && o.get("to").is_some_and(|t| t == "")
+            && let Some(t) = x["backupTarget"].as_str()
         {
-            o.remove("to");
+            if t.trim().is_empty() {
+                o.remove("to");
+            } else {
+                let p = crate::schedule::disk_path(t);
+                if !p.is_absolute() {
+                    return Err("backupTarget must be an absolute path".into());
+                }
+                o.insert("to".into(), json!(p.display().to_string()));
+            }
         }
     }
     let x = &b["filemakerScriptType"];
@@ -2010,24 +2136,36 @@ fn edit_schedules(cfg: &Config, id: Option<&str>, kind: &str, b: &Json) -> Reply
         return reply(500, UNAVAILABLE, json!({}));
     };
     sched.reload();
-    eprintln!(
-        "admin api: schedule {new_id} {}",
-        if kind.is_empty() { "changed" } else { kind }
-    );
-    let shown = j["schedules"]
+    // The run may be long: the other schedule calls go on meanwhile.
+    drop(_one);
+    log(&format!(
+        "Schedule {new_id}: {}.",
+        match kind {
+            _ if run => "run by an administrator",
+            "" => "changed",
+            "delete" => "deleted",
+            _ => "created",
+        }
+    ));
+    let entry = j["schedules"]
         .as_array()
-        .and_then(|l| l.iter().find(|s| s["id"] == new_id))
-        .map(|s| api_schedule(cfg, s));
+        .and_then(|l| l.iter().find(|s| s["id"] == new_id));
     if run {
-        let name = shown
-            .as_ref()
-            .and_then(|s| s["name"].as_str())
-            .unwrap_or_default();
-        if !sched.run_named(name) {
-            return reply(500, UNAVAILABLE, json!({}));
+        let name = entry.and_then(|s| s["name"].as_str()).unwrap_or_default();
+        match sched.run_named(name) {
+            Some(true) => {}
+            Some(false) => {
+                return reply_text(
+                    500,
+                    UNAVAILABLE,
+                    "The schedule ran and failed: see Event.log",
+                    json!({}),
+                );
+            }
+            None => return reply(500, UNAVAILABLE, json!({})),
         }
     }
-    match shown {
+    match entry.map(|s| api_schedule(cfg, s)) {
         Some(s) => ok(json!({"schedule": s})),
         None => ok(json!({"schedule": {"id": new_id.to_string()}})),
     }
@@ -2060,7 +2198,7 @@ fn certificate(cfg: &Config, method: &str, op: &str, b: &Json) -> Reply {
                 Ok(csr) => {
                     // The key is encrypted with the server's secret, not
                     // with `password`: the import needs no password then.
-                    eprintln!("admin api: certificate signing request for {subject:?}");
+                    log(&format!("Certificate signing request for {subject:?}."));
                     ok(json!({"csr": csr}))
                 }
                 Err(e) => bad(&e),
@@ -2079,10 +2217,10 @@ fn certificate(cfg: &Config, method: &str, op: &str, b: &Json) -> Reply {
             );
             match r {
                 Ok(i) => {
-                    eprintln!(
-                        "admin api: certificate imported: {} (issuer {})",
+                    log(&format!(
+                        "Certificate imported: {:?} (issuer {:?}).",
                         i.subject, i.issuer
-                    );
+                    ));
                     ok(json!({"certificate": shown(&i)}))
                 }
                 Err(e) => bad(&e),
@@ -2090,7 +2228,7 @@ fn certificate(cfg: &Config, method: &str, op: &str, b: &Json) -> Reply {
         }
         ("DELETE", "delete") => match certs.delete() {
             Ok(()) => {
-                eprintln!("admin api: certificate deleted, self-signed one presented");
+                log("Certificate deleted, a self-signed one is presented.");
                 ok(json!({}))
             }
             Err(e) => reply_text(404, UNAVAILABLE, &e, json!({})),

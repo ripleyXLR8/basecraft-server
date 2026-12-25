@@ -287,6 +287,12 @@ fn run(
             return Err(format!("backup {name}: {e}"));
         }
     };
+    // A run without a file is no backup: rotation must not trade good
+    // runs for it (every file closed, the server stopped).
+    if files.is_empty() {
+        let _ = remove_run(&root, &tmp);
+        return Err(format!("backup {name}: no open database to back up"));
+    }
     let mut report = Report {
         files: files.iter().map(|(f, _)| f.clone()).collect(),
         ..Report::default()

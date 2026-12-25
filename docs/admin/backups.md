@@ -61,7 +61,7 @@ Daily_2026-12-04_0000/
 - The date and time are local, to the minute. A second run in the same minute gets `_2`, then `_3`.
 - Each file is copied while its store lock is held: a commit waits for the copy, and no commit is half in it. The external container folder is copied under the same lock.
 - A file unchanged since the schedule's last run is a hard link to the previous copy, when the file system has hard links.
-- Closed files are skipped; paused ones are backed up.
+- Closed files are skipped; paused ones are backed up. A run that finds no open file (the server stopped, the schedule's only file closed) fails: it leaves no folder, and rotation removes nothing. The same holds for progressive backups.
 - **Verify** reads each copy back from the backup folder, opens it with BaseCraft's `fmp12` reader and runs BaseCraft's consistency check (`fmstore::recover::check`). A copy that fails is logged as an error and the run is marked failed; the copy is kept.
 - **Clone** is BaseCraft's "Save a Copy As › clone" of the copy.
 - **Keep N** (`0` keeps them all): after a run, only the N newest runs of that label stay.
@@ -122,8 +122,8 @@ JSON, given with `--schedules`:
 | `enabled` | `true` by default. A disabled schedule still runs with `run NAME`. |
 | `at` | `HH:MM`, local time: the time of a daily or weekly run, the first one with `every_minutes`. Default `00:00`. |
 | `days` | Days it runs (`Sun` … `Sat`, or the full names); every day by default. Weekly = a few days. |
-| `every_minutes` | 1 to 1440: repeat from `at` to `until` (default `23:59`). |
-| `backup.to` | The backup folder; the server's `--backups` by default. |
+| `every_minutes` | 1 to 1440: repeat from `at` to `until` (default `23:59`). `until` before `at` never runs: the Admin API refuses it, and a file written by hand logs a warning (what FileMaker Server does: to verify). |
+| `backup.to` | The backup folder; the server's `--backups` by default. A FileMaker path (`filewin:/D:/Backups/`, `filelinux:/opt/Backups/`) is accepted too. |
 | `backup.databases` | Files to back up, with or without `.fmp12`; all hosted files by default. |
 | `backup.keep`, `verify`, `clone` | §2. |
 | `script.database`, `script` | The hosted file and the script's name. |

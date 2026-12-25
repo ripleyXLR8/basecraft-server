@@ -34,6 +34,39 @@ pub fn build(tag: &str) -> (PathBuf, Fixture) {
     (dir, fx)
 }
 
+/// `Basic <base64 of user:password>`.
+pub fn basic(user: &str, password: &str) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let b = format!("{user}:{password}").into_bytes();
+    let mut out = String::new();
+    for c in b.chunks(3) {
+        let n = c
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, x)| n | (u32::from(*x) << (16 - 8 * i)));
+        for i in 0..4 {
+            out.push(if i <= c.len() {
+                A[(n >> (18 - 6 * i) & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+    }
+    format!("Basic {out}")
+}
+
+/// The file at `path`, encrypted with `password` (SEC-04).
+pub fn encrypt(path: &Path, password: &str) {
+    let mut f = ok(fmp12::File::open(path));
+    f.set_encryption(Some(ok(fmp12::new_encryption(
+        password,
+        "the usual",
+        "id-1",
+    ))));
+    let bytes = ok(f.to_disk(f.bytes().to_vec()));
+    ok(std::fs::write(path, bytes));
+}
+
 fn write(path: &Path) -> Fixture {
     let file = ok(fmp12::File::from_bytes(ok(fmp12::schema_edit::new_file(
         "Contacts",

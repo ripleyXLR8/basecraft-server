@@ -211,8 +211,8 @@ fn script_schedule_edits_records() {
     let s = Scheduler::new(host.clone(), Some(file.clone()), None);
     s.reload();
     // Run now, though disabled (FileMaker Server's "Run Now").
-    assert!(s.run_named("Add one"));
-    assert!(!s.run_named("Missing"));
+    assert_eq!(s.run_named("Add one"), Some(true));
+    assert_eq!(s.run_named("Missing"), None);
     // What every session reads: the hosted store, and the file on disk.
     let n = host.files[0]
         .store
@@ -301,7 +301,7 @@ fn script_sequence_schedule() {
             .lock()
             .map_or(0, |st| st.all_records(&table).len())
     };
-    assert!(s.run_named("Seq"));
+    assert_eq!(s.run_named("Seq"), Some(true));
     assert_eq!(count(), 4);
     let read = |n: &str| std::fs::read_to_string(scripts.join(n)).unwrap_or_default();
     assert_eq!(read("pre.txt").trim(), "one");

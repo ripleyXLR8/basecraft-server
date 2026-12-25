@@ -42,10 +42,14 @@ options:
   -p PASSWORD   asked on standard input when missing
   -y            no confirmation (none is asked)
   -s            more columns in lists
-  -m MESSAGE    message for close and disconnect
-  -t SECONDS    grace time for disconnect
-  -k N          backups to keep;  -x  clone too;  --verify  check each copy
-  -d FOLDER     backup folder (absolute path)
+  -m MESSAGE    message for close, stop, restart and disconnect
+  -t SECONDS    grace time for close, stop, restart (default 90) and disconnect
+  -f            close, stop, restart: no grace time
+  -k N          backups to keep;  -n  clone too;  -x  verify each copy
+  -d FOLDER     backup folder (absolute path, or filewin:/D:/Folder/)
+  --key PASSWORD  open: the encryption password;  --savekey  save it
+  -w SECONDS    give up when the server has not answered by then
+  -h            this help
   -c ID         the client a message is for
   --port N      the server's HTTPS port (default 443, or from --config)
   --config FILE the server's settings file
@@ -58,7 +62,16 @@ pub struct Opts {
     pub port: Option<u16>,
     pub stats: bool,
     pub message: Option<String>,
-    pub grace: u64,
+    /// `-t`; none given: [`GRACE`] for a close or a stop.
+    pub grace: Option<u64>,
+    pub force: bool,
+    /// `-w`, in seconds.
+    pub wait: Option<u64>,
+    pub help: bool,
+    /// The encryption password of the files to open (`--key`); never
+    /// printed.
+    pub key: Option<String>,
+    pub savekey: bool,
     pub keep: u64,
     pub clone: bool,
     pub verify: bool,
@@ -73,22 +86,61 @@ pub struct Opts {
     pub admin: Option<std::path::PathBuf>,
 }
 
-/// Splits options from the command words.
+/// The default grace time of close and stop, in seconds (public Claris
+/// documentation).
+const GRACE: u64 = 90;
+
+/// The grace time of a close or a stop.
+fn grace(o: &Opts) -> u64 {
+    match o.force {
+        true => 0,
+        false => o.grace.unwrap_or(GRACE),
+    }
+}
+
+/// Splits options from the command words. Short options may be grouped
+/// and carry their value (`-ym TEXT`, `-t300`), as in the public Claris
+/// documentation.
 pub fn parse(args: &[String]) -> Result<(Opts, Vec<String>), String> {
     let mut o = Opts::default();
     let mut words = Vec::new();
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        let mut val = || it.next().cloned().ok_or(format!("{a} needs a value"));
+    let mut it: std::collections::VecDeque<String> = args.iter().cloned().collect();
+    while let Some(mut a) = it.pop_front() {
+        let mut short = a.chars();
+        if short.next() == Some('-')
+            && let Some(c) = short.next().filter(|c| *c != '-')
+            && !short.as_str().is_empty()
+        {
+            let rest = short.as_str();
+            if "upmtdckw".contains(c) {
+                it.push_front(rest.to_string());
+            } else if "ysxnfh".contains(c) {
+                it.push_front(format!("-{rest}"));
+            } else {
+                return Err(format!("unknown option -{c}"));
+            }
+            a = format!("-{c}");
+        }
+        let mut val = || it.pop_front().ok_or(format!("{a} needs a value"));
         match a.as_str() {
             "-u" | "--username" => o.user = Some(val()?),
             "-p" | "--password" => o.password = Some(val()?),
             "-y" | "--yes" => {}
             "-s" | "--stats" => o.stats = true,
-            "-x" | "--clone" => o.clone = true,
-            "--verify" => o.verify = true,
+            "-n" | "--clone" => o.clone = true,
+            "-x" | "--verify" => o.verify = true,
+            "-f" | "--force" => o.force = true,
+            "-h" | "--help" => o.help = true,
+            "-w" | "--wait" => {
+                let s = val()?.parse().ok().filter(|s| *s > 0);
+                o.wait = Some(s.ok_or("-w needs seconds")?);
+            }
+            "--key" => o.key = Some(val()?),
+            "--savekey" => o.savekey = true,
             "-m" | "--message" => o.message = Some(val()?),
-            "-t" | "--gracetime" => o.grace = val()?.parse().map_err(|_| "-t needs seconds")?,
+            "-t" | "--gracetime" => {
+                o.grace = Some(val()?.parse().map_err(|_| "-t needs seconds")?);
+            }
             "-d" | "--dest" => o.dest = Some(val()?),
             "-c" | "--client" => o.client = Some(val()?),
             "--keyfile" => o.keyfile = Some(val()?),
@@ -103,7 +155,7 @@ pub fn parse(args: &[String]) -> Result<(Opts, Vec<String>), String> {
             }
             "--admin" => o.admin = Some(val()?.into()),
             x if x.starts_with('-') && x.len() > 1 => return Err(format!("unknown option {x}")),
-            _ => words.push(keyword(a, words.len())),
+            _ => words.push(keyword(&a, words.len())),
         }
     }
     Ok((o, words))
@@ -153,7 +205,7 @@ pub fn main(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    if words.is_empty() || words[0] == "help" {
+    if o.help || words.is_empty() || words[0] == "help" {
         println!("{HELP}");
         return ExitCode::SUCCESS;
     }
@@ -214,7 +266,12 @@ fn pct(s: &str) -> String {
 pub struct Api {
     port: u16,
     auth: String,
+    /// The longest wait for a reply.
+    wait: Duration,
 }
+
+/// The longest wait for a reply, when `-w` does not say.
+const WAIT: Duration = Duration::from_secs(600);
 
 impl Api {
     /// The `response` of a request, or the error's code and text.
@@ -227,7 +284,7 @@ impl Api {
     pub fn send(&self, method: &str, path: &str, ctype: &str, body: &[u8]) -> Result<Json, String> {
         let mut s = TcpStream::connect(("127.0.0.1", self.port))
             .map_err(|e| format!("no server on port {}: {e}", self.port))?;
-        let _ = s.set_read_timeout(Some(Duration::from_secs(600)));
+        let _ = s.set_read_timeout(Some(self.wait));
         let head = format!(
             "{method} /fmi/admin/api/v2{path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: {}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             self.auth,
@@ -267,12 +324,14 @@ impl Api {
         let basic = Api {
             port,
             auth: format!("Basic {}", b64(format!("{user}:{password}").as_bytes())),
+            wait: WAIT,
         };
         let r = basic.call("POST", "/user/auth", None)?;
         let token = r["token"].as_str().ok_or("no token")?;
         Ok(Api {
             port,
             auth: format!("Bearer {token}"),
+            wait: WAIT,
         })
     }
 
@@ -322,11 +381,16 @@ pub fn resetpw(o: &Opts, out: &mut String) -> Result<(), String> {
 
 /// Runs one command; what it prints goes to `out`.
 pub fn run(o: &Opts, words: &[String], out: &mut String) -> Result<(), String> {
-    let api = Api::login(
+    let mut api = Api::login(
         o.port.unwrap_or(443),
         o.user.as_deref().unwrap_or_default(),
         o.password.as_deref().unwrap_or_default(),
     )?;
+    // A close or a stop answers after its grace time.
+    api.wait = o.wait.map_or(
+        WAIT.saturating_add(Duration::from_secs(grace(o))),
+        Duration::from_secs,
+    );
     let r = command(&api, o, words, out);
     api.logout();
     r
@@ -446,32 +510,58 @@ fn command(api: &Api, o: &Opts, w: &[String], out: &mut String) -> Result<(), St
         }
         ("list", "schedules") => {
             let r = api.call("GET", "/schedules", None)?;
-            row(out, &["ID", "Name", "Type", "Enabled"].map(String::from));
+            let mut head = vec!["ID", "Name", "Type", "Enabled"];
+            if o.stats {
+                head.extend(["Status", "Last Run", "Last Error", "Next Run"]);
+            }
+            row(out, &head.iter().map(|x| x.to_string()).collect::<Vec<_>>());
             for x in r["schedules"].as_array().into_iter().flatten() {
-                let kind = if x["backupType"].is_object() {
-                    "Backup"
-                } else {
-                    "Script"
-                };
-                row(
-                    out,
-                    &[s(&x["id"]), s(&x["name"]), kind.into(), s(&x["enabled"])],
-                );
+                let kind = [
+                    ("backupType", "Backup"),
+                    ("filemakerScriptType", "Script"),
+                    ("scriptSequenceType", "Script Sequence"),
+                    ("systemScriptType", "System Script"),
+                    ("verifyType", "Verify"),
+                    ("messageType", "Message"),
+                ]
+                .iter()
+                .find(|k| x[k.0].is_object())
+                .map_or("", |k| k.1);
+                let mut cols = vec![s(&x["id"]), s(&x["name"]), kind.into(), s(&x["enabled"])];
+                if o.stats {
+                    cols.extend(["status", "lastRun", "lastError", "nextRun"].map(|k| s(&x[k])));
+                }
+                row(out, &cols);
             }
         }
         (verb @ ("open" | "close" | "pause" | "resume"), _) => {
-            let status = match verb {
-                "open" => "OPENED",
-                "close" => "CLOSED",
-                "pause" => "PAUSED",
-                _ => "RESUMED",
+            // The status asked for, and the one the file then has.
+            let (status, then) = match verb {
+                "open" => ("OPENED", "NORMAL"),
+                "close" => ("CLOSED", "CLOSED"),
+                "pause" => ("PAUSED", "PAUSED"),
+                _ => ("RESUMED", "NORMAL"),
             };
             let mut body = json!({"status": status});
+            if verb == "open" {
+                if let Some(k) = &o.key {
+                    body["key"] = json!(k);
+                }
+                if o.savekey {
+                    body["saveKey"] = json!(true);
+                }
+            }
+            // One grace time for all the files.
+            let began = std::time::Instant::now();
+            let mut failed = Vec::new();
             if let Some(m) = &o.message {
                 body["messageText"] = json!(m);
             }
             for d in pick(api, &w[1..])? {
                 let id = s(&d["id"]);
+                if verb == "close" {
+                    body["graceTime"] = json!(grace(o).saturating_sub(began.elapsed().as_secs()));
+                }
                 match api.call("PATCH", &format!("/databases/{id}"), Some(body.clone())) {
                     Ok(r) => row(
                         out,
@@ -481,13 +571,23 @@ fn command(api: &Api, o: &Opts, w: &[String], out: &mut String) -> Result<(), St
                             s(&r["database"]["status"])
                         )],
                     ),
-                    // Already in that state: as fmsadmin, a note, not a failure.
-                    Err(e) if e.starts_with("3 ") => row(
-                        out,
-                        &[format!("{}: {}", s(&d["filename"]), s(&d["status"]))],
-                    ),
-                    Err(e) => return Err(e),
+                    // Already in that state, or one of all the files that
+                    // cannot be paused or resumed: a note, not a failure.
+                    Err(e)
+                        if e.starts_with("3 ")
+                            && (d["status"] == then || (w.len() == 1 && verb != "open")) =>
+                    {
+                        row(
+                            out,
+                            &[format!("{}: {}", s(&d["filename"]), s(&d["status"]))],
+                        )
+                    }
+                    // The files after it are still done.
+                    Err(e) => failed.push(format!("{e}: {}", s(&d["filename"]))),
                 }
+            }
+            if !failed.is_empty() {
+                return Err(failed.join("; "));
             }
         }
         ("disconnect", "client") => {
@@ -501,7 +601,7 @@ fn command(api: &Api, o: &Opts, w: &[String], out: &mut String) -> Result<(), St
                     .collect(),
             };
             for id in ids {
-                let mut q = format!("?graceTime={}", o.grace);
+                let mut q = format!("?graceTime={}", o.grace.unwrap_or(0));
                 if let Some(m) = &o.message {
                     q += &format!("&messageText={}", pct(m));
                 }
@@ -702,7 +802,14 @@ fn command(api: &Api, o: &Opts, w: &[String], out: &mut String) -> Result<(), St
                 _ => &["STOPPED", "RUNNING"],
             };
             for st in steps {
-                let r = api.call("PATCH", "/server/status", Some(json!({"status": st})))?;
+                let mut body = json!({"status": st});
+                if *st == "STOPPED" {
+                    body["graceTime"] = json!(grace(o));
+                    if let Some(m) = &o.message {
+                        body["messageText"] = json!(m);
+                    }
+                }
+                let r = api.call("PATCH", "/server/status", Some(body))?;
                 row(out, &[format!("Server {}", s(&r["status"]))]);
             }
         }
@@ -804,6 +911,25 @@ mod tests {
             (Some("/b"), Some("7"))
         );
         assert_eq!(w, ["plugin", "list"]);
+        // The letters, grouped options and attached values of the public
+        // Claris documentation.
+        let a: Vec<String> = [
+            "close", "-ym", "see you", "-t300", "-xn", "-fw9", "-k", "-1x", "T",
+        ]
+        .map(String::from)
+        .into();
+        assert!(parse(&a).is_err(), "-k takes the next word whatever it is");
+        let a: Vec<String> = ["close", "-ym", "-bye", "-t300", "-fw9", "-n", "T"]
+            .map(String::from)
+            .into();
+        let (o, w) = parse(&a).unwrap_or_default();
+        assert_eq!((o.message.as_deref(), o.grace), (Some("-bye"), Some(300)));
+        assert_eq!((o.force, o.wait), (true, Some(9)));
+        assert_eq!((o.clone, o.verify), (true, false));
+        assert_eq!(w, ["close", "T"]);
+        let (o, _) = parse(&["-x".to_string()]).unwrap_or_default();
+        assert_eq!((o.clone, o.verify), (false, true));
+        assert!(parse(&["-yq".to_string()]).is_err());
         assert!(parse(&["-q".to_string()]).is_err());
         assert!(parse(&["-t".to_string(), "x".to_string()]).is_err());
     }

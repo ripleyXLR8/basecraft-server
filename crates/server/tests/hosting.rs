@@ -632,6 +632,18 @@ fn admin_call(
     auth: &str,
     body: &str,
 ) -> (u16, serde_json::Value) {
+    let (status, b) = admin_bytes(addr, method, path, auth, body);
+    (status, serde_json::from_slice(&b).unwrap_or_default())
+}
+
+/// [`admin_call`]'s status and body as sent.
+fn admin_bytes(
+    addr: std::net::SocketAddr,
+    method: &str,
+    path: &str,
+    auth: &str,
+    body: &str,
+) -> (u16, Vec<u8>) {
     use std::io::{BufRead, BufReader, Read};
     let mut s = ok(TcpStream::connect(addr));
     let head = format!(
@@ -660,7 +672,7 @@ fn admin_call(
     }
     let mut b = vec![0; len];
     ok(r.read_exact(&mut b));
-    (status, serde_json::from_slice(&b).unwrap_or_default())
+    (status, b)
 }
 
 /// The host closed this client's connection: a GIOP CloseConnection,
@@ -843,6 +855,131 @@ fn admin_api_disconnects_clients() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// SEC-05: a role with a home folder sees and touches the files of that
+/// folder only, additional database folders included, and their clients;
+/// a folder whose name only starts the same is another one. API-03: a
+/// close with `graceTime` leaves the clients that long.
+#[test]
+fn roles_keep_to_their_folder_and_close_has_a_grace_time() {
+    let (dir, _) = common::build("sec05-home");
+    let mut second = dir.clone().into_os_string();
+    second.push("2");
+    let second = std::path::PathBuf::from(second);
+    ok(std::fs::create_dir_all(&second));
+    ok(std::fs::copy(
+        dir.join("Test.fmp12"),
+        second.join("Other.fmp12"),
+    ));
+    let mut host = ok(Host::open_dir(&dir, basecraft_server::random_u64));
+    ok(host.add_dir(&second, basecraft_server::random_u64));
+    let acct = dir.with_extension("admin.json");
+    ok(basecraft_server::admin::Account::save(
+        &acct,
+        "admin",
+        "correct horse",
+        1000,
+    ));
+    let mut config = Config::new("test-host".into(), Arc::new(host));
+    config.admin = Some(ok(basecraft_server::admin::Account::load(&acct)));
+    let config = Arc::new(config);
+    let l = ok(TcpListener::bind("127.0.0.1:0"));
+    let web = ok(TcpListener::bind("127.0.0.1:0"));
+    let (addr, http) = (ok(l.local_addr()), ok(web.local_addr()));
+    let (cert, _) = ok(basecraft_server::tls::self_signed(vec!["localhost".into()]));
+    let c2 = config.clone();
+    std::thread::spawn(move || serve(l, c2));
+    std::thread::spawn(move || basecraft_server::http::serve(web, Arc::new(cert), config));
+    let login = |user: &str, password: &str| {
+        let basic = common::basic(user, password);
+        let (_, j) = admin_call(http, "POST", "/user/auth", &basic, "");
+        format!(
+            "Bearer {}",
+            j["response"]["token"].as_str().unwrap_or_default()
+        )
+    };
+    let root = login("admin", "correct horse");
+    let (_, j) = admin_call(http, "GET", "/databases", &root, "");
+    let dbs = j["response"]["databases"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(dbs.len(), 2);
+    let mut roles = Vec::new();
+    for (i, d) in dbs.iter().enumerate() {
+        let name = format!("role{i}");
+        // The home folder with and without its last slash.
+        let home = d["folder"].as_str().unwrap_or_default();
+        let home = if i == 0 {
+            home.trim_end_matches('/')
+        } else {
+            home
+        };
+        let body = serde_json::json!({"name": name, "password": "role pass 1",
+            "homeFolder": home, "db_pri": true});
+        let (st, j) = admin_call(http, "POST", "/server/adminrole", &root, &body.to_string());
+        assert_eq!(st, 200, "{j}");
+        roles.push(login(&name, "role pass 1"));
+    }
+    let seen = |tok: &str| {
+        let (_, j) = admin_call(http, "GET", "/databases", tok, "");
+        j["response"]["databases"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|d| d["filename"].as_str().unwrap_or_default().to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(seen(&roles[0]), ["Test.fmp12"]);
+    assert_eq!(seen(&roles[1]), ["Other.fmp12"]);
+    let url = |i: usize| format!("/databases/{}", dbs[i]["id"].as_str().unwrap_or_default());
+    let close = r#"{"status": "CLOSED"}"#;
+    assert_eq!(admin_call(http, "PATCH", &url(1), &roles[0], close).0, 404);
+    assert_eq!(admin_call(http, "GET", &url(0), &roles[1], "").0, 404);
+
+    // alice has Test.fmp12 open: only the first role sees her.
+    let mut alice = Client::connect(addr);
+    open_login(&mut alice, "alice");
+    let clients = |tok: &str| admin_call(http, "GET", "/clients", tok, "").1["response"].clone();
+    assert_eq!(clients(&roles[1])["clients"], serde_json::json!([]));
+    assert_eq!(clients(&roles[0])["clients"][0]["userName"], "alice");
+    let one = format!("/clients/{}", alice.conn);
+    assert_eq!(admin_call(http, "DELETE", &one, &roles[1], "").0, 404);
+    let hi = r#"{"messageText": "hi"}"#;
+    let message = format!("{one}/message");
+    assert_eq!(admin_call(http, "POST", &message, &roles[1], hi).0, 404);
+    assert_eq!(admin_call(http, "POST", &message, &roles[0], hi).0, 200);
+
+    // The grace time, as a number or text, then the disconnection; none
+    // is waited when nobody has a file open.
+    let began = std::time::Instant::now();
+    let slow = r#"{"status": "CLOSED", "graceTime": 1}"#;
+    assert_eq!(admin_call(http, "PATCH", &url(0), &roles[0], slow).0, 200);
+    assert!(began.elapsed() >= Duration::from_secs(1));
+    closed_by_host(&mut alice);
+    let open = r#"{"status": "OPENED"}"#;
+    assert_eq!(admin_call(http, "PATCH", &url(0), &root, open).0, 200);
+    let mut bob = Client::connect(addr);
+    open_login(&mut bob, "bob");
+    let began = std::time::Instant::now();
+    let stop = r#"{"status": "STOPPED", "graceTime": "1"}"#;
+    assert_eq!(
+        admin_call(http, "PATCH", "/server/status", &root, stop).0,
+        200
+    );
+    assert!(began.elapsed() >= Duration::from_secs(1));
+    closed_by_host(&mut bob);
+    let began = std::time::Instant::now();
+    let stop = r#"{"status": "STOPPED", "graceTime": 60}"#;
+    assert_eq!(
+        admin_call(http, "PATCH", "/server/status", &root, stop).0,
+        200
+    );
+    assert!(began.elapsed() < Duration::from_secs(30));
+    let _ = std::fs::remove_file(&acct);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&second);
+}
+
 /// NET-04: repeated wrong passwords lock the account out of the file
 /// (214) whatever the password, until the window has passed; other
 /// accounts are not affected.
@@ -870,18 +1007,6 @@ fn login_lockout() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The test file, encrypted with `password` (SEC-04).
-fn encrypt(path: &std::path::Path, password: &str) {
-    let mut f = ok(fmp12::File::open(path));
-    f.set_encryption(Some(ok(fmp12::new_encryption(
-        password,
-        "the usual",
-        "id-1",
-    ))));
-    let bytes = ok(f.to_disk(f.bytes().to_vec()));
-    ok(std::fs::write(path, bytes));
-}
-
 /// SEC-04: an encrypted file stays closed until an administrator opens
 /// it with its encryption password (wrong ones refused); a saved
 /// password opens it again after a close, and at the next start;
@@ -890,7 +1015,7 @@ fn encrypt(path: &std::path::Path, password: &str) {
 fn encrypted_file_hosted() {
     let (dir, _) = common::build("sec04-ear");
     let path = dir.join("Test.fmp12");
-    encrypt(&path, "Ear pass 1");
+    common::encrypt(&path, "Ear pass 1");
     let keys = dir.with_extension("keys.json");
     let _ = std::fs::remove_file(&keys);
     let host = ok(Host::open_dir_keys(
@@ -937,6 +1062,14 @@ fn encrypted_file_hosted() {
     assert_eq!(db["hasSavedDecryptKey"], false);
     let id = db["id"].as_str().unwrap_or_default().to_string();
     let url = format!("/databases/{id}");
+    // A download is the encrypted file, closed without its password or
+    // (below) open.
+    let on_disk = ok(std::fs::read(&path));
+    let downloaded_encrypted = || {
+        let (st, zip) = admin_bytes(http, "GET", &url, &tok, "");
+        st == 200 && zip[30 + "Test.fmp12".len()..].starts_with(&on_disk)
+    };
+    assert!(downloaded_encrypted());
     // Closed: FileMaker Pro cannot open it.
     let mut c = Client::connect(addr);
     let mut st = Push::default();
@@ -954,6 +1087,7 @@ fn encrypted_file_hosted() {
     assert_eq!(st, 200, "{j}");
     let text = ok(std::fs::read_to_string(&keys));
     assert!(text.contains("Ear pass 1"));
+    assert!(downloaded_encrypted());
     open_login(&mut c, "alice");
     // Closed and opened again without the key: the saved one is used.
     let closed = r#"{"status": "CLOSED"}"#;

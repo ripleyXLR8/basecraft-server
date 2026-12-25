@@ -14,6 +14,7 @@ use basecraft_server::admin::Account;
 use basecraft_server::hosting::{FileState, Host};
 use basecraft_server::schedule::Scheduler;
 use basecraft_server::{Config, http, tls};
+use common::basic;
 use serde_json::{Value as Json, json};
 
 fn ok<T, E: std::fmt::Debug>(r: Result<T, E>) -> T {
@@ -599,6 +600,142 @@ fn schedules_round_trip_through_the_file() {
     let _ = std::fs::remove_file(&file);
 }
 
+/// HOST-02, HOST-03: a backup without an open file fails and leaves the
+/// earlier runs alone; a failed run is told to the caller and kept in the
+/// schedule's `lastError`.
+#[test]
+fn failed_runs_are_told_and_cost_no_backup() {
+    let t = start("host03-failed", Duration::from_secs(60));
+    let tok = login(&t);
+    let body = json!({"backupType": {"maxBackups": 1}});
+    assert_eq!(
+        call(t.addr, "PATCH", "/schedules/1", &tok, Some(body)).0,
+        200
+    );
+    let show = || call(t.addr, "GET", "/schedules/1", &tok, None).1["response"]["schedule"].clone();
+    let s = show();
+    assert_eq!((&s["status"], &s["lastError"]), (&json!("IDLE"), &json!(0)));
+    assert!(s.get("lastRun").is_none(), "{s}");
+    assert!(
+        s["nextRun"]
+            .as_str()
+            .is_some_and(|n| n.ends_with("T01:00:00")),
+        "{s}"
+    );
+    let run = || {
+        call(
+            t.addr,
+            "PATCH",
+            "/schedules/1",
+            &tok,
+            Some(json!({"status": "RUNNING"})),
+        )
+    };
+    let (st, j) = run();
+    assert_eq!(st, 200, "{j}");
+    let s = show();
+    assert_eq!(s["lastError"], 0);
+    assert!(s["lastRun"].as_str().is_some_and(|l| l.len() == 19), "{s}");
+    let backups = t.dir.with_extension("backups");
+    let runs = || {
+        let mut v: Vec<_> = ok(std::fs::read_dir(&backups))
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        v.sort();
+        v
+    };
+    let before = runs();
+    assert_eq!(before.len(), 1);
+    call(
+        t.addr,
+        "PATCH",
+        "/server/status",
+        &tok,
+        Some(json!({"status": "STOPPED"})),
+    );
+    let (st, j) = run();
+    assert_eq!((st, code(&j)), (500, "3"), "{j}");
+    assert_eq!(runs(), before, "the good backup stays, no empty folder");
+    assert!(before[0].join("Test.fmp12").is_file());
+    assert_eq!(show()["lastError"], -1);
+    let _ = std::fs::remove_dir_all(&t.dir);
+    let _ = std::fs::remove_dir_all(&backups);
+}
+
+/// HOST-03: while a schedule started by hand runs, the schedule calls
+/// still answer, and show it running.
+#[test]
+fn schedules_answer_during_a_run() {
+    let t = start("host03-busy", Duration::from_secs(60));
+    let tok = login(&t);
+    // Held: the backup waits, as a long one would.
+    let hold = t.config.host.backup_lock.lock();
+    let (addr, tok2) = (t.addr, tok.clone());
+    let run = std::thread::spawn(move || {
+        let body = json!({"status": "RUNNING"});
+        call(addr, "PATCH", "/schedules/1", &tok2, Some(body)).0
+    });
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        loop {
+            let (_, j) = call(addr, "GET", "/schedules", &tok, None);
+            if j["response"]["schedules"][0]["status"] == "RUNNING" {
+                let _ = tx.send(());
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    });
+    let answered = rx.recv_timeout(Duration::from_secs(20));
+    drop(hold);
+    assert!(answered.is_ok(), "GET /schedules waited for the run");
+    assert_eq!(ok(run.join().map_err(|_| "run")), 200);
+    let _ = std::fs::remove_dir_all(&t.dir);
+    let _ = std::fs::remove_dir_all(t.dir.with_extension("backups"));
+}
+
+/// API-03: a backup folder in FileMaker's path form backs up there; a
+/// relative one, and a repetition that ends before it starts, are refused.
+#[test]
+fn schedule_folders_and_times_are_checked() {
+    let t = start("api03-target", Duration::from_secs(60));
+    let tok = login(&t);
+    let to = t.dir.with_extension("target");
+    let plain = to.display().to_string().replace('\\', "/");
+    let form = if cfg!(windows) {
+        format!("filewin:/{plain}/")
+    } else {
+        format!("filelinux:{plain}/")
+    };
+    let edit = |b: Json| call(t.addr, "PATCH", "/schedules/1", &tok, Some(b));
+    let target = |to: &str| json!({"backupType": {"backupTarget": to}});
+    assert_eq!(edit(target(&form)).0, 200);
+    let (st, j) = edit(json!({"status": "RUNNING"}));
+    assert_eq!(st, 200, "{j}");
+    assert_eq!(ok(std::fs::read_dir(&to)).count(), 1);
+    assert_eq!(edit(target("Backups/here")).0, 400);
+    let (st, j) = call(
+        t.addr,
+        "POST",
+        "/server/backup",
+        &tok,
+        Some(json!({"folder": form})),
+    );
+    assert_eq!(st, 200, "{j}");
+    assert_eq!(ok(std::fs::read_dir(&to)).count(), 2);
+
+    let until = |end: &str| {
+        json!({"everyndaysType": {"startTimeStamp": "2026-12-04T22:00:00",
+            "repeatTask": {"repeatFrequency": 60, "repeatInterval": "MINUTES", "endTime": end}}})
+    };
+    assert_eq!(edit(until("06:00:00")).0, 400);
+    assert_eq!(edit(until("soon")).0, 400);
+    assert_eq!(edit(until("23:00:00")).0, 200);
+    let _ = std::fs::remove_dir_all(&t.dir);
+    let _ = std::fs::remove_dir_all(&to);
+}
+
 /// Settings, a message to a client, download and upload.
 #[test]
 fn settings_messages_download_upload() {
@@ -787,27 +924,6 @@ fn settings_messages_download_upload() {
     assert!(send(&form("open.fmp12", b"true")).contains(" 409 "));
     let _ = std::fs::remove_dir_all(&t.dir);
     let _ = std::fs::remove_file(t.dir.with_extension("schedules.json"));
-}
-
-/// `Basic <base64 of user:password>`.
-fn basic(user: &str, password: &str) -> String {
-    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let b = format!("{user}:{password}").into_bytes();
-    let mut out = String::new();
-    for c in b.chunks(3) {
-        let n = c
-            .iter()
-            .enumerate()
-            .fold(0u32, |n, (i, x)| n | (u32::from(*x) << (16 - 8 * i)));
-        for i in 0..4 {
-            out.push(if i <= c.len() {
-                A[(n >> (18 - 6 * i) & 63) as usize] as char
-            } else {
-                '='
-            });
-        }
-    }
-    format!("Basic {out}")
 }
 
 /// SEC-05: repeated failed logins lock an administrator name out (214),

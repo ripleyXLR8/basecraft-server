@@ -178,10 +178,8 @@ fn connection(link: &Link, config: &Arc<Config>) -> io::Result<()> {
             );
             return send(&mut w, &refuse(413), true);
         }
-        let local = link
-            .socket()
-            .peer_addr()
-            .is_ok_and(|a| a.ip().is_loopback());
+        let peer = link.socket().peer_addr().ok().map(|a| a.ip());
+        let local = peer.is_some_and(|a| a.is_loopback());
         if req.path == crate::tunnel::PATH {
             return tunnel(link, r, &req, config);
         }
@@ -216,7 +214,7 @@ fn connection(link: &Link, config: &Arc<Config>) -> io::Result<()> {
             let reply = if req.path.starts_with("/fmi/odata/") {
                 crate::odata::handle(config, &dreq)
             } else if req.path.starts_with("/fmi/admin/") {
-                crate::admin::handle(config, &dreq, local)
+                crate::admin::handle(config, &dreq, peer)
             } else if req.path.starts_with("/fmi/") {
                 dataapi::handle(config, &dreq)
             } else {

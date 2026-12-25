@@ -162,6 +162,37 @@ impl Schedule {
                 }
             }
     }
+
+    /// The first minute after `now` it is due; `None` when it is disabled
+    /// or never runs again.
+    pub fn next_run(&self, now: &LocalTime) -> Option<LocalTime> {
+        let today = now.serial.div_euclid(1440);
+        let first = self.start.map_or(today, |s| s.max(today));
+        // Every N days (999 at most) on some days of the week: the days
+        // come round after 7 x 999 at the latest.
+        (first..=first + 7 * 999).find_map(|day| {
+            let at = |minute: u32| LocalTime::from_secs((day * 1440 + i64::from(minute)) * 60);
+            if !self.due(&at(self.at)) {
+                return None;
+            }
+            let last = if self.every == 0 { self.at } else { self.until };
+            (self.at..=last)
+                .step_by(self.every.max(1) as usize)
+                .map(at)
+                .find(|t| t.serial > now.serial)
+        })
+    }
+}
+
+/// A folder as the API and `fmsadmin` name it (`filewin:/D:/Backups/`,
+/// `filelinux:/opt/Backups/`), or a plain path, as a path of this system.
+pub fn disk_path(text: &str) -> PathBuf {
+    let t = text.trim();
+    PathBuf::from(
+        t.strip_prefix("filewin:/")
+            .or_else(|| t.strip_prefix("filelinux:"))
+            .unwrap_or(t),
+    )
 }
 
 const DAYS: [&str; 7] = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
@@ -346,7 +377,7 @@ pub fn parse(text: &str) -> Result<Vec<Schedule>, String> {
                     ));
                 }
                 Task::Backup {
-                    to: text(b, "to").map(PathBuf::from),
+                    to: text(b, "to").map(|t| disk_path(&t)),
                     databases: b["databases"]
                         .as_array()
                         .into_iter()
@@ -576,6 +607,14 @@ pub fn run_script(host: &Host, task: &Task) -> Result<(String, u32), u32> {
     ))
 }
 
+/// How a schedule's runs go, since the server started.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Runs {
+    pub running: bool,
+    /// The start of the last finished run, and whether it succeeded.
+    pub last: Option<(SystemTime, bool)>,
+}
+
 /// The server's schedules and where backups go by default.
 pub struct Scheduler {
     pub host: Arc<Host>,
@@ -591,6 +630,9 @@ pub struct Scheduler {
     pub paused: std::sync::atomic::AtomicBool,
     /// One task at a time.
     running: Mutex<()>,
+    /// By schedule name; a schedule no longer in the file is forgotten.
+    // ponytail: in memory only, lost at a restart.
+    runs: Mutex<std::collections::HashMap<String, Runs>>,
     /// The SMTP server for e-mail notifications (settings `email`).
     pub mail: Option<crate::mail::Smtp>,
 }
@@ -605,6 +647,7 @@ impl Scheduler {
             scripts_dir: None,
             paused: Default::default(),
             running: Mutex::new(()),
+            runs: Mutex::default(),
             mail: None,
         }
     }
@@ -672,6 +715,19 @@ See Event.log for details.
                             if s.enabled { "enabled" } else { "disabled" }
                         ),
                     );
+                    if s.every > 0 && s.until < s.at {
+                        event(
+                            "Warning",
+                            0,
+                            &format!(
+                                "Schedule \"{}\" never runs: it repeats until a time before its start.",
+                                s.name
+                            ),
+                        );
+                    }
+                }
+                if let Ok(mut r) = self.runs.lock() {
+                    r.retain(|n, _| list.iter().any(|s| s.name == *n));
                 }
                 if let Ok(mut l) = self.schedules.lock() {
                     *l = list;
@@ -685,19 +741,30 @@ See Event.log for details.
         }
     }
 
-    /// Runs schedule `name` now, enabled or not; false when there is none.
-    pub fn run_named(&self, name: &str) -> bool {
-        let s = self
-            .schedules
+    /// Schedule `name`, as last read.
+    pub fn named(&self, name: &str) -> Option<Schedule> {
+        let l = self.schedules.lock().ok()?;
+        l.iter().find(|s| s.name == name).cloned()
+    }
+
+    /// Runs schedule `name` now, enabled or not: whether it succeeded,
+    /// `None` when there is none.
+    pub fn run_named(&self, name: &str) -> Option<bool> {
+        self.named(name).map(|s| self.run(&s))
+    }
+
+    /// How the runs of schedule `name` go.
+    pub fn runs(&self, name: &str) -> Runs {
+        self.runs
             .lock()
             .ok()
-            .and_then(|l| l.iter().find(|s| s.name == name).cloned());
-        match s {
-            Some(s) => {
-                self.run(&s);
-                true
-            }
-            None => false,
+            .and_then(|r| r.get(name).copied())
+            .unwrap_or_default()
+    }
+
+    fn note(&self, name: &str, change: impl FnOnce(&mut Runs)) {
+        if let Ok(mut r) = self.runs.lock() {
+            change(r.entry(name.to_string()).or_default());
         }
     }
 
@@ -725,6 +792,8 @@ See Event.log for details.
     /// Runs one schedule and logs how it went; true when it succeeded.
     pub fn run(&self, s: &Schedule) -> bool {
         let _one = self.running.lock();
+        let began = SystemTime::now();
+        self.note(&s.name, |r| r.running = true);
         event(
             "Information",
             148,
@@ -821,6 +890,12 @@ See Event.log for details.
                 if ok { "completed" } else { "failed" }
             ),
         );
+        self.note(&s.name, |r| {
+            *r = Runs {
+                running: false,
+                last: Some((began, ok)),
+            }
+        });
         drop(_one);
         self.notify(s, ok);
         ok
@@ -1035,6 +1110,16 @@ mod tests {
         assert!(list[1].due(&at(d + 3)));
         assert!(!list[1].due(&at(d - 6)), "before the start");
         assert!(!list[1].due(&at(d + 30)), "after the end");
+        // The next run: after now, never for a past one.
+        let next = |s: &Schedule, now: LocalTime| s.next_run(&now).map(|t| t.serial);
+        assert_eq!(next(&list[0], at(d - 7)), Some(at(d).serial));
+        assert_eq!(next(&list[0], at(d)), None);
+        assert_eq!(next(&list[1], at(d)), Some(at(d + 3).serial));
+        assert_eq!(next(&list[1], at(d + 30)), None);
+        assert_eq!(next(&list[2], at(d)), Some(at(d + 1).serial));
+        let mut hourly = list[2].clone();
+        hourly.every = 60;
+        assert_eq!(next(&hourly, at(d)), Some(at(d).serial + 60));
         assert!(matches!(&list[0].task, Task::Message { text, .. } if text == "Back in five"));
         assert!(matches!(list[1].task, Task::Verify { .. }));
         assert!(matches!(&list[2].task, Task::System { script, .. } if script == "tidy.cmd"));

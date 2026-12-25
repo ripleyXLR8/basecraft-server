@@ -90,8 +90,12 @@ pub fn command(cfg: &Arc<Config>, line: &str) -> String {
             }
         },
         ("run", name) if !name.is_empty() => match sched {
-            Some(s) if s.run_named(name) => String::new(),
-            _ => format!("no schedule {name:?}"),
+            Some(s) => match s.run_named(name) {
+                Some(true) => String::new(),
+                Some(false) => format!("schedule {name:?} failed: see the log"),
+                None => format!("no schedule {name:?}"),
+            },
+            None => format!("no schedule {name:?}"),
         },
         // The process ends after the stop events (spawn's loop).
         ("quit", "") => {
