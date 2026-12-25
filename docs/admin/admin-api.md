@@ -157,7 +157,7 @@ How the API fields (§1.3) map onto the file:
 
 - `POST /schedules/backup`, `filemakerscript`, `message`, `scriptsequence`, `systemscript` and `verify` create a schedule; the task object of the kind is required (400), and a script sequence needs `osScript` or `osScript2` (400); another kind 404. `osScript` and `osScriptParam` are the pre-processing script and its parameter, `osScript2` and `osScriptParam2` the post-processing ones, as the API reference names them.
 - `POST /schedules?source={id}` duplicates a schedule under the name `<name> copy` (FileMaker Server's name to verify).
-- `PATCH /schedules/{id}` changes the fields given; a timing object replaces the whole timing. With `"status": "RUNNING"` it then runs the schedule at once and returns when it ends.
+- `PATCH /schedules/{id}` changes the fields given; a timing object replaces the whole timing. With `"status": "RUNNING"` it then starts the schedule and answers at once; `status` stays `RUNNING` until the run ends.
 - `DELETE /schedules/{id}` removes it from the file.
 - Replies give `status` `IDLE` and `lastError` 0; `lastRun` and `nextRun` are not given. The script password is written to the file but never returned.
 - `runOSScriptsAsUser` (system scripts and script sequences) gets 400: system scripts run as the server's user ([backups.md](backups.md) §3.4).

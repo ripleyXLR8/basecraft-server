@@ -1557,7 +1557,9 @@ fn api_schedule(cfg: &Config, s: &Json) -> Json {
         "id": id,
         "name": s["name"],
         "enabled": s["enabled"].as_bool().unwrap_or(true),
-        "status": "IDLE",
+        "status": if cfg.scheduler.as_ref().is_some_and(|x| {
+            x.is_running(s["name"].as_str().unwrap_or(""))
+        }) { "RUNNING" } else { "IDLE" },
         "lastError": 0,
     });
     if let Some(l) = s["send_email"].as_array().filter(|l| !l.is_empty()) {
@@ -1928,14 +1930,14 @@ fn kind_key(kind: &str) -> Option<&'static str> {
 }
 
 /// Creates (`id` None, `kind` one of [`kind_key`]'s), duplicates (`kind`
-/// duplicate, `id` the source), edits, runs (`"status": "RUNNING"`) or
+/// duplicate, `id` the source), edits, starts (`"status": "RUNNING"`) or
 /// deletes (`kind` delete) a schedule, through the schedule file.
 fn edit_schedules(cfg: &Config, id: Option<&str>, kind: &str, b: &Json) -> Reply {
     let path = match schedule_file(cfg) {
         Ok(p) => p,
         Err(r) => return r,
     };
-    let _one = cfg.admin_api.schedule_edit.lock();
+    let one = cfg.admin_api.schedule_edit.lock();
     let mut j = match read_file(path) {
         Ok(j) => j,
         Err(r) => return r,
@@ -2014,16 +2016,18 @@ fn edit_schedules(cfg: &Config, id: Option<&str>, kind: &str, b: &Json) -> Reply
         "admin api: schedule {new_id} {}",
         if kind.is_empty() { "changed" } else { kind }
     );
-    let shown = j["schedules"]
+    let mut shown = j["schedules"]
         .as_array()
         .and_then(|l| l.iter().find(|s| s["id"] == new_id))
         .map(|s| api_schedule(cfg, s));
+    drop(one);
     if run {
-        let name = shown
-            .as_ref()
-            .and_then(|s| s["name"].as_str())
-            .unwrap_or_default();
-        if !sched.run_named(name) {
+        let started = shown.as_mut().is_some_and(|s| {
+            let ok = sched.start_named(s["name"].as_str().unwrap_or_default());
+            s["status"] = json!("RUNNING");
+            ok
+        });
+        if !started {
             return reply(500, UNAVAILABLE, json!({}));
         }
     }

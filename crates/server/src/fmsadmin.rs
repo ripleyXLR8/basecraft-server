@@ -676,7 +676,7 @@ fn command(api: &Api, o: &Opts, w: &[String], out: &mut String) -> Result<(), St
             )?;
             row(
                 out,
-                &[format!("Schedule {} run", s(&r["schedule"]["name"]))],
+                &[format!("Schedule {} started", s(&r["schedule"]["name"]))],
             );
         }
         ("get", "serverconfig") => {

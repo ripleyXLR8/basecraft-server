@@ -62,9 +62,11 @@ Daily_2026-12-04_0000/
 - Each file is copied while its store lock is held: a commit waits for the copy, and no commit is half in it. The external container folder is copied under the same lock.
 - A file unchanged since the schedule's last run is a hard link to the previous copy, when the file system has hard links.
 - Closed files are skipped; paused ones are backed up.
-- **Verify** reads each copy back from the backup folder, opens it with BaseCraft's `fmp12` reader and runs BaseCraft's consistency check (`fmstore::recover::check`). A copy that fails is logged as an error and the run is marked failed; the copy is kept.
-- **Clone** is BaseCraft's "Save a Copy As › clone" of the copy.
-- **Keep N** (`0` keeps them all): after a run, only the N newest runs of that label stay.
+- **Verify** reads each copy back from the backup folder, opens it with BaseCraft's `fmp12` reader and runs BaseCraft's consistency check (`fmstore::recover::check`). A copy that fails is logged as an error and the run is marked failed; the copy is kept, and no older run is removed.
+- **Clone** is BaseCraft's "Save a Copy As › clone" of the copy. If the clone cannot be made the run is marked failed; the copy stays.
+- **Keep N** (`0` keeps them all): after a run whose copies are all good, only the N newest runs of that label stay (by the time their folder was written). The copies are flushed to the disk first, and the run just made is never removed. A run with a damaged copy removes nothing: as long as a file fails its check, runs add up. Without `verify` a damaged copy is not noticed.
+- A run that finds no open file to copy fails with "no open databases to back up", makes no folder and removes nothing.
+- `_InProgress` folders of the same label, left by a crash, are removed by the next run of the server (not by the command line).
 
 **What a run may write or delete.** Everything stays inside the backup folder:
 - a label is a single folder name (letters, digits, space, `-`, `_`, `.`; no separator, not starting with a dot);
@@ -89,8 +91,8 @@ basecraft-server --databases DIR --backups DIR [--schedules FILE]
 
 - `--backups` is the default backup folder.
 - The server reads commands on its standard input (its console):
-  - `backup`: an on-demand backup of every hosted file, label `Backup`, all runs kept;
-  - `run NAME`: runs schedule `NAME` at once, enabled or not;
+  - `backup`: an on-demand backup of every hosted file, label `Backup`, all runs kept (no backup schedule may be named `Backup` or `Progressive`);
+  - `run NAME`: starts schedule `NAME` at once, enabled or not;
   - `reload`: reads the schedule file again (it is also read again whenever it changes).
 - Checked with FileMaker Pro 26: a `backup` typed while a client had a record open with uncommitted typing, then committed it, gave a copy that FileMaker Pro opens, with the record as last committed; an every-minute backup schedule kept running while the client edited.
 
@@ -122,7 +124,7 @@ JSON, given with `--schedules`:
 | `enabled` | `true` by default. A disabled schedule still runs with `run NAME`. |
 | `at` | `HH:MM`, local time: the time of a daily or weekly run, the first one with `every_minutes`. Default `00:00`. |
 | `days` | Days it runs (`Sun` … `Sat`, or the full names); every day by default. Weekly = a few days. |
-| `every_minutes` | 1 to 1440: repeat from `at` to `until` (default `23:59`). |
+| `every_minutes` | 1 to 1440: repeat from `at` to `until` (default `23:59`), which is not before `at`: a window that passes midnight takes two schedules. |
 | `backup.to` | The backup folder; the server's `--backups` by default. |
 | `backup.databases` | Files to back up, with or without `.fmp12`; all hosted files by default. |
 | `backup.keep`, `verify`, `clone` | §2. |
@@ -133,7 +135,7 @@ JSON, given with `--schedules`:
 | `script.abort` | With a time limit: a run past it is aborted and its changes are not saved. |
 | `start`, `end` | `YYYY-MM-DD`: the first and last day the schedule may run. |
 | `once` | `true`: runs on `start` only, at `at` (`days` is ignored). |
-| `every_days` | 1 to 999: every N days from `start` (FileMaker Server's "every N days"). |
+| `every_days` | 1 to 999: every N days from `start`, which it needs (FileMaker Server's "every N days"). |
 | `verify.databases` | A verify schedule: the files to check (all hosted files by default), §3.2. |
 | `message.text`, `message.databases` | A message schedule, §3.3. |
 | `system_script.script`, `parameter`, `time_limit_minutes`, `abort` | A system-script schedule, §3.4. |
@@ -142,7 +144,11 @@ JSON, given with `--schedules`:
 
 A schedule has exactly one of `backup`, `script`, `verify`, `message`, `system_script` and `sequence`.
 
-Each schedule runs at most once in a minute. If the scheduler missed minutes (a long task, the computer asleep), each schedule due in them runs once when it wakes; runs missed while the server was stopped are not made up. One task runs at a time.
+Each schedule runs at most once in a minute. If the scheduler missed minutes (a long task, the computer asleep), each schedule due in them runs once when it wakes; runs missed while the server was stopped are not made up. Each schedule runs on its own thread, so a long script does not hold up a backup; a schedule still running when it is due again is skipped, with a warning. Backups wait for each other, and so do scripts of one file.
+
+A file with a wrong entry (an unknown date, a number written as text…) is refused as a whole: the server does not start with it, and a running server logs an error and keeps the schedules it has.
+
+**Clock changes.** Times are local. When daylight saving starts, a schedule due in the missing hour runs once, right after it. When it ends, repeating schedules run in both passes of the repeated hour, daily ones once. When the clock goes back by more than an hour, every schedule goes on from the new time, with a warning in the log.
 
 ### 3.1 Script schedules
 
@@ -150,7 +156,7 @@ The script runs like Perform Script on Server ([scripts.md](../protocol/scripts.
 
 Checked with FileMaker Pro 26: run while the client had the script's record open, the schedule failed with 301 and saved nothing; run again after the commit, it saved its new and edited records and the client's window showed them at once.
 
-Limit: the script engine cannot be stopped mid-script, so a run past its time limit runs to its end; with `abort` its changes are then dropped.
+With `abort`, a run past its time limit ends before its next step and its changes are not saved; a single long step still goes to its end. Without it the run goes on and a warning is logged when it ends. The time spent waiting for another script of the file does not count. Closing the file ends the run too. A step's errors are logged one by one ([scripts.md](../protocol/scripts.md) §5).
 
 ### 3.2 Verify schedules
 

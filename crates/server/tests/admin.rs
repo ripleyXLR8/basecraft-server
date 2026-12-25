@@ -399,7 +399,7 @@ fn schedules_round_trip_through_the_file() {
     );
     assert_eq!(st, 200);
     assert_eq!(loaded(&t)[2], ("Nightly".to_string(), false));
-    let (st, _) = call(
+    let (st, j) = call(
         t.addr,
         "PATCH",
         "/schedules/3",
@@ -407,6 +407,15 @@ fn schedules_round_trip_through_the_file() {
         Some(json!({"status": "RUNNING"})),
     );
     assert_eq!(st, 200);
+    // Answered at once; the run goes on by itself.
+    assert_eq!(j["response"]["schedule"]["status"], "RUNNING");
+    for _ in 0..500 {
+        let (_, j) = call(t.addr, "GET", "/schedules/3", &tok, None);
+        if j["response"]["schedule"]["status"] == "IDLE" {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let backups = t.dir.with_extension("backups");
     assert!(
         ok(std::fs::read_dir(&backups)).count() > 0,
