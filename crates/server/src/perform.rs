@@ -2243,7 +2243,7 @@ mod tests {
     /// file again for each record.
     #[test]
     fn long_commit_lists_are_judged_at_once() {
-        const N: u32 = 3_000;
+        const N: u32 = 1_000;
         let t = with_scripts("sec-long");
         let key = vec![vec![17], vec![5], vec![1], vec![0xf1]];
         let mut scan = std::time::Duration::MAX;
@@ -2261,7 +2261,14 @@ mod tests {
             }
         }
         let mut v = t.session("view");
-        let list = [0x01, 0x03, 0x03].repeat(N as usize);
+        // Deletions of records 3 to N + 2 (a record listed twice counts once).
+        let ids = (3..N + 3).map(|id| fmstore::stream::Event::Value {
+            key: fmp12::save::path_elem(id),
+            value: vec![3],
+            flags: 0,
+        });
+        let list =
+            fmstore::stream::encode(&ids.collect::<Vec<_>>()).unwrap_or_else(|e| panic!("{e:?}"));
         let at = Instant::now();
         assert_eq!(t.commit(&mut v, &list), DONE);
         let took = at.elapsed();
