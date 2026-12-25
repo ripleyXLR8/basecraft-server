@@ -279,6 +279,8 @@ Joins with `≠`, `<`, `≤`, `>` and `≥` compare index keys (which sort as th
 
 Value-list steps read the field's values (the stored ones, or an unstored calculation's results), compute their index keys with BaseCraft's index code, keep the lowest record per key and write the rows as in §8.
 
+Fields the account has no access to match nothing, give no value list row and no summary ([security.md](../admin/security.md) §2.12).
+
 Not done: unstored calculations that read related fields, globals or summaries (they read as empty), kind 9 on timestamp fields, time and timestamp fields without an index, weighted averages, sub-totaled fractions and restarted running totals (computed as plain ones), and opcodes not seen.
 
 ## 10. Replay against FileMaker Server's replies

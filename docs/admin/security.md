@@ -140,6 +140,7 @@ The rights below are those of the account's privilege set. How FileMaker Server 
 | Door | Check |
 |---|---|
 | Port 5003, record commands (create, next serial number, commit, delete, container data) | the set's create, edit and delete rights on the table, and its rights on the fields changed (see below for fields that enter their own value). Rights limited by a calculation are let through: the calculation is not evaluated here |
+| Port 5003, downloads and queries | fields without access, and every field of a table whose records cannot be viewed, are left out, with the exceptions of §2.12 |
 | Port 5003, structure commands, and `QUERY` steps that write | [Full Access] |
 | Scripts, at every door | a script the set has no access to does not run; the Data API and OData do not list it |
 | Data API | a layout the set has no access to is missing (105); one whose records are view only refuses changes, and one whose records have no access refuses record reads and finds too, also as `layout.response` |
@@ -147,7 +148,7 @@ The rights below are those of the account's privilege set. How FileMaker Server 
 Exceptions and open points at port 5003:
 
 - **Fields that enter their own value.** An account without the right to modify such a field may still send a value for it, and the value is not compared with what the field would enter. In a new record: every calculation and summary field, and every field with an auto-enter option. In a record the file already has: calculations and summaries, modification stamps, "last visited" values, lookups and auto-enter calculations only; creation stamps, serial numbers and constants are held to the field's rights.
-- **Scripts with full access privileges.** An account that may run a script set to run with full access privileges is not held to the record rights: the script's commits are taken to arrive as the account's own (to verify), and cannot be told from others.
+- **Scripts with full access privileges.** An account that may run a script set to run with full access privileges is not held to the record rights: the script's commits are taken to arrive as the account's own (to verify), and cannot be told from others. For the same reason nothing is left out of what it reads (§2.12).
 - **Fonts.** The one `QUERY` insertion seen in the protocol captures adds a font record to `[25]` (schema.md §1). It needs [Full Access] like the others. Whether FileMaker Pro sends it for a data entry account, when text is styled with a font new to the file, is (to verify); that account would get error 9.
 
 ### 2.11 Limits before a login
@@ -159,6 +160,50 @@ Exceptions and open points at port 5003:
 - FileMaker Pro's container uploads (`/fmws`) need a session logged in to a file; it lists that session's files only (all with `--list-all-files`), and a session can insert only what it uploaded itself.
 - The log holds no query string of a request, and only the lengths of script parameters and results.
 - The settings, schedule, administrator, key and certificate files are written with mode 600 on Unix, from their creation.
+
+### 2.12 What a FileMaker Pro client may read (port 5003)
+
+FileMaker Pro reads whole records and applies the account's rights itself: public Claris documentation says the user "will see `<No Access>` instead of the field data", and can still browse records they may not view. No capture shows an account with a field or a table without access, so what FileMaker Server sends it is (to verify). basecraft-server leaves out what nothing in the file shows FileMaker Pro to need.
+
+**What sends data.** Every reply that carries record data, and what is done there for a hidden field:
+
+| Path | Hidden field |
+|---|---|
+| `0x5A`, `0x0F` (a record, a table, the whole file, one value; also in pieces), `0x5C` kinds 0 and 1 | the value is missing, as an empty field is. The record's node and modification count stay |
+| the same, on an index `[T].[1].[F]` or a global value `[T].[8]` | missing |
+| the same, on a stored container `[T].[31].[5].[id]`; `0x5F` for its file outside the database | missing (`0x5F`: error 9), when only hidden container fields use it. The record keeps the container's id: the client counts uses with it (containers.md §5) |
+| `0x56` find, join, projection | the field matches as if it were empty in every record |
+| `0x56` summary, value list | an empty value; no row |
+| `0x56` step `2a`, `29` | an empty value; not there |
+| `0x59` and lock replies, notifications, `[T].[13]`, `[TO].[7]` | no value in them: record ids and modification counts, sent as before (the user still browses the records) |
+| `0x1E`, Data API, OData | the server applies the rights itself |
+
+**Hidden fields.** A field set to "no access", and every field of a table whose records have "no access" for viewing, unless:
+
+1. the account has [Full Access], or may run a script set to run with full access privileges. The script reads on the client, and its reads cannot be told from others: **one such script open to the account and nothing is left out for it**;
+2. the file's structure reads the field: match or sort field of a relationship, formula of a field, of a custom function or of a record limit, lookup source, summary, value list; or its name is in a text of one of those formulas (`Evaluate`, `GetField`, `ExecuteSQL`). The same for relationships, formulas and value lists of the other files hosted at the login. If a formula cannot be read, nothing is left out of the file;
+3. the field is validated as unique or existing (the client asks the host for duplicates);
+4. the field is computed by the client when it writes the record: stored calculations, lookups, auto-enter calculations, modification stamps, "last visited". Without the old value the client could write a wrong one.
+
+A name put together by a formula while it runs, and a file that is not hosted here but uses the field in a relationship, are not seen by rule 2.
+
+**Writing back.** A client sends back the whole record as it has it. At `COMMIT_RECORDS`, a value of the stored record that the client neither sends nor lists as changed is kept, for every account: a client logged in again with another account may still hold a record without its hidden fields. A hidden field the account may not modify keeps its value whatever is sent, and the reply does not tell. (that FileMaker Pro lists every field a user empties: to verify, experiment 7)
+
+**Still sent (open):** the fields of rules 1 to 4; records whose viewing is limited by a calculation (the engine could evaluate it, at one evaluation per record and per command, but whether FileMaker Pro takes a record without values for one it may not view is not known); container ids and their MD5; the names and definitions of everything in the structure.
+
+**Not checked with FileMaker Pro 26.** Experiments, each with FileMaker Pro 26 against FileMaker Server 26 first (what it sends), then against basecraft-server (what the user sees), the traffic captured on port 5003. File `Rights.fmp12`: table Contacts (Id serial, Name, Secret text, Pic container; three records, Secret = `S-one`, `S-two`, `S-three`), table Private (Note; two records), a layout for each table with all its fields, no script. Account `lim` (test123), set "Limited": Contacts all rights but Secret and Pic "no access"; Private no view, create, edit nor delete; `fmapp`.
+
+1. **Browse.** Log in as `lim`, go through both layouts, sort Contacts by Name, close. Look for `S-one` (SCSU XOR `5A`) in the replies to `0x5A` and `0x5C`. On FileMaker Server: is it there? On basecraft-server it must not be; expected on screen: `<No Access>` in Secret, Pic and Note, three and two records counted, no alert, no repeated download of a record.
+2. **Edit and commit.** As `lim`, change Name of record 1, commit; open the file as Admin on another machine: Secret must be `S-one`. On the wire: which fields does `0x0E` hold, and which does the set of `0x46` list?
+3. **Log in again.** In the window of step 2, run Re-Login as Admin (script step, script open to Admin only). Does the client download the records again, or show Secret empty? Then change Name and commit: Secret must stay. If it shows empty, a `0x201` on `[T].[5]` after the LOGIN is the thing to try next.
+4. **Calculation on a hidden field.** Add `Shown = Upper ( Secret )`, unstored, visible to `lim`, then the same stored. What does `lim` see in Shown on FileMaker Server, and is Secret in the replies? If FileMaker Pro shows nothing or never gets Secret, rule 2 can drop formulas.
+5. **Relationship on a hidden field.** Relate Contacts::Secret to a table Orders with a field Code, portal on the Contacts layout. As `lim`: are there rows? Does the join step name Secret, and does its input hold a key? If there are no rows, rule 2 can drop match fields. Again with the relationship in a second file, not hosted.
+6. **Script with full access privileges.** Add a script "Peek", set to run with full access privileges, `Show Custom Dialog [ Contacts::Secret ]`, executable by `lim`. As `lim`, browse, then run it. Is Secret in the replies before the script runs? Does the client download the record again when it runs, and does anything in the command header or stack differ then? If so, rule 1 can be limited to those commands, and its commits as well.
+7. **Emptied field.** As Admin, delete the text of Name in record 2 with the keyboard, commit; again with Set Field `""`, Replace Field Contents and Import over existing records. Is Name's id in the set of `0x46` each time? If not, the rule of "Writing back" would keep the old text: it must then hold only for fields some set hides.
+8. **Limit by calculation.** Give `lim` view of Contacts limited to `Name ≠ "Grace"`. As `lim`, browse and find. Are the values of Grace's record in the replies of FileMaker Server; what does its reply hold instead; is the record in the results of a find on Name?
+9. **Containers.** As `lim`, show record 1 with a picture in Pic; then give `lim` the right to delete, and delete the record. Is the container's id in the record's download, is its data asked for, and is `0x57` −1 sent?
+10. **Records that can be created but not viewed.** Give `lim` create on Private. As `lim`, create a record with a Note and commit. Is the record downloaded again, and what does it hold? Again with Note validated as unique, for a value already used: which program is sent, and is the value refused?
+11. **Stored calculation and lookup without access.** Set `Hash = Secret & Name` (stored) to "no access", then as `lim` change Name. Is Hash in `0x0E`? If it is computed by the host or always sent, rule 4 can drop stored calculations.
 
 ## 3. Server certificate (SEC-02)
 

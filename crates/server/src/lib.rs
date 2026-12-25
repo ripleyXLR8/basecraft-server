@@ -21,6 +21,7 @@ pub mod mail;
 pub mod notify;
 pub mod odata;
 pub mod perform;
+pub mod rights;
 pub mod schedule;
 pub mod scripts;
 pub mod settings;

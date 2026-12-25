@@ -13,6 +13,7 @@ use crate::auth;
 use crate::hosting::{FileState, Host, Hosted};
 use crate::lockout::{self, Lockout};
 use crate::notify::{self, Outbox};
+use crate::rights::{self, View};
 use crate::stack::{self, Header, Key, Pop, Push, show};
 use crate::store::{self, Change, Found, Upload};
 
@@ -81,6 +82,9 @@ struct Open {
     // ponytail: kept in memory for the session's life, as the host needs
     // them for each Perform Script on Server.
     creds: Option<(String, String)>,
+    /// (table, field) that the other hosted files mention, read at the
+    /// login (`rights::View`).
+    external: BTreeSet<(u32, u32)>,
     /// `UPLOAD_LIST_TO_TEMP` entries (absolute paths) until the commit.
     uploads: Vec<Entry>,
     /// Keys replaced by `UPLOAD_TO_HOST` since their lock: notified at UNLOCK.
@@ -253,6 +257,14 @@ impl Session {
         self.open.get(&file)?.login.as_ref()
     }
 
+    /// What the account of this session does not get of `file`.
+    fn view(&self, st: &mut store::Store, file: u32) -> View {
+        match self.open.get(&file) {
+            Some(o) => View::new(st, o.login.as_ref(), &o.external),
+            None => View::default(),
+        }
+    }
+
     fn logged_in(&self, file: u32) -> bool {
         self.login(file).is_some()
     }
@@ -272,8 +284,8 @@ const DELETE: fn(&RecordAccess) -> Level = |a| a.delete;
 /// change `fields` there. The host does not rely on the client for this
 /// (what FileMaker Pro and FileMaker Server check is to verify). An action
 /// limited by a calculation passes.
-// ponytail: limiting calculations are not evaluated, and reads are not
-// filtered; both need the record's values at each command.
+// ponytail: limiting calculations are not evaluated; that needs the
+// record's values at each command. Reads: `rights::View`.
 fn may(
     st: &store::Store,
     login: Option<&Login>,
@@ -301,7 +313,7 @@ fn may(
 /// A field whose value can change without the user typing it, in a new
 /// record or in one the file has: the account needs no right on it. The
 /// value itself is not checked.
-fn enters_itself(f: &fmp12::schema::Field, new: bool) -> bool {
+pub(crate) fn enters_itself(f: &fmp12::schema::Field, new: bool) -> bool {
     use fmp12::schema::AutoStamp::*;
     f.kind() != fmp12::schema::FieldKind::Normal
         || f.auto_lookup()
@@ -405,11 +417,11 @@ pub fn perform(host: &Arc<Host>, s: &mut Session, server: &str, peer: &str, cmd:
             Some(code(0))
         }
         (op, Some(f)) if s.logged_in(f.id) => match op {
-            0x5C => download_list(f, &mut p),
+            0x5C => download_list(f, s, &mut p),
             0x58 => upload_binary(f, s, &mut p),
             0x57 => adjust_refcount(f, s, &mut p),
             0x61 => verify_container(f, &mut p),
-            0x5F => download_file(f, &mut p),
+            0x5F => download_file(f, s, &mut p),
             0x56 => query(f, s, &mut p),
             0x59 => compare_mod_counts(f, &mut p),
             0x3C | 0x3D => lock(host, f, s, op, &mut p),
@@ -648,12 +660,19 @@ fn login(host: &Host, f: &Hosted, s: &mut Session, p: &mut Pop) -> Option<Vec<u8
         Ok(_) => host.lockout.succeeded(&lk),
         Err(_) => {}
     }
+    let external = match &result {
+        Ok((true, sess)) if !sess.full_access() => mentioned_elsewhere(host, f),
+        _ => BTreeSet::new(),
+    };
     let open = s.open.entry(f.id).or_default();
     match result {
         Ok((true, sess)) => {
             let set = sess.privileges().id;
             eprintln!("  login to {:?} ok, privilege set {set}", f.name);
             open.login = Some(sess);
+            open.external = external;
+            // A download begun by another account does not go on.
+            open.partial = None;
             open.creds = Some((account.clone(), password.clone()));
             if let Ok(mut u) = host.users.lock() {
                 u.insert(s.owner, format!("{user} ({account})"));
@@ -686,6 +705,20 @@ fn login(host: &Host, f: &Hosted, s: &mut Session, p: &mut Pop) -> Option<Vec<u8
     }
 }
 
+/// The fields of `f` that the other hosted files mention in relationships,
+/// formulas and value lists. One file is locked at a time.
+fn mentioned_elsewhere(host: &Host, f: &Hosted) -> BTreeSet<(u32, u32)> {
+    let mut out = BTreeSet::new();
+    let others = host.files.iter().filter(|o| o.id != f.id);
+    for o in others.filter(|o| o.state() != FileState::Closed) {
+        let Ok(mut st) = o.lock_store() else { continue };
+        let m = st.mentions();
+        drop(st);
+        out.extend(m.of_file(&f.name));
+    }
+    out
+}
+
 /// Over the HTTPS tunnel the LOGIN user name is followed by U+E000 (the
 /// character around the host in `OPEN_FILE`) and the client's own IP
 /// address (https-tunnel.md §4): the name, and that address.
@@ -715,7 +748,11 @@ fn download(f: &Hosted, s: &mut Session, h: &Header, p: &mut Pop) -> Option<Vec<
     };
     let found = match begun {
         Some((_, b, marks, _)) => Found::Node(b, marks),
-        None if s.logged_in(h.file) || public => f.lock_store().ok()?.download(&key),
+        None if s.logged_in(h.file) || public => {
+            let mut st = f.lock_store().ok()?;
+            let view = s.view(&mut st, h.file);
+            st.download_as(&key, &view)
+        }
         None => Found::Missing,
     };
     let mut more = false;
@@ -795,19 +832,20 @@ fn piece<'a>(b: &'a [u8], marks: &[usize], from: usize, room: usize) -> (&'a [u8
 /// `0x5C`: records of a node, by id (kind 0), or the values of a node
 /// that a list of keys names (kind 1: a stored container's streams
 /// without its data, containers.md §3).
-fn download_list(f: &Hosted, p: &mut Pop) -> Option<Vec<u8>> {
+fn download_list(f: &Hosted, s: &Session, p: &mut Pop) -> Option<Vec<u8>> {
     let kind = p.u8()?;
     let base = p.key()?;
     p.u8()?;
     let list = p.block()?;
     store::check_stream(&[], list).ok()?;
-    let st = f.lock_store().ok()?;
+    let mut st = f.lock_store().ok()?;
+    let view = s.view(&mut st, f.id);
     let b = if kind == 1 {
         let keys = store::parse_stream(&[], list).ok()?;
-        crate::containers::select(&st.entries, &base, &keys)
+        crate::containers::select(&st.entries, &base, &keys, &view)
     } else {
         let ids = store::ids_in([list]);
-        st.download_list(&base, &ids)
+        st.download_list(&base, &ids, &view)
     };
     eprintln!(
         "  download list {} kind {kind} -> {} octets",
@@ -891,17 +929,26 @@ fn verify_container(f: &Hosted, p: &mut Pop) -> Option<Vec<u8>> {
 /// size, u32, u64 offset, the folder (components ended by U+E000), the
 /// file name, its MD5 in hex, the table key, the container id. The reply
 /// is the octets, their u32 count and u16 error 0.
-fn download_file(f: &Hosted, p: &mut Pop) -> Option<Vec<u8>> {
+fn download_file(f: &Hosted, s: &Session, p: &mut Pop) -> Option<Vec<u8>> {
     let max = p.u32()? as usize;
     p.u32()?;
     let offset = p.u64()?;
     let folder = p.text()?.replace('\u{E000}', "/");
     let name = p.text()?;
-    match f
-        .lock_store()
-        .ok()?
-        .read_external(&folder, &name, offset, max)
-    {
+    let mut st = f.lock_store().ok()?;
+    let view = s.view(&mut st, f.id);
+    if view.hides_items() {
+        // The file must be the one of the container the request names.
+        p.text()?;
+        let table = p.key()?.into_iter().next()?;
+        let id = p.key()?.into_iter().next()?;
+        let item = vec![table.clone(), vec![31], vec![5], id.clone()];
+        if view.hides_item(&table, &id) || !st.is_external_of(&item, &folder, &name) {
+            eprintln!("  file {folder}{name} refused: privileges");
+            return Some(code(err::NO_PRIVILEGE));
+        }
+    }
+    match st.read_external(&folder, &name, offset, max) {
         Ok(b) => {
             eprintln!("  file {folder}{name} from {offset} -> {} octets", b.len());
             Some(Push::default().raw(&b).u32(b.len() as u32).u16(0).done())
@@ -933,7 +980,9 @@ fn query(f: &Hosted, s: &Session, p: &mut Pop) -> Option<Vec<u8>> {
         return Some(code(err::NO_PRIVILEGE));
     }
     let b = if changes.is_empty() {
-        f.lock_store().ok()?.query(&program)?
+        let mut st = f.lock_store().ok()?;
+        let view = s.view(&mut st, f.id);
+        st.query_as(&program, &view)?
     } else {
         let Some(mut st) = f.lock_for_write() else {
             return Some(code(err::FILE_LOCKED));
@@ -1210,6 +1259,13 @@ fn commit(host: &Host, f: &Hosted, s: &mut Session, h: &Header, p: &mut Pop) -> 
     }
     let t = std::time::Instant::now();
     let l = open.login.as_ref();
+    let view = View::new(&mut st, l, &open.external);
+    for c in changes.iter().filter(|c| !c.delete) {
+        let rec = vec![c.table.clone(), vec![5], fmp12::save::path_elem(c.record)];
+        let node = list.iter().filter(|e| e.path == rec);
+        let changed = store::ids_in(node.map(|e| e.item.as_slice()));
+        rights::keep_unsent(&st, &mut open.uploads, &rec, &changed, &view, l);
+    }
     let full = l.is_some_and(Login::full_access);
     let tables = if full {
         Vec::new()
@@ -3712,5 +3768,342 @@ mod tests {
         assert!(!t.host.files[0].store.is_poisoned());
         let f = fmp12::File::open(t.dir.join("Test.fmp12")).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(f.unreached_leaves(), 0);
+    }
+
+    /// The set "No city" without access to City, the set "View" without
+    /// access to the records of any table.
+    fn restrict(t: &T) {
+        let mut st = t.host.files[0]
+            .lock_store()
+            .unwrap_or_else(|e| panic!("{e}"));
+        for s in st.security.sets.iter_mut() {
+            match s.name.as_str() {
+                "No city" => {
+                    for a in s.tables.values_mut() {
+                        a.fields.insert(t.fx.city, NO_ACCESS);
+                    }
+                }
+                "View" => s.records = Some(RecordAccess::NONE),
+                _ => {}
+            }
+        }
+    }
+
+    fn holds(reply: &[u8], text: &str) -> bool {
+        let t = fmp12::save::encode_text(text);
+        reply.windows(t.len()).any(|w| w == t)
+    }
+
+    /// `0x5C` of `base`: records by id (kind 0) or values by key (kind 1).
+    fn list_of(t: &T, s: &mut Session, base: &[Vec<u8>], kind: u8, list: &[u8]) -> Vec<u8> {
+        let mut st = Push::default();
+        st.data(list).raw(&[0; 16]).u16(0xffff).u8(0);
+        st.key(base).u8(kind);
+        t.run(s, 0x5C, &st.done())
+    }
+
+    fn comp(p: &[&[u8]]) -> Vec<u8> {
+        p.iter()
+            .flat_map(|c| [&[c.len() as u8][..], c].concat())
+            .collect()
+    }
+
+    /// A program of one step, with `input` as its node `[2]`.
+    fn ask(t: &T, s: &mut Session, step: &[(u32, Vec<u8>)], input: &[u8]) -> Vec<u8> {
+        let mut b = vec![0x80, 0x20, 1, 0x80, 0x20, 1, 0x80];
+        for (key, data) in step {
+            b.extend(fmp12::write::encode(&Item::Kv {
+                key: *key,
+                data: data.clone(),
+            }));
+        }
+        b.extend([0x40, 0x40]);
+        b.extend(input);
+        b.push(0x40);
+        let mut st = Push::default();
+        st.data(&b).raw(&[0; 16]).u16(0xffff).u8(0);
+        t.run(s, 0x56, &st.done())
+    }
+
+    /// Every way to read a record's City: the replies of `account`.
+    fn city_replies(t: &T, account: &str) -> Vec<(&'static str, Vec<u8>)> {
+        let mut s = t.session(account);
+        let (tp, city) = (t.table(), fmp12::save::path_elem(t.fx.city));
+        let rec = vec![tp.clone(), vec![5], vec![1]];
+        let value = [&rec[..], std::slice::from_ref(&city)].concat();
+        let mut out = vec![
+            ("record", t.download(&mut s, &rec)),
+            ("records", t.download(&mut s, &rec[..2])),
+            ("table", t.download(&mut s, &rec[..1])),
+            ("file", t.download(&mut s, &[])),
+            ("value", t.download(&mut s, &value)),
+        ];
+        let mut st = Push::default();
+        st.raw(&DONE[..22]).u8(0).key(&rec);
+        out.push(("0x0F", t.run(&mut s, 0x0F, &st.done())));
+        let ids = [0x80, 0, 1, 0x40];
+        out.push(("list", list_of(t, &mut s, &rec[..2], 0, &ids)));
+        let keys = [&[0x80, 0][..], &city, &[0x40]].concat();
+        out.push(("values", list_of(t, &mut s, &rec, 1, &keys)));
+        // `0x2A` of the value.
+        let step = [
+            (0, vec![0x2a]),
+            (1, comp(&[&tp, &[5], &[1], &city])),
+            (2, comp(&[&[3], &[1]])),
+        ];
+        out.push(("step 2a", ask(t, &mut s, &step, &[])));
+        out
+    }
+
+    /// A field without access, and the records of a table that cannot be
+    /// viewed, leave the host in no reply; the records' ids do.
+    #[test]
+    fn values_without_access_stay_on_the_host() {
+        let t = setup("read-hidden");
+        restrict(&t);
+        for (what, r) in city_replies(&t, "user") {
+            assert!(holds(&r, "London"), "{what}");
+        }
+        for (what, r) in city_replies(&t, "nocity") {
+            assert!(!holds(&r, "London"), "{what}");
+            let whole = ["record", "records", "table", "file", "0x0F", "list"];
+            assert_eq!(holds(&r, "Ada"), whole.contains(&what), "{what}");
+        }
+        for (what, r) in city_replies(&t, "view") {
+            assert!(!holds(&r, "London") && !holds(&r, "Ada"), "{what}");
+        }
+        // The record is there, without values: its marker and two pops.
+        let mut v = t.session("view");
+        let r = t.download(&mut v, &[t.table(), vec![5], vec![1]]);
+        assert_eq!(r[..2], [0x80, 0x40]);
+        // Its ids, for the record count.
+        let ids = [t.table(), vec![13]];
+        let mut a = t.session("Admin");
+        assert_eq!(t.download(&mut v, &ids), t.download(&mut a, &ids));
+
+        // Matching the value would tell it: a find on "London", a join, the
+        // value list and the index answer as if the field were empty.
+        let (tp, city) = (t.table(), fmp12::save::path_elem(t.fx.city));
+        let london = fmstore::index::index_key(
+            "London",
+            fmstore::index::Lang::English,
+            fmstore::index::Sub::Whole,
+        )
+        .unwrap_or_default()
+        .remove(0)
+        .key;
+        let key = |k: &[u8]| [&[k.len() as u8 + 1, k.len() as u8][..], k].concat();
+        let finder = [
+            vec![0, 1, 0],
+            key(&tp),
+            key(&city),
+            vec![0, 1],
+            key(&london),
+            vec![1, 0],
+        ]
+        .concat();
+        let request = [
+            vec![0x20, 2, 0x80, 0x20, 1, 0x80],
+            fmp12::write::encode(&Item::Kv {
+                key: 1,
+                data: finder,
+            }),
+            vec![0x40, 0x40],
+        ]
+        .concat();
+        let find = [
+            (0, vec![0x0a]),
+            (1, comp(&[&[2], &[1]])),
+            (2, comp(&[&[3], &[2]])),
+            (5, comp(&[&tp])),
+        ];
+        let list = [
+            (0, vec![0x13]),
+            (2, comp(&[&[3], &[1]])),
+            (5, comp(&[&tp])),
+            (9, comp(&[&city])),
+        ];
+        let index = [tp.clone(), vec![1], city.clone()];
+        let mut n = t.session("nocity");
+        let hits = |r: &[u8]| r[..6] != [0x80, 0x20, 2, 0x80, 0x40, 0x40];
+        assert!(hits(&ask(&t, &mut a, &find, &request)));
+        assert!(!hits(&ask(&t, &mut n, &find, &request)));
+        let utf8 = |r: &[u8]| r.windows(6).any(|w| w == b"London");
+        assert!(utf8(&ask(&t, &mut a, &list, &[])));
+        assert!(!utf8(&ask(&t, &mut n, &list, &[])));
+        let missing = [&DONE[..22], &[0; 6]].concat();
+        assert_ne!(t.download(&mut a, &index), missing);
+        assert_eq!(t.download(&mut n, &index), missing);
+    }
+
+    /// An account with full access gets each node octet for octet as the
+    /// file holds it, whatever the other sets hide; so does one that may
+    /// run a script with full access privileges.
+    #[test]
+    fn full_access_downloads_are_unchanged() {
+        let t = with_scripts("read-full");
+        let mut before = city_replies(&t, "Admin");
+        before.extend(city_replies(&t, "nocity"));
+        restrict(&t);
+        let admin = city_replies(&t, "Admin");
+        assert!(admin == before[..admin.len()]);
+        assert!(city_replies(&t, "nocity") != before[admin.len()..]);
+        let nodes: BTreeSet<Key> = t.host.files[0]
+            .lock_store()
+            .map(|st| st.entries.iter().map(|e| e.path.clone()).collect())
+            .unwrap_or_else(|e| panic!("{e}"));
+        let mut a = t.session("Admin");
+        for k in nodes {
+            let r = t.download(&mut a, &k);
+            let st = t.host.files[0]
+                .lock_store()
+                .unwrap_or_else(|e| panic!("{e}"));
+            let es = st.entries.iter().filter(|e| e.path.starts_with(&k));
+            let want = store::stream(es, k.len());
+            assert!(r.starts_with(&want), "{}", show(&k));
+        }
+        if let Ok(mut st) = t.host.files[0].lock_store() {
+            st.elevated = vec![1];
+        }
+        assert!(city_replies(&t, "nocity") == before[admin.len()..]);
+    }
+
+    /// The city stored in record 1.
+    fn city_of(t: &T) -> Option<String> {
+        let st = t.host.files[0]
+            .lock_store()
+            .unwrap_or_else(|e| panic!("{e}"));
+        let rec = [t.table(), vec![5], vec![1]];
+        st.value(&rec, t.fx.city).map(|v| fmp12::text(&v))
+    }
+
+    /// A client sends the whole record it has: the fields it did not get
+    /// keep their values.
+    #[test]
+    fn a_partial_record_does_not_erase_hidden_fields() {
+        let t = setup("read-commit");
+        restrict(&t);
+        let (id, name, city) = (t.fx.id, t.fx.name, t.fx.city);
+        let london = Some("London".to_string());
+        let mut n = t.session("nocity");
+        t.upload_record(&mut n, 1, &[(id, "1"), (name, "Ada L.")]);
+        assert_eq!(t.commit(&mut n, &edited(1, name)), DONE);
+        assert_eq!(city_of(&t), london);
+        // Said to be cleared, or guessed: it stays, and the reply does not
+        // tell whether the guess was right.
+        t.upload_record(&mut n, 1, &[(id, "1"), (name, "Ada")]);
+        assert_eq!(t.commit(&mut n, &edited(1, city)), DONE);
+        assert_eq!(city_of(&t), london);
+        for guess in ["Paris", "London"] {
+            t.upload_record(&mut n, 1, &[(id, "1"), (name, "Ada"), (city, guess)]);
+            assert_eq!(t.commit(&mut n, &edited(1, city)), DONE);
+            assert_eq!(city_of(&t), london);
+        }
+        // The same client, logged in again with full access, still holds
+        // the partial record.
+        assert_eq!(t.login(&mut n, "Admin", "test123")[..3], [0, 9, 1]);
+        t.upload_record(&mut n, 1, &[(id, "1"), (name, "Ada B.")]);
+        assert_eq!(t.commit(&mut n, &edited(1, name)), DONE);
+        assert_eq!(city_of(&t), london);
+        // A field it lists as changed is cleared as before.
+        t.upload_record(&mut n, 1, &[(id, "1"), (name, "Ada B.")]);
+        assert_eq!(t.commit(&mut n, &edited(1, city)), DONE);
+        assert_eq!(city_of(&t), None);
+    }
+
+    /// The test file rewritten by `edit` before it is hosted.
+    fn rebuilt(tag: &str, edit: impl Fn(&mut fmp12::schema_edit::Editor, &common::Fixture)) -> T {
+        let (dir, fx) = common::build(tag);
+        let path = dir.join("Test.fmp12");
+        let file = fmp12::File::open(&path).unwrap_or_else(|e| panic!("{e}"));
+        let mut ed = fmp12::schema_edit::Editor::open(&file).unwrap_or_else(|e| panic!("{e}"));
+        edit(&mut ed, &fx);
+        let bytes = ed.finish().unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(&path, bytes).unwrap_or_else(|e| panic!("{e}"));
+        let host = Host::open_dir(&dir, || 0x8786_5d2f).unwrap_or_else(|e| panic!("{e}"));
+        let host = Arc::new(host);
+        T { host, fx, dir }
+    }
+
+    /// Fields that FileMaker Pro may need to compute something else go on
+    /// being sent (to verify; docs/admin/security.md §2.10).
+    #[test]
+    fn fields_the_structure_reads_are_sent() {
+        use fmp12::schema::DataType::Text;
+        use fmp12::schema_edit::FieldSpec;
+        let long = format!("/* {} */ Upper ( City )", "x".repeat(3000));
+        for (tag, formula) in [
+            ("read-calc", "Upper ( City )"),
+            ("read-long", long.as_str()),
+            ("read-text", "Evaluate ( \"Upper ( CITY )\" )"),
+        ] {
+            let t = rebuilt(tag, |ed, fx| {
+                ed.add_field(fx.table, &FieldSpec::calculated("Up", Text, formula))
+                    .unwrap_or_else(|e| panic!("{e}"));
+            });
+            restrict(&t);
+            for (what, r) in city_replies(&t, "nocity") {
+                assert!(holds(&r, "London"), "{tag} {what}");
+            }
+        }
+        // Validated as unique: the client asks the host for duplicates.
+        let t = rebuilt("read-unique", |ed, fx| {
+            let mut spec = FieldSpec::new("Badge", Text);
+            spec.validation.unique = true;
+            ed.add_field(fx.table, &spec)
+                .unwrap_or_else(|e| panic!("{e}"));
+        });
+        restrict(&t);
+        let mut st = t.host.files[0]
+            .lock_store()
+            .unwrap_or_else(|e| panic!("{e}"));
+        let sess = st
+            .security
+            .login("view", "test123")
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        let view = View::new(&mut st, Some(&sess), &BTreeSet::new());
+        assert!(view.hides(&t.table(), t.fx.city));
+        assert!(!view.hides(&t.table(), t.fx.city + 1));
+    }
+
+    /// A match field of a relationship in another hosted file is sent.
+    #[test]
+    fn fields_other_hosted_files_match_on_are_sent() {
+        let (dir, fx) = common::build("read-other");
+        let path = dir.join("Test.fmp12");
+        let mut bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{e}"));
+        let source = fmstore::occurrences::add_source(
+            &mut bytes,
+            "Contacts file",
+            &[fmstore::occurrences::SourcePath::file("test")],
+            fmstore::tables::Author {
+                user: "",
+                account: "",
+            },
+            Default::default(),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        let file = fmp12::File::from_bytes(bytes).unwrap_or_else(|e| panic!("{e}"));
+        let mut ed = fmp12::schema_edit::Editor::open(&file).unwrap_or_else(|e| panic!("{e}"));
+        let to = fmp12::graph::table_occurrences(&file).unwrap_or_default()[0].id;
+        let far = ed
+            .add_occurrence(fx.table, "Far")
+            .unwrap_or_else(|e| panic!("{e}"));
+        ed.add_relationship(&fmp12::schema_edit::RelationshipSpec::equal(
+            to, fx.name, far, fx.city,
+        ))
+        .unwrap_or_else(|e| panic!("{e}"));
+        ed.set_occurrence_source(far, source, fx.table, "Far")
+            .unwrap_or_else(|e| panic!("{e}"));
+        let bytes = ed.finish().unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(dir.join("Zeta.fmp12"), bytes).unwrap_or_else(|e| panic!("{e}"));
+        let host = Host::open_dir(&dir, || 0x8786_5d2f).unwrap_or_else(|e| panic!("{e}"));
+        let host = Arc::new(host);
+        assert_eq!(host.files[0].name, "Test.fmp12");
+        let t = T { host, fx, dir };
+        restrict(&t);
+        for (what, r) in city_replies(&t, "nocity") {
+            assert!(holds(&r, "London"), "{what}");
+        }
     }
 }

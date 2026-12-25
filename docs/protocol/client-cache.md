@@ -67,3 +67,5 @@ Against basecraft-server, FileMaker Pro 26 writes a cache but never uses it: eve
 3. `0x59` answered as in §3: catalogue counts, missing nodes as 0, changed records listed (with value 1 like FileMaker Server, once §3.2 is settled).
 
 basecraft-server does 1 (the u64 is derived from the file name and `[2]` key 254, so it stays across restarts and differs for another file) and 3 (a changed record the host has comes back with value 1; one the host lacks with 0). 2 is still open.
+
+Before 2 is solved: basecraft-server leaves values out of the records it sends to some accounts ([security.md](../admin/security.md) §2.12) with the record's own modification count. A cache written under such an account and accepted under another would show those fields empty, `0x59` finding the counts equal (a commit does not erase them: the host keeps values the client neither sends nor lists as changed). Whether FileMaker Pro keeps one cache for all accounts is (to verify).

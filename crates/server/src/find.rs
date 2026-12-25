@@ -9,8 +9,9 @@ use fmp12::Chunk;
 use fmp12::write::Entry;
 use fmstore::index::{Lang, Sub};
 
+use crate::rights::Seen;
 use crate::stack::Key;
-use crate::store::{self, Store};
+use crate::store;
 
 pub type Ids = BTreeSet<u32>;
 
@@ -55,7 +56,7 @@ pub fn changes(program: &[Entry]) -> Vec<(Key, BTreeSet<Vec<u8>>)> {
 /// Runs `program` (its entries, as the client sent them) and returns the
 /// reply stream: node `[3]`, where the steps write their results; `None`
 /// when a step is not supported, for the command to be refused.
-pub fn run(st: &mut Store, program: &[Entry]) -> Option<Vec<u8>> {
+pub fn run(st: &mut Seen, program: &[Entry]) -> Option<Vec<u8>> {
     let mut out: BTreeMap<Key, (Vec<u8>, Ids)> = BTreeMap::new();
     // Results of structure steps: key 0 of a node of `[3]`.
     let mut vals: Vec<Entry> = Vec::new();
@@ -181,7 +182,7 @@ pub fn changes_structure(program: &[Entry]) -> bool {
 /// go), `0x28` copies the program's node at key 1 into the file at key 2.
 /// A result is key 0 of its destination node.
 fn structure(
-    st: &mut Store,
+    st: &mut Seen,
     program: &[Entry],
     op: u8,
     step: &BTreeMap<u32, Vec<u8>>,
@@ -211,7 +212,7 @@ fn structure(
             put(path(2), v.unwrap_or_default());
         }
         EXISTS => {
-            let found = path(1).is_some_and(|p| st.entries.iter().any(|e| e.path.starts_with(&p)));
+            let found = path(1).is_some_and(|p| st.exists(&p));
             put(path(2), int(u64::from(found)));
         }
         ALLOCATE => {
@@ -251,7 +252,7 @@ fn structure(
 /// totals and counts stop and whose value a fraction of total divides.
 /// The text is the number as FileMaker writes it, `.` as decimal point.
 fn summary(
-    st: &Store,
+    st: &Seen,
     program: &[Entry],
     at: &[Vec<u8>],
     step: &BTreeMap<u32, Vec<u8>>,
@@ -263,6 +264,9 @@ fn summary(
     let def = st.field(table, field)?;
     let s = def.summary()?;
     let tkey = fmp12::save::path_elem(table);
+    if st.view.hides(&tkey, field) {
+        return Some(String::new());
+    }
     let set = [at, &[vec![1], vec![5]]].concat();
     let found = if program.iter().any(|e| e.path == set && e.item != [0x80]) {
         ids_at(program, &set)
@@ -359,7 +363,7 @@ struct Row {
 /// each row comes from the lowest record id under its key: for a text
 /// field the line that gave the key, then that record's second field.
 /// Dates are written in the file's date format, other values as stored.
-fn value_list(st: &Store, step: &BTreeMap<u32, Vec<u8>>) -> Option<Vec<Row>> {
+fn value_list(st: &Seen, step: &BTreeMap<u32, Vec<u8>>) -> Option<Vec<Row>> {
     let int = |k: u32| {
         let c = store::components(step.get(&k)?);
         fmp12::path_int(c.first()?)
@@ -401,7 +405,7 @@ fn value_list(st: &Store, step: &BTreeMap<u32, Vec<u8>>) -> Option<Vec<Row>> {
 /// A value as a value list carries it: a date in the file's format
 /// (`5/11/1930` → `05/11/1930`), anything else as stored.
 // ponytail: times and timestamps as stored; not captured yet.
-fn shown(st: &Store, text: &str, ty: fmp12::schema::DataType) -> String {
+fn shown(st: &store::Store, text: &str, ty: fmp12::schema::DataType) -> String {
     let ctx = cal15::Ctx {
         locale: st.locale(),
         current_year: crate::calc::current_year(),
@@ -505,7 +509,7 @@ fn ids_at(program: &[Entry], path: &[Vec<u8>]) -> Ids {
 
 /// `0x0A`: the records of `master` that every finder of the request at
 /// `src` matches.
-fn find(st: &mut Store, program: &[Entry], src: &[Vec<u8>], mut master: Ids) -> Ids {
+fn find(st: &mut Seen, program: &[Entry], src: &[Vec<u8>], mut master: Ids) -> Ids {
     for (k, blob) in kv(program, src) {
         let Some(f) = Finder::parse(&blob) else {
             eprintln!("  finder {k}: not understood {blob:02x?}");
@@ -559,7 +563,7 @@ fn predicate(b: &[u8]) -> Vec<Pair> {
 /// set computed by an earlier step (its records' values are matched), or
 /// index keys the client sent as `[src].[group].[source field]`.
 fn join(
-    st: &mut Store,
+    st: &mut Seen,
     program: &[Entry],
     out: &BTreeMap<Key, (Vec<u8>, Ids)>,
     src: &[Vec<u8>],
@@ -745,7 +749,7 @@ impl Finder {
     }
 
     /// The records of the finder's table that it matches.
-    fn eval(&self, st: &mut Store) -> Ids {
+    fn eval(&self, st: &mut Seen) -> Ids {
         let sub = u8::from(self.scope == 0);
         match self.kind {
             // Key match, and its complement.
@@ -1031,6 +1035,7 @@ impl<'a> Reader<'a> {
 mod tests {
     use super::*;
     use crate::auth::tests::hex;
+    use crate::store::Store;
 
     #[test]
     fn finders_parse() {
@@ -1137,7 +1142,13 @@ mod tests {
         b.extend(&five[0]);
         b.extend([1, 0]);
         let f = Finder::parse(&b).unwrap_or_else(|| panic!());
-        assert_eq!(f.eval(&mut st), Ids::from([2]));
+        assert_eq!(
+            f.eval(&mut Seen {
+                st: &mut st,
+                view: &Default::default()
+            }),
+            Ids::from([2])
+        );
 
         // Born `*/12/*`: one full range, then month 12 to 12.
         let point = |p: [u16; 7], us: u32| {
@@ -1156,7 +1167,13 @@ mod tests {
         }
         let f = Finder::parse(&b).unwrap_or_else(|| panic!());
         assert_eq!(f.ranges.len(), 2);
-        assert_eq!(f.eval(&mut st), Ids::from([1, 2]));
+        assert_eq!(
+            f.eval(&mut Seen {
+                st: &mut st,
+                view: &Default::default()
+            }),
+            Ids::from([1, 2])
+        );
     }
 
     #[test]
@@ -1176,6 +1193,11 @@ mod tests {
                     source: s.name,
                 })
                 .collect();
+            let view = Default::default();
+            let mut st = Seen {
+                st: &mut st,
+                view: &view,
+            };
             join(&mut st, &[], &out, &src, &t, &pred)
         };
         assert_eq!(run(&[2], &[0]), Ids::from([2]));
