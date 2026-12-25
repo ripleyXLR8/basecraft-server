@@ -11,6 +11,7 @@ use fmp12::security::Security;
 use fmp12::write::{self, Entry, Item};
 
 use crate::find;
+use crate::rights::{Mentions, Seen, View};
 use crate::stack::Key;
 
 /// What a download finds under a key.
@@ -81,6 +82,9 @@ pub struct Store {
     /// Field indexes read or computed for finds, by (table, field); cleared
     /// when the file changes.
     indexes: BTreeMap<(Vec<u8>, u32), find::Index>,
+    /// The fields its structure reads, once asked for; cleared when the
+    /// file changes.
+    mentions: Option<std::sync::Arc<Mentions>>,
     /// What changed on disk since the shared database last caught up
     /// (`scripts::transact`).
     pub(crate) behind: Behind,
@@ -212,6 +216,7 @@ impl Store {
             locks: BTreeMap::new(),
             indexed: BTreeSet::new(),
             indexes: BTreeMap::new(),
+            mentions: None,
             behind: Behind::default(),
         };
         s.reload()?;
@@ -237,6 +242,7 @@ impl Store {
             locks: BTreeMap::new(),
             indexed: BTreeSet::new(),
             indexes: BTreeMap::new(),
+            mentions: None,
             behind: Behind::default(),
         })
     }
@@ -258,6 +264,7 @@ impl Store {
         self.entries = write::entries(&self.file).map_err(|e| e.to_string())?;
         self.writable = self.file.unreached_leaves() == 0;
         self.indexes.clear();
+        self.mentions = None;
         self.security = Security::load(&self.file).map_err(|e| e.to_string())?;
         self.table_keys.clear();
         self.elevated.clear();
@@ -310,10 +317,15 @@ impl Store {
     // ponytail: a linear scan of the entries per request; index them by
     // path when hosted files grow large.
     pub fn download(&self, key: &Key) -> Found {
+        self.download_as(key, &View::default())
+    }
+
+    /// [`Store::download`] without what `view` hides.
+    pub fn download_as(&self, key: &Key, view: &View) -> Found {
         let under: Vec<&Entry> = self
             .entries
             .iter()
-            .filter(|e| e.path.starts_with(key))
+            .filter(|e| e.path.starts_with(key) && view.shows_entry(e))
             .collect();
         if !under.is_empty() {
             let (b, marks) = stream_marks(under.into_iter(), key.len());
@@ -322,6 +334,9 @@ impl Store {
         let Some((last, parent)) = key.split_last() else {
             return Found::Missing;
         };
+        if !view.shows(key) {
+            return Found::Missing;
+        }
         // A long key (a container's `FILE` stream) names its value by
         // its octets (containers.md §4).
         let long = || {
@@ -340,13 +355,14 @@ impl Store {
     }
 
     /// The records `ids` of the node `base` (e.g. `[129].[5]`) in one stream.
-    pub fn download_list(&self, base: &Key, ids: &BTreeSet<u32>) -> Vec<u8> {
+    pub fn download_list(&self, base: &Key, ids: &BTreeSet<u32>, view: &View) -> Vec<u8> {
         let es = self.entries.iter().filter(|e| {
             e.path.starts_with(base)
                 && match e.path.get(base.len()) {
                     None => e.item == [0x80],
                     Some(c) => key_int(c).is_some_and(|r| ids.contains(&r)),
                 }
+                && view.shows_entry(e)
         });
         stream(es, base.len())
     }
@@ -359,7 +375,22 @@ impl Store {
 
     /// Runs a find program (QUERY); the reply stream (find.rs).
     pub fn query(&mut self, program: &[Entry]) -> Option<Vec<u8>> {
-        find::run(self, program)
+        self.query_as(program, &View::default())
+    }
+
+    /// [`Store::query`] on what `view` leaves.
+    pub fn query_as(&mut self, program: &[Entry], view: &View) -> Option<Vec<u8>> {
+        find::run(&mut Seen { st: self, view }, program)
+    }
+
+    /// The fields the file's structure reads.
+    pub(crate) fn mentions(&mut self) -> std::sync::Arc<Mentions> {
+        let m = match self.mentions.take() {
+            Some(m) => m,
+            None => std::sync::Arc::new(Mentions::read(self)),
+        };
+        self.mentions = Some(m.clone());
+        m
     }
 
     /// The index of `field` of `table` (`[T].[1].[F].[sub].[key]`): the
@@ -619,6 +650,11 @@ impl Store {
     /// count of `[P].[1]`, value `i` of `[P].[5]` the count of `[P].[5].[i]`
     /// (a long key for long ids). A bare id (a data item) has no count: an
     /// item is then not compared, a node `[P]` the file lacks reads as 0.
+    ///
+    /// FileMaker Pro keeps one cache for all accounts, and a record without
+    /// the fields hidden from one has the record's own count. In a file with
+    /// an active account that is not [Full Access], every cached record is
+    /// listed: another account, or the same with new rights, reads it again.
     pub fn stale(&self, cached: &[Entry]) -> Vec<u8> {
         // One pass over the file for all the listed items: their counts, and
         // the nodes that exist.
@@ -639,6 +675,8 @@ impl Store {
                 counts.entry(&e.path).or_insert(n);
             }
         }
+        let accounts = &self.security.accounts;
+        let limited = accounts.iter().any(|a| a.active && a.privilege_set != 1);
         let mut out = vec![mark(&[])];
         let mut marked: HashSet<Key> = HashSet::new();
         for e in cached {
@@ -647,9 +685,16 @@ impl Store {
             let Some((key, count)) = key_value(&e.item) else {
                 continue;
             };
+            let record = e.path.len() == 2 && fmp12::path_int(&e.path[0]).is_some_and(|t| t >= 128);
             let item = e.path.last().is_some_and(|l| *l == [5]);
+            // FileMaker Pro also uses cached records it lists by id alone.
+            let again = limited && record && item;
             let count = (!count.is_empty()).then(|| fmp12::save::read_len_int(&count));
-            if if item { count.is_none() } else { key != [1] } {
+            if if item {
+                count.is_none() && !again
+            } else {
+                key != [1]
+            } {
                 continue;
             }
             let count = count.flatten();
@@ -660,8 +705,8 @@ impl Store {
             let full = [&e.path[..], &[elem]].concat();
             let server = counts.get(&full[..]).copied().unwrap_or(0);
             let changed = match count {
-                Some(n) => n != server,
-                None => !item && !nodes.contains(&e.path[..]),
+                Some(n) => again || n != server,
+                None => again || !item && !nodes.contains(&e.path[..]),
             };
             if !changed {
                 continue;
@@ -674,7 +719,6 @@ impl Store {
             // A changed record of a table's record node `[T].[5]` that the
             // host has comes back as 1, not as the host's count, as
             // FileMaker Server answers (client-cache.md §3.2).
-            let record = e.path.len() == 2 && fmp12::path_int(&e.path[0]).is_some_and(|t| t >= 128);
             let data = fmp12::save::len_int(if record && item && nodes.contains(&full[..]) {
                 1
             } else {
@@ -848,6 +892,32 @@ impl Store {
             .filter(|f| defs.contains_key(f))
             .collect();
         (!old.is_empty(), fields)
+    }
+
+    /// Whether `uploads` gives `field` of the record `rec` the very value
+    /// that another record of its table has, as a duplicated record does.
+    // ponytail: reads the table's records once per field the account may
+    // not modify; ask the index if large tables show it.
+    pub fn copied(&self, uploads: &[Entry], rec: &[Vec<u8>], field: u32) -> bool {
+        let table = &rec[..2];
+        let of = |es: &mut dyn Iterator<Item = &Entry>| {
+            let mut by: BTreeMap<Vec<u8>, BTreeSet<(Key, Vec<u8>)>> = BTreeMap::new();
+            for (k, v) in es.filter_map(entry_item) {
+                let f = k
+                    .full
+                    .get(3)
+                    .and_then(|k| fmstore::record::parse_field_key(k));
+                if f.is_some_and(|(f, _)| u32::from(f) == field) {
+                    by.entry(k.full[2].clone())
+                        .or_default()
+                        .insert((k.full[3..].to_vec(), v));
+                }
+            }
+            by
+        };
+        let new = of(&mut uploads.iter().filter(|e| e.path.starts_with(rec)));
+        let old = of(&mut self.entries.iter().filter(|e| e.path.starts_with(table)));
+        new.values().all(|n| old.values().any(|o| o == n))
     }
 
     /// The commit's file, written in place: the changed leaf items only
@@ -1179,7 +1249,7 @@ fn kv(path: &[Vec<u8>], key: u32, data: Vec<u8>) -> Entry {
 }
 
 /// The key and value of an item, as spelled.
-fn key_value(item: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+pub(crate) fn key_value(item: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     use fmstore::stream::Event;
     match fmstore::stream::decode(item).ok()?.pop()?.event {
         Event::Value { key, value, .. } => Some((key, value)),
@@ -1188,7 +1258,7 @@ fn key_value(item: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
 }
 
 /// The leaf item an entry holds: a marker, or one value.
-fn entry_item(e: &Entry) -> Option<(fmstore::tree::ItemKey, Vec<u8>)> {
+pub(crate) fn entry_item(e: &Entry) -> Option<(fmstore::tree::ItemKey, Vec<u8>)> {
     use fmstore::stream::Event;
     use fmstore::tree::ItemKey;
     if e.item == [0x80] {

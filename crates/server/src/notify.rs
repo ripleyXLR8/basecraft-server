@@ -96,6 +96,9 @@ struct Dest {
     /// Held during a write: messages do not interleave.
     writing: Arc<Mutex<()>>,
     conn: u32,
+    /// The client takes requests on this connection. FileMaker Pro drops
+    /// one that brings a `Notify` it did not allow (observed).
+    two_way: bool,
     /// Host-initiated request ids are odd (GIOP 1.2 bidirectional).
     next_id: u32,
     located: bool,
@@ -127,11 +130,13 @@ impl Outbox {
 
     /// A (new) TCP connection now carries this logical connection; the one
     /// that did is shut down.
-    pub fn attach(&self, stream: Link, conn: u32) {
+    pub fn attach(&self, stream: Link, conn: u32, two_way: bool) {
         let old = self.to().replace(Dest {
             stream: stream.clone(),
             writing: Arc::default(),
             conn,
+            // The tunnel was observed with notifications, not its contexts.
+            two_way: two_way || matches!(stream, Link::Ws(_)),
             next_id: 3,
             located: false,
         });
@@ -188,12 +193,26 @@ impl Outbox {
         })
     }
 
+    fn two_way(&self) -> bool {
+        self.to().as_ref().is_none_or(|d| d.two_way)
+    }
+
+    /// The messages for a client that takes no `Notify`: they go in the
+    /// back channel of the reply to its next `Perform` or `Tickle`.
+    pub fn unsent(&self) -> Vec<u8> {
+        if self.two_way() {
+            return Vec::new();
+        }
+        std::mem::take(&mut self.queue().pending)
+    }
+
     /// Queues messages; the queue goes out after [`DELAY`], in blocks of
     /// at most [`MAX_BLOCK`], one `Notify` each. Never waits for a write.
     pub fn post(self: &Arc<Self>, msg: &[u8]) {
+        let two_way = self.two_way();
         let mut q = self.queue();
         q.pending.extend_from_slice(msg);
-        if !q.scheduled {
+        if two_way && !q.scheduled {
             q.scheduled = true;
             let me = self.clone();
             std::thread::spawn(move || {
@@ -298,7 +317,7 @@ mod tests {
         let _ = sock.set_write_timeout(Some(Duration::from_secs(2)));
         let outbox = Arc::new(Outbox::default());
         let link = Link::Plain(Arc::new(sock));
-        outbox.attach(link.clone(), 1);
+        outbox.attach(link.clone(), 1, true);
         let (o, to) = (outbox.clone(), link.clone());
         let writer = std::thread::spawn(move || while o.send(&to, &[0; 64 << 10]).is_ok() {});
         std::thread::sleep(Duration::from_millis(300));
@@ -329,7 +348,7 @@ mod tests {
         };
         let ((_a, old), (_b, new)) = (link(), link());
         let outbox = Outbox::default();
-        outbox.attach(new.clone(), 1);
+        outbox.attach(new.clone(), 1, true);
         let _ = old.socket().shutdown(std::net::Shutdown::Both);
         assert!(outbox.send(&old, &[0]).is_err());
         assert!(outbox.dest().is_some_and(|(s, _)| same(&s, &new)));
@@ -356,7 +375,7 @@ mod tests {
             .unwrap_or_else(|e| panic!("{e}"));
         let (s, _) = l.accept().unwrap_or_else(|e| panic!("{e}"));
         let out = Arc::new(Outbox::default());
-        out.attach(Link::Plain(Arc::new(s)), 1);
+        out.attach(Link::Plain(Arc::new(s)), 1, true);
         let msgs: Vec<Vec<u8>> = (0..2000u32)
             .map(|r| {
                 message(

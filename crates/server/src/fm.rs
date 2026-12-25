@@ -145,10 +145,15 @@ pub fn parse_command<'a>(d: &mut Decoder<'a>) -> Result<Command<'a>> {
     })
 }
 
-/// `Tickle` reply body (NET-02 B-8, V-9): `seq<octet>` `FE 01`.
-pub fn tickle_reply() -> Vec<u8> {
+/// `Tickle` reply body (NET-02 B-8, V-9): `seq<octet>` `FE 01`, or `FF 00`
+/// and messages.
+pub fn tickle_reply(messages: &[u8]) -> Vec<u8> {
     let mut e = Encoder::new(true);
-    e.octets(&[0xFE, 0x01]);
+    if messages.is_empty() {
+        e.octets(&[0xFE, 0x01]);
+    } else {
+        e.octets(&[&[0xFF, 0x00][..], messages].concat());
+    }
     e.into_bytes()
 }
 
@@ -257,7 +262,7 @@ mod tests {
         assert_eq!(c.conn_id, 0xCEC8_6496);
         assert_eq!(c.code, [10, 0, 0, 0]);
         assert_eq!(c.payload.len(), 10);
-        assert_eq!(tickle_reply(), hex_dump("x 02000000 fe01"));
+        assert_eq!(tickle_reply(&[]), hex_dump("x 02000000 fe01"));
     }
 
     #[test]

@@ -195,6 +195,10 @@ impl T {
 
     /// A session logged in as Admin (the LOGIN of perform.rs's tests).
     fn session(&self) -> Session {
+        self.session_as("Admin")
+    }
+
+    fn session_as(&self, account: &str) -> Session {
         let mut s = Session::new(SALT);
         let mut st = Push::default();
         st.raw(&[0; 12]).text("Test.fmp12").text("host").u16(8);
@@ -213,7 +217,7 @@ impl T {
         let mut st = Push::default();
         st.raw(&protect(""))
             .raw(&protect("test123"))
-            .raw(&protect("Admin"));
+            .raw(&protect(account));
         for t in [
             "10.0",
             "printer",
@@ -496,6 +500,77 @@ fn open_and_secure_storage() {
     assert!(!path.exists());
     assert!(!base.join("Secure").exists());
     assert_eq!(t.stored().keys().copied().collect::<Vec<_>>(), [3]);
+}
+
+/// The data of a container that only a field without access uses stays on
+/// the host, inside the file and outside it; the record keeps its id, which
+/// the client needs for the use counts (docs/admin/security.md §2.10).
+#[test]
+fn containers_without_access_stay_on_the_host() {
+    use basecraft_server::store::Upload;
+    use fmp12::write::{Entry, Item, encode};
+    let t = setup("ctr-rights");
+    let mut a = t.session();
+    let (inside, outside) = (png(300), png(200));
+    t.upload(&mut a, t.pic, "", &item("in.png", &inside));
+    t.upload(
+        &mut a,
+        t.open,
+        "Contacts/PicOpen/",
+        &item("out.png", &outside),
+    );
+    let record = |field: u32| vec![t.tp(), vec![5], vec![1], fmp12::save::path_elem(field)];
+    {
+        let mut st = ok(t.host.files[0].store.lock());
+        for (field, value) in [(t.pic, "1\u{E000}"), (t.open, "2\u{E000}")] {
+            let path = record(field);
+            let value = Item::Kv {
+                key: 1,
+                data: fmp12::save::encode_text(value),
+            };
+            let items = [vec![0x80], encode(&value)];
+            let es = items.map(|item| Entry {
+                path: path.clone(),
+                item,
+            });
+            ok(st.upload(&path, Upload::Replace(es.to_vec())));
+        }
+        for s in st.security.sets.iter_mut().filter(|s| s.name == "No city") {
+            for a in s.tables.values_mut() {
+                a.fields.insert(t.pic, fmp12::security::NO_ACCESS);
+                a.fields.insert(t.open, fmp12::security::NO_ACCESS);
+            }
+        }
+    }
+    let mut n = t.session_as("nocity");
+    let get = |s: &mut Session, key: &[Vec<u8>]| {
+        let mut st = Push::default();
+        st.raw(&[0; 20]).u16(0xffff).u8(0).key(key);
+        t.run(s, 0x5A, &st.done())
+    };
+    let file = |s: &mut Session, id: u8, name: &str| {
+        let mut st = Push::default();
+        st.key(&[vec![id]]).key(&[t.tp()]).text("00").text(name);
+        st.text("Contacts\u{E000}PicOpen\u{E000}").u64(0);
+        t.run(s, 0x5F, &st.u32(0).u32(0x0f_fffa).done())
+    };
+    let has = |r: &[u8], d: &[u8]| r.windows(d.len()).any(|w| w == d);
+    let data = [&t.item_key(1)[..], &[b"FILE".to_vec()]].concat();
+    let table = [t.tp()];
+    for k in [&data[..], &t.item_key(1), &table] {
+        assert!(has(&get(&mut a, k), &inside));
+        assert!(!has(&get(&mut n, k), &inside));
+    }
+    assert_eq!(get(&mut n, &record(t.pic)), get(&mut a, &record(t.pic)));
+    assert!(has(&file(&mut a, 2, "out.png"), &outside));
+    // Neither by its container's id, nor under another's, nor by another
+    // spelling of its name.
+    let free = item("free.png", &png(90));
+    t.upload(&mut a, t.open, "Contacts/PicOpen/", &free);
+    assert!(has(&file(&mut n, 3, "free.png"), &png(90)));
+    for (id, name) in [(2, "out.png"), (3, "out.png"), (3, "OUT.png")] {
+        assert_eq!(file(&mut n, id, name), [0, 9], "{id} {name}");
+    }
 }
 
 #[test]

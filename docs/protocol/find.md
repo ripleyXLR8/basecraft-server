@@ -51,6 +51,7 @@ Opcodes:
 | `0a` | **find**: the records of the table that match every criterion of the request at the source | every find (confirmed) |
 | `0b` | **projection**: carries the records of the source set to the next step; the source is an earlier step's result or a record-id set the client writes in `[2]` | a find on a related field; a portal two relationships away, from the first join's result (confirmed) |
 | `0c` | **join**: the records of the table whose target field matches the source's keys | portals, related finds (confirmed) |
+| `12` | **value in use**: 1 when a record of the table (key 5) holds the index key of the source in the field (key 9), but for the records at key 16 (the one being committed); the answer is key 0 of the destination, a length-prefixed 1 or 0 | before the commit of a record with a field validated as unique. Without an answer FileMaker Pro takes the value as unique. (confirmed with basecraft-server's answer; FileMaker Server's was not captured) |
 | `0f` | **summary**: the value of a summary field over a found set (§6) | a layout or a calculation showing a summary field while the found set is not sorted (confirmed) |
 | `2b` | allocation of new catalogue ids, not a find | when a script is created (confirmed; [schema.md](schema.md) §5) |
 | `13` | **value list**: the values of a field, one per index key, for a value list fed by that field (§8) | a layout showing a field with a value list, a drop-down list or pop-up menu opened, `ValueListItems` (confirmed) |
@@ -127,7 +128,8 @@ All confirmed except where tagged.
 ```
 u16  n
 n × u8 element type: 0 text, 1 one character (@), 2 one digit (#),
-                     3 any characters (*), 4, 5, 6 (to verify)
+                     3 any characters (*), 4, 5 (to verify),
+                     6 start of a word
 then for each text element: u8 quoted (1 for a text in quotes),
      text: length, SCSU octets XOR 5A, u8 style (0)
 ```
@@ -135,6 +137,8 @@ then for each text element: u8 quoted (1 for a text in quotes),
 The text length is one octet below `80`; two octets (`80`–`bf`, 14 bits), `c2` + u16 or `c4` + u32 for longer texts (to verify: only one-octet lengths seen).
 
 A record matches when one word (scope 0) or the whole value (scope 1, 2) matches the whole pattern, letters compared as the index compares them (case and accents by the field's index language). (confirmed by results)
+
+Element 6 comes before a text when the typed criterion holds punctuation, such as `S-two`: what follows starts a word. A server that takes it for a text finds nothing. Read here as: no letter or digit just before, when the text that follows starts with one; 10 of 12 criteria with punctuation then find what the same file finds on disk. `S.two` and `two's` still find nothing. (confirmed by results)
 
 Examples: `==Helsinki` = text `Helsinki`, scope 2; `H*i` = text `H`, any, text `i`; `Lond@es` = `Lond`, one, `es`; `"otter"` = quoted `otter`, any (no record: quotes do not reach inside a word); `Item#` = `Item`, digit. (confirmed)
 
@@ -278,6 +282,8 @@ Summary steps read the field's definition in the file and its values over the fo
 Joins with `≠`, `<`, `≤`, `>` and `≥` compare index keys (which sort as the values do) and scan the target index; `×` matches every record. Pairs on the same target field must hold for one key of that field, so `≥` and `≤` pairs make a range: FileMaker Pro 26 shows the same type-ahead portal rows on a local file.
 
 Value-list steps read the field's values (the stored ones, or an unstored calculation's results), compute their index keys with BaseCraft's index code, keep the lowest record per key and write the rows as in §8.
+
+Fields the account has no access to match nothing, give no value list row and no summary ([security.md](../admin/security.md) §2.12).
 
 Not done: unstored calculations that read related fields, globals or summaries (they read as empty), kind 9 on timestamp fields, time and timestamp fields without an index, weighted averages, sub-totaled fractions and restarted running totals (computed as plain ones), and opcodes not seen.
 

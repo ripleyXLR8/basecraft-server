@@ -52,6 +52,7 @@ No other `0x3F` was sent while browsing records, switching records or changing t
 
 When another session commits, the host calls the client.
 - The call travels on the **TCP connection the client opened**: GIOP 1.2 is used in both directions on it. The client's first request on each TCP connection carries the `BI_DIR_IIOP` service context (id 5). (confirmed)
+- **Client on the server's own machine** (`127.0.0.1`): FileMaker Pro 26 sends no such context. Sent a `Notify` all the same, it does not answer, and closes the TCP connection at its next command; it then opens the file again by itself and loses the running script. (confirmed, seven runs)
 - The host never opened a TCP connection of its own towards either client, although both advertise their address in `Connect`. This is why notifications also work through NAT. (confirmed)
 - The first time, the host sends a `LocateRequest` for the object key; the client answers OBJECT_HERE. (confirmed)
 - Then the host sends a `Notify` request (operation `Notify`, response expected, no service context), interfaces.md §1.3:
@@ -137,6 +138,8 @@ The TCP connection between client B and the host was cut (a relay between them w
 - `LOCK` refused: the reply of §1, the holder named from the `LOGIN` user name and account.
 - `REQUEST_NOTIFICATION`: records the subscription (file, subscription id, header session id).
 - After a commit: one message per changed record (§3) to every other session subscribed to the file, delivered as in §2.2 after a 250 ms coalescing delay.
+- A client that sent no `BI_DIR_IIOP` context gets no `Notify`: the messages wait for its next `Perform` or `Tickle` and go in the back channel of the reply. FileMaker Pro 26 then reads the changed record again, and an idle window shows it after its next `Tickle` (at most 60 s). (confirmed)
+- After a LOGIN over another account, a `0x201` message on `[T].[5]` in the back channel of the reply, for each table where something was hidden from the account before. FileMaker Pro reads the records again; without it, it shows the hidden fields as empty. (confirmed)
 - After a structure upload: a `2` message at the key's `UNLOCK`, then `3` for `[8]` when that lock goes.
 - After `UPDATE_TABLE` computed a stored calculation: a `0x201` message on `[T].[5]` in the back channel of the `UNLOCK` of `[T].[5]`, and as a `Notify` to the other sessions.
 - On TCP loss: locks and uncommitted uploads are dropped at once; the session (logins, subscription) is kept for the idle time-out (150 s). A request quoting that connection id on a new TCP connection resumes it, if it comes from the address the session was opened from. `Reconnect` resumes it too and answers TRUE, or FALSE for an unknown id. A request quoting the id of a session still live on another TCP connection is served with that session, without moving it (the extra connections of find.md §8); requests of one session are served one at a time.

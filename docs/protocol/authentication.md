@@ -213,5 +213,5 @@ These come from a live session with the test accounts `Admin` and `user` (passwo
 
 **Replies**
 - LOGIN refused: `00 09 00 00 d4`.
-- LOGIN accepted (full access): `00 09 01 02 02 00 00`.
+- LOGIN accepted (full access): `00 09 01 02 02 00 00`; `01 02` is the key of the account (id 2), not of its privilege set. (confirmed, commands.md §5)
 - GET_FILE_LIST top u16: `00 12` with no credentials, `00 09` for an account without `fmapp`, `00 00` when the list follows.

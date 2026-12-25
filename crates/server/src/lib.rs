@@ -21,6 +21,7 @@ pub mod mail;
 pub mod notify;
 pub mod odata;
 pub mod perform;
+pub mod rights;
 pub mod schedule;
 pub mod scripts;
 pub mod settings;
@@ -483,12 +484,13 @@ pub fn session(link: Link, peer: SocketAddr, config: Arc<Config>) {
     static TCP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let tcp = TCP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let session = blank(tcp);
-    session.outbox.attach(link.clone(), 0);
+    session.outbox.attach(link.clone(), 0, false);
     let mut c = Connection {
         tcp,
         peer,
         config,
         stream: link.clone(),
+        two_way: false,
         active: None,
         connected_at: Instant::now(),
         session: shared(session),
@@ -521,6 +523,8 @@ struct Connection {
     config: Arc<Config>,
     /// Handed to the session's outbox at `Connect` or on a resumption.
     stream: Link,
+    /// A request of the client carried `BI_DIR_IIOP` (interfaces.md §1.5).
+    two_way: bool,
     /// Connection id of the current `Connect` (NET-02 B-1).
     active: Option<u32>,
     connected_at: Instant,
@@ -532,6 +536,9 @@ struct Connection {
 }
 
 type Reply = (u32, Vec<u8>);
+
+/// The service context of a client that takes requests on its connection.
+const BI_DIR_IIOP: u32 = 5;
 
 fn exception(name: &str, minor: u32) -> Reply {
     let id = format!("IDL:omg.org/CORBA/{name}:1.0");
@@ -766,6 +773,7 @@ impl Connection {
 
     fn dispatch(&mut self, h: &RequestHeader, d: &mut Decoder) -> basecraft_wire::Result<Reply> {
         let ok = |b: Vec<u8>| Ok((giop::REPLY_NO_EXCEPTION, b));
+        self.two_way |= h.service_contexts.iter().any(|c| c.id == BI_DIR_IIOP);
         match h.operation.as_str() {
             // NET-01 B-19.
             "_is_a" => {
@@ -818,7 +826,7 @@ impl Connection {
                         s.product
                     ),
                 );
-                s.outbox.attach(self.stream.clone(), id);
+                s.outbox.attach(self.stream.clone(), id, self.two_way);
                 self.session = shared(s);
                 self.list(id, &self.session);
                 let block = fm::server_block(
@@ -852,9 +860,9 @@ impl Connection {
             // NET-02 B-7, B-8.
             "Tickle" => {
                 let c = fm::parse_command(d)?;
-                if self.check_id(c.conn_id).is_none() {
+                let Some(session) = self.check_id(c.conn_id) else {
                     return Ok(exception("BAD_PARAM", 0));
-                }
+                };
                 eprintln!(
                     "{} Tickle, {} s since Connect",
                     self.peer,
@@ -863,7 +871,9 @@ impl Connection {
                 if self.idle_out(c.conn_id) {
                     return Ok(exception("BAD_PARAM", 0));
                 }
-                ok(fm::tickle_reply())
+                let session = lock(&session);
+                let back = session.outbox.unsent();
+                ok(fm::tickle_reply(session.first_block(&back)))
             }
             "Perform" => {
                 let a = fm::parse_perform(d)?;
@@ -903,13 +913,9 @@ impl Connection {
                 if session.tcp == self.tcp {
                     session.heard = Instant::now();
                 }
-                // What does not fit the reply's block follows as `Notify`.
-                let back = std::mem::take(&mut session.back);
-                let first = notify::blocks(&back).first().map_or(0, |b| b.len());
-                if first < back.len() {
-                    session.outbox.post(&back[first..]);
-                }
-                ok(fm::perform_reply(&reply, &back[..first]))
+                let mut back = session.outbox.unsent();
+                back.append(&mut session.back);
+                ok(fm::perform_reply(&reply, session.first_block(&back)))
             }
             _ => Ok(exception("BAD_OPERATION", 0)),
         }
@@ -988,7 +994,7 @@ impl Connection {
         g.tcp = self.tcp;
         g.heard = Instant::now();
         g.elsewhere = None;
-        g.outbox.attach(self.stream.clone(), id);
+        g.outbox.attach(self.stream.clone(), id, self.two_way);
         self.list(id, s);
         if let Ok(mut p) = self.config.parked.lock() {
             p.remove(&id);

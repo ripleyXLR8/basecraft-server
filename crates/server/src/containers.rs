@@ -11,6 +11,7 @@ use fmp12::containers::{Storage, Stored};
 use fmp12::save::{kv_raw, len_int, path_elem};
 use fmp12::write::{Entry, Item};
 
+use crate::rights::View;
 use crate::stack::Key;
 use crate::store::{Result, Store, kv_len_int, mark, set_kv};
 
@@ -117,12 +118,13 @@ enum ValueKey {
 /// The values of the node `base` whose keys the list names (a stream of
 /// empty values: `00 02` = key 2, `18 04 FNAM` = key `FNAM`), as a stream
 /// relative to `base`: `DOWNLOAD_LIST` with kind 1 (containers.md §3).
-pub fn select(entries: &[Entry], base: &Key, list: &[Entry]) -> Vec<u8> {
+pub fn select(entries: &[Entry], base: &Key, list: &[Entry], view: &View) -> Vec<u8> {
     let wanted: Vec<ValueKey> = list.iter().filter_map(|e| item_key(&e.item)).collect();
     let es: Vec<&Entry> = entries
         .iter()
         .filter(|e| e.path == *base)
         .filter(|e| e.item == [0x80] || item_key(&e.item).is_some_and(|k| wanted.contains(&k)))
+        .filter(|e| view.shows_entry(e))
         .collect();
     crate::store::stream(es.into_iter(), base.len())
 }
@@ -350,10 +352,10 @@ impl Store {
         Ok(n)
     }
 
-    /// Deletes the file kept outside the database for the stored
-    /// container `item`, if any, and the secure-storage folders it leaves
-    /// empty. Paths stay under the base directory (`safe_join`).
-    fn remove_external(&self, item: &Key) {
+    /// The file kept outside the database for the stored container `item`,
+    /// if any, and whether it is in secure storage. Paths stay under the
+    /// base directory (`safe_join`).
+    fn external_file(&self, item: &Key) -> Option<(PathBuf, bool)> {
         let es: Vec<Entry> = self
             .entries
             .iter()
@@ -378,7 +380,7 @@ impl Store {
             uid,
             ..Stored::default()
         };
-        let Some(x) = s.external() else { return };
+        let x = s.external()?;
         let base = self.base_dir();
         let secure = x.storage != Storage::Open;
         let path = if secure {
@@ -386,7 +388,24 @@ impl Store {
         } else {
             x.path().and_then(|r| safe_join(&base, &r))
         };
-        let Some(path) = path else { return };
+        Some((path?, secure))
+    }
+
+    /// Whether `folder` and `name` are those of the file kept outside the
+    /// database for the stored container `item`.
+    pub fn is_external_of(&self, item: &Key, folder: &str, name: &str) -> bool {
+        let asked = safe_join(&self.base_dir(), &format!("{folder}{name}"));
+        asked.is_some() && asked == self.external_file(item).map(|(p, _)| p)
+    }
+
+    /// Deletes the file kept outside the database for the stored
+    /// container `item`, if any, and the secure-storage folders it leaves
+    /// empty.
+    fn remove_external(&self, item: &Key) {
+        let Some((path, secure)) = self.external_file(item) else {
+            return;
+        };
+        let base = self.base_dir();
         match std::fs::remove_file(&path) {
             Ok(()) => eprintln!("  unused external file {} removed", path.display()),
             Err(e) => eprintln!("  unused external file {}: {e}", path.display()),
