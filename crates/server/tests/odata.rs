@@ -250,6 +250,69 @@ fn rich(tag: &str) -> Http {
     }
 }
 
+/// [`fixture`] plus fields "Weight (kg) net", "Size [cm]" and "Size [2]"
+/// and Doc (a container in open external storage) in Contacts, and pairs of
+/// related tables, empty: Towns (Ref: auto-enter calculation, not
+/// validated) and Shops (Town); Teams (Mark) and Players (Team), nothing
+/// telling which match field identifies its record. Returns the folder too.
+fn odd(tag: &str) -> (Http, std::path::PathBuf) {
+    let dir = write_fixture(tag);
+    let path = dir.join("Test.fmp12");
+    let mut ed = ok(Editor::open(&ok(fmp12::File::open(&path))));
+    let contacts = ed
+        .table_id("Contacts")
+        .unwrap_or_else(|| panic!("no Contacts"));
+    for n in ["Weight (kg) net", "Size [cm]", "Size [2]"] {
+        ok(ed.add_field(contacts, &FieldSpec::new(n, DataType::Text)));
+    }
+    let doc = ok(ed.add_field(contacts, &FieldSpec::new("Doc", DataType::Container)));
+    let mut uuid = FieldSpec::new("Ref", DataType::Text);
+    uuid.auto_enter.calculation = Some("Get ( UUID )".into());
+    for (parent, key, child, link) in [
+        ("Towns", uuid, "Shops", "Town"),
+        (
+            "Teams",
+            FieldSpec::new("Mark", DataType::Text),
+            "Players",
+            "Team",
+        ),
+    ] {
+        let (p, p_to, _) = ok(ed.add_table(parent));
+        let key = ok(ed.add_field(p, &key));
+        let (c, c_to, _) = ok(ed.add_table(child));
+        let link = ok(ed.add_field(c, &FieldSpec::new(link, DataType::Text)));
+        ok(ed.add_relationship(&RelationshipSpec::equal(p_to, key, c_to, link)));
+    }
+    let file = ok(fmp12::File::from_bytes(ok(ed.finish())));
+    // "Store container data externally", open storage (field options
+    // byte 10, bits 4 and 5).
+    let mut entries = ok(fmp12::write::entries_to_rewrite(&file));
+    let def = [
+        fmp12::save::path_elem(contacts),
+        vec![3],
+        vec![5],
+        fmp12::save::path_elem(doc),
+    ];
+    for e in entries.iter_mut().filter(|e| e.path == def) {
+        let o = match ok(fmp12::chunk::parse(&e.item)).first() {
+            Some(fmp12::Chunk::Kv { key: 2, data }) => {
+                let mut o = data.to_vec();
+                o[10] |= 0x30;
+                o
+            }
+            _ => continue,
+        };
+        e.item = fmp12::save::kv_raw(&[2], &o);
+    }
+    let head = &file.bytes()[..fmp12::SECTOR];
+    ok(std::fs::write(
+        &path,
+        ok(fmp12::write::build(head, &entries)),
+    ));
+    let host = Arc::new(ok(Host::open_dir(&dir, || 0x1234_5678)));
+    (Http { addr: serve(host) }, dir)
+}
+
 /// A path as a client writes it: everything but URL syntax encoded.
 fn enc(s: &str) -> String {
     s.bytes()
@@ -1106,6 +1169,16 @@ fn long_expressions() {
         "%20or%20ROWID%20eq%202".repeat(400)
     ));
     assert!(t.contains("Grace"), "{t}");
+    // Up to 500 operators, evaluated on the request's own stack.
+    for (n, status) in [(500, "200"), (501, "400"), (1_999, "400")] {
+        for q in [
+            format!("$search=a{}", "%20a".repeat(n)),
+            format!("$filter=false{}", "%20or%20false".repeat(n.min(999))),
+        ] {
+            let t = batch(&format!("Contacts?{q}"));
+            assert!(t.contains(&format!("HTTP/1.1 {status}")), "{n}: {t}");
+        }
+    }
 }
 
 /// Timestamps with offsets and fractions name the same instants written,
@@ -1166,6 +1239,11 @@ fn unknown_options() {
     ];
     h.raw("POST", &format!("{DB}/$batch"), &hs, b.as_bytes());
     assert_eq!(names(&h.get("/Orders"), "Code"), ["A2", "G1"]);
+    // So is the request line itself.
+    let url = format!("{DB}/Orders?$filter=true and Code eq 'G1'");
+    let (s, _, _) = h.raw("DELETE", &url, &[("Authorization", OD)], b"");
+    assert_eq!(s, 204);
+    assert_eq!(names(&h.get("/Orders"), "Code"), ["A2"]);
 }
 
 /// Numbers are JSON numbers, and long ones compare digit by digit.
@@ -1226,6 +1304,40 @@ fn refused_values() {
     let (s, j) = h.call("PATCH", "/Order Lines('a')", Some(ok_body));
     assert!(s < 300, "{j}");
     assert_eq!(h.get(&enc("/Order Lines('a')"))["Qty"], json!(2.5));
+}
+
+/// A repetition the field does not have is refused, not lost or written
+/// over another one.
+#[test]
+fn missing_repetitions() {
+    let h = rich("od-reps");
+    h.line(json!({"Key": "a", "Tag": "x", "Tag[2]": "y"}));
+    for k in [
+        "Tag[0]",
+        "Tag[4]",
+        "Tag[300]",
+        "Tag[65536]",
+        "Tag[65538]",
+        "Tag[99999999999]",
+        "Qty[2]",
+    ] {
+        let (s, j) = h.call("PATCH", "/Order Lines('a')", Some(json!({k: "7"})));
+        assert_eq!(
+            (s, j["error"]["code"].as_str()),
+            (400, Some("102")),
+            "{k}: {j}"
+        );
+        let (s, j) = h.call("GET", &format!("/Order Lines('a')/{k}/Edm.String"), None);
+        assert_eq!(s, 400, "{k}: {j}");
+    }
+    let v = h.get(&enc("/Order Lines('a')/Tag"))["value"].clone();
+    assert_eq!(v, json!(["x", "y", null]));
+    // A saved record holds 255 repetitions.
+    let t = json!({"tableName": "Long", "fields": [{"name": "N", "type": "varchar[300]"}]});
+    assert_eq!(h.call("POST", "/FileMaker_Tables", Some(t)).0, 200);
+    let post = |b: Json| h.call("POST", "/Long", Some(b)).0;
+    assert_eq!(post(json!({"N[255]": "x"})), 201);
+    assert_eq!(post(json!({"N[256]": "x"})), 400);
 }
 
 /// Long lists come in pages with `@odata.nextLink`.
@@ -1532,4 +1644,123 @@ fn apply_compute_cast() {
     assert_eq!(one("Unit Cost/Edm.Boolean"), (200, json!({"value": 25.5})));
     let (s, j) = one("Order/Edm.Int32");
     assert_eq!((s, j["error"]["code"].as_str()), (400, Some("502")), "{j}");
+}
+
+/// Relating never writes the match field that identifies the other
+/// records' parent, nor empties a link.
+#[test]
+fn references_keep_keys() {
+    let (h, _) = odd("od-refs");
+    for t in ["Towns", "Shops", "Teams", "Players"] {
+        let (s, j) = h.call("POST", &format!("/{t}"), Some(json!({})));
+        assert_eq!(s, 201, "{t}: {j}");
+    }
+    let field = |p: &str| h.get(p)["value"].clone();
+    let key = field("/Towns(1)/Ref");
+    assert!(key.is_string(), "{key}");
+    let town = || Some(json!({"@odata.id": "Towns(1)"}));
+    // The key is not flagged unique, and the shop has none yet.
+    assert_eq!(h.call("PUT", "/Shops(1)/Towns/$ref", town()).0, 204);
+    assert_eq!(field("/Shops(1)/Town"), key);
+    assert_eq!(field("/Towns(1)/Ref"), key);
+    assert_eq!(h.call("DELETE", "/Shops(1)/Towns(1)/$ref", None).0, 204);
+    assert_eq!(field("/Shops(1)/Town"), Json::Null);
+    assert_eq!(field("/Towns(1)/Ref"), key);
+    // Nothing tells which side to write.
+    let (s, _) = h.call("PATCH", "/Teams(1)", Some(json!({"Mark": "red"})));
+    assert_eq!(s, 200);
+    let r = json!({"@odata.id": "Teams(1)"});
+    assert_eq!(h.call("PUT", "/Players(1)/Teams/$ref", Some(r)).0, 400);
+    assert_eq!(field("/Teams(1)/Mark"), "red");
+    // An empty key relates nothing: the order stays with its contact.
+    let (s, j) = h.call("PATCH", "/Contacts(3)", Some(json!({"Id": null})));
+    assert_eq!(s, 200, "{j}");
+    let r = json!({"@odata.id": "Orders('G1')"});
+    assert_eq!(h.call("POST", "/Contacts(3)/Orders/$ref", Some(r)).0, 400);
+    assert_eq!(field("/Orders('G1')/ContactId"), 2);
+}
+
+/// Fields named like a key or a repetition are read and written.
+#[test]
+fn bracketed_names() {
+    let (h, _) = odd("od-names");
+    for n in ["Weight (kg) net", "Size [cm]", "Size [2]"] {
+        let (s, j) = h.call("PATCH", "/Contacts(1)", Some(json!({n: "5"})));
+        assert_eq!((s, &j[n]), (200, &json!("5")), "{j}");
+        let (s, j) = h.call("GET", &format!("/Contacts(1)/{n}"), None);
+        assert_eq!((s, &j["value"]), (200, &json!("5")), "{n}: {j}");
+    }
+}
+
+/// An edit refused with its reply leaves no file in external storage, so
+/// the next one of that name is written.
+#[test]
+fn refused_edit_leaves_no_file() {
+    let (h, dir) = odd("od-ext");
+    let doc = |text: &[u8]| {
+        Some(json!({"Doc": b64(text), "Doc@com.filemaker.odata.Filename": "note.txt"}))
+    };
+    for (m, p) in [
+        ("PATCH", "/Contacts(1)?$select=Nope"),
+        ("POST", "/Contacts?$select=Nope"),
+    ] {
+        assert_eq!(h.call(m, p, doc(b"old")).0, 400, "{m}");
+    }
+    let (s, j) = h.call("PATCH", "/Contacts(1)", doc(b"new text"));
+    assert_eq!(s, 200, "{j}");
+    let url = format!("{DB}/Contacts(1)/Doc/$value");
+    let (s, _, out) = h.raw("GET", &url, &[("Authorization", OD)], b"");
+    assert_eq!((s, &out[..]), (200, &b"new text"[..]));
+    // Outside the hosted file, or this test shows nothing.
+    fn holds(dir: &std::path::Path) -> bool {
+        ok(std::fs::read_dir(dir)).any(|e| {
+            let p = ok(e).path();
+            p.is_dir() && holds(&p) || p.ends_with("note.txt")
+        })
+    }
+    assert!(holds(&dir));
+}
+
+/// Aggregated rows count in the reply's limit, and columns are limited.
+#[test]
+fn apply_limits() {
+    let h = rich("od-applimit");
+    let many = |n: usize, item: &str| -> String {
+        let items: Vec<String> = (0..n).map(|i| format!("{item} as a{i}")).collect();
+        items.join(",")
+    };
+    let status = |q: String| h.call("GET", &format!("/Contacts?{q}"), None).0;
+    assert_eq!(
+        status(format!("$apply=aggregate({})", many(100, "$count"))),
+        200
+    );
+    assert_eq!(
+        status(format!("$apply=aggregate({})", many(101, "$count"))),
+        400
+    );
+    assert_eq!(status(format!("$compute={}", many(100, "1"))), 200);
+    assert_eq!(status(format!("$compute={}", many(101, "1"))), 400);
+    let long = format!("$compute=1{} as a", " add 1".repeat(1_000));
+    assert_eq!(status(long), 400);
+    // 64 orders of one contact, expanded to that contact and its orders
+    // again, twice: 262,144 rows for 8,320 records.
+    let parts: String = (0..64)
+        .map(|i| {
+            format!("--b\r\nContent-Type: application/http\r\n\r\nPOST Orders HTTP/1.1\r\nContent-Type: application/json\r\nPrefer: return=minimal\r\n\r\n{{\"Code\":\"N{i}\",\"ContactId\":3}}\r\n")
+        })
+        .collect();
+    let hs = [
+        ("Authorization", OD),
+        ("Content-Type", "multipart/mixed; boundary=b"),
+    ];
+    let b = format!("{parts}--b--\r\n");
+    h.raw("POST", &format!("{DB}/$batch"), &hs, b.as_bytes());
+    assert_eq!(h.get("/Contacts(3)/Orders/$count"), 64);
+    let mut nested = "$apply=groupby((ROWID))".to_string();
+    for _ in 0..2 {
+        nested = format!("$select=Code;$expand=Contacts($select=Id;$expand=Orders({nested}))");
+    }
+    let nested = format!("/Contacts(3)?$expand=Orders({nested})");
+    let (s, j) = h.call("GET", &nested, None);
+    assert_eq!((s, j["error"]["code"].as_str()), (400, Some("960")));
 }

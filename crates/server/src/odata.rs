@@ -43,16 +43,22 @@ const BAD_PARAMETER: u32 = 960;
 /// rather than run out of stack.
 const MAX_DEPTH: usize = 100;
 
-/// Longest `$filter` or `$search`, in tokens. A chain of operators is as
-/// deep as it is long once parsed, and is evaluated on the request
-/// thread's stack.
+/// Longest `$filter` or `$search`, in tokens.
 const MAX_TOKENS: usize = 2_000;
+/// Most `and`, `or` and arithmetic operators in one expression (the space
+/// between two words of `$search` is one). A chain of them is as deep as
+/// it is long once parsed, and is evaluated on the request thread's stack:
+/// 2,000 overflowed its 2 MB in a debug build.
+const MAX_OPS: usize = 500;
 /// Most records in one page (public Claris documentation); the rest
 /// through `@odata.nextLink`.
 const PAGE: usize = 10_000;
 /// Most entities in one reply, `$expand` included: nested expansions
 /// multiply.
 const MAX_ENTITIES: usize = 250_000;
+/// Most properties in one `$compute`, and most grouping fields and
+/// aggregates in one aggregation: every row holds them all.
+const MAX_COLUMNS: usize = 100;
 
 /// Pseudo field ids of the record id and its modification count.
 const ROWID: u32 = u32::MAX;
@@ -1160,6 +1166,8 @@ struct Parser<'a> {
     toks: Vec<Tok>,
     at: usize,
     depth: usize,
+    /// Operators taken, up to [`MAX_OPS`].
+    ops: usize,
     field: NameFn<'a>,
     nav: NameFn<'a>,
     /// The entity's occurrence.
@@ -1183,11 +1191,21 @@ impl Parser<'_> {
         t
     }
 
+    /// One more operator of a chain.
+    fn chain(&mut self, op: Op, a: Expr, b: Expr) -> R<Expr> {
+        self.ops += 1;
+        if self.ops > MAX_OPS {
+            return Err(BAD_PARAMETER);
+        }
+        Ok(Expr::Bin(op, Box::new(a), Box::new(b)))
+    }
+
     fn or(&mut self) -> R<Expr> {
         let mut e = self.and()?;
         while self.peek_word() == Some("or") {
             self.at += 1;
-            e = Expr::Bin(Op::Or, Box::new(e), Box::new(self.and()?));
+            let b = self.and()?;
+            e = self.chain(Op::Or, e, b)?;
         }
         Ok(e)
     }
@@ -1196,7 +1214,8 @@ impl Parser<'_> {
         let mut e = self.not()?;
         while self.peek_word() == Some("and") {
             self.at += 1;
-            e = Expr::Bin(Op::And, Box::new(e), Box::new(self.not()?));
+            let b = self.not()?;
+            e = self.chain(Op::And, e, b)?;
         }
         Ok(e)
     }
@@ -1244,7 +1263,8 @@ impl Parser<'_> {
                 _ => return Ok(e),
             };
             self.at += 1;
-            e = Expr::Bin(op, Box::new(e), Box::new(self.multiplicative()?));
+            let b = self.multiplicative()?;
+            e = self.chain(op, e, b)?;
         }
     }
 
@@ -1258,7 +1278,8 @@ impl Parser<'_> {
                 _ => return Ok(e),
             };
             self.at += 1;
-            e = Expr::Bin(op, Box::new(e), Box::new(self.primary()?));
+            let b = self.primary()?;
+            e = self.chain(op, e, b)?;
         }
     }
 
@@ -1406,7 +1427,8 @@ impl Parser<'_> {
         let mut e = self.search_and(fields)?;
         while self.peek_word() == Some("OR") {
             self.at += 1;
-            e = Expr::Bin(Op::Or, Box::new(e), Box::new(self.search_and(fields)?));
+            let b = self.search_and(fields)?;
+            e = self.chain(Op::Or, e, b)?;
         }
         Ok(e)
     }
@@ -1420,7 +1442,8 @@ impl Parser<'_> {
                 Some(Tok::Word(w)) if w == "AND" => self.at += 1,
                 _ => {}
             }
-            e = Expr::Bin(Op::And, Box::new(e), Box::new(self.search_not(fields)?));
+            let b = self.search_not(fields)?;
+            e = self.chain(Op::And, e, b)?;
         }
     }
 
@@ -1466,6 +1489,7 @@ fn parser<'a>(s: &str, root: u32, field: NameFn<'a>, nav: NameFn<'a>) -> R<Parse
         toks,
         at: 0,
         depth: 0,
+        ops: 0,
         field,
         nav,
         root,
@@ -1959,7 +1983,13 @@ impl Opts {
                     o.select = Some(split_top(&v, ',').iter().map(|s| s.to_string()).collect())
                 }
                 "$orderby" => o.orderby = order_items(&v),
+                "$apply" | "$compute" if tokens(&v)?.len() > MAX_TOKENS => {
+                    return Err(BAD_PARAMETER);
+                }
                 "$apply" => o.apply = Some(v),
+                "$compute" if split_top(&v, ',').len() > MAX_COLUMNS => {
+                    return Err(BAD_PARAMETER);
+                }
                 "$compute" => o.compute = Some(v),
                 "$top" => o.top = Some(num(&v)?),
                 "$skip" => o.skip = num(&v)?,
@@ -2201,6 +2231,10 @@ impl Stage {
     /// `aggregate` over the rows with the same `keys` (all of them
     /// without keys): the keys, then the aggregates.
     fn group(&self, db: &Database, set: &Set, keys: &[&str], aggregates: &str) -> R<Table> {
+        let aggregates = split_top(aggregates, ',');
+        if keys.len() + aggregates.len() > MAX_COLUMNS {
+            return Err(BAD_PARAMETER);
+        }
         let mut cols = Vec::new();
         let mut key_values = Vec::new();
         for k in keys {
@@ -2224,7 +2258,7 @@ impl Stage {
         }
         let members: Vec<Vec<usize>> = groups.iter().map(|g| g.1.clone()).collect();
         let mut rows: Vec<Vec<Json>> = groups.into_iter().map(|g| g.0).collect();
-        for item in split_top(aggregates, ',') {
+        for item in aggregates {
             let (what, alias) = split_word(item, " as ")?;
             let of = match what {
                 "$count" => None,
@@ -2579,11 +2613,27 @@ fn fits(text: &str, dt: DataType) -> R<()> {
     }
 }
 
-/// `Name[2]`: the name and the repetition, if given.
-fn split_rep(name: &str) -> R<(&str, Option<u32>)> {
-    match name.strip_suffix(']').and_then(|x| x.rsplit_once('[')) {
-        Some((n, i)) => Ok((n, Some(i.trim().parse().map_err(|_| BAD_PARAMETER)?))),
-        None => Ok((name, None)),
+/// `Name[2]`: the name and the repetition, if given. A field may itself be
+/// named `Size [cm]` or `Size [2]`.
+fn split_rep<'n>(db: &Database, table: u32, name: &'n str) -> (&'n str, Option<u32>) {
+    let whole = db.table(table).and_then(|t| t.field_by_name(unquote(name)));
+    let split = || {
+        let (n, i) = name.strip_suffix(']')?.rsplit_once('[')?;
+        Some((n, Some(i.trim().parse().ok()?)))
+    };
+    match whole {
+        Some(_) => (name, None),
+        None => split().unwrap_or((name, None)),
+    }
+}
+
+/// Field `f`'s number of repetitions; `rep`, if given, must be one of them.
+fn repetitions(db: &Database, table: u32, f: u32, rep: Option<u32>) -> R<u32> {
+    let field = db.table(table).and_then(|t| t.field(f));
+    let reps = field.map_or(1, engine::repetitions);
+    match rep {
+        Some(n) if n == 0 || n > reps => Err(FIELD_MISSING),
+        _ => Ok(reps),
     }
 }
 
@@ -2598,12 +2648,14 @@ fn write(db: &mut Database, set: &Set, r: usize, body: &Json) -> R<()> {
     let mut values = Vec::new();
     let mut files = Vec::new();
     for (k, v) in m.iter().filter(|(k, _)| !k.contains('@')) {
-        let (name, rep) = split_rep(k)?;
-        let rep = rep.unwrap_or(1);
+        let (name, rep) = split_rep(db, set.table, k);
         let f = field_id(db, set.table, name)?;
+        repetitions(db, set.table, f, rep)?;
+        let rep = rep.unwrap_or(1);
         let dt = data_type(db, set.table, f);
-        // The record id is not written.
-        if f == ROWID || f == ROWMODID || rep == 0 {
+        // The record id is not written, and repetitions after 255 have no
+        // key in a saved record: the value would be lost.
+        if f == ROWID || f == ROWMODID || rep > 255 {
             return Err(BAD_PARAMETER);
         }
         writable(db, set.table, f)?;
@@ -2673,6 +2725,13 @@ impl<'a> Call<'a> {
         }
     }
 
+    /// Counts `n` more entities in the reply.
+    fn spend(&self, n: usize) -> R<()> {
+        self.left
+            .set(self.left.get().checked_sub(n).ok_or(BAD_PARAMETER)?);
+        Ok(())
+    }
+
     /// A record's URL.
     fn url(&self, db: &Database, set: &Set, r: usize) -> String {
         format!(
@@ -2687,8 +2746,7 @@ impl<'a> Call<'a> {
     /// and the expanded navigation properties. By default every field but
     /// containers and summaries (public Claris documentation).
     fn entity(&self, db: &Database, set: &Set, r: usize, o: &Opts) -> R<Map<String, Json>> {
-        self.left
-            .set(self.left.get().checked_sub(1).ok_or(BAD_PARAMETER)?);
+        self.spend(1)?;
         let t = db.table(set.table).ok_or(TABLE_MISSING)?;
         let mut computed = Vec::new();
         for item in split_top(o.compute.as_deref().unwrap_or(""), ',') {
@@ -2811,6 +2869,7 @@ impl<'a> Call<'a> {
                         .skip(o.skip)
                         .take(wanted.min(page))
                         .collect();
+                    self.spend(t.rows.len())?;
                     let next = (wanted > page).then(|| o.next(page));
                     return Ok((t.entities(o.select.as_deref())?, count, next));
                 }
@@ -2965,8 +3024,10 @@ impl<'a> Call<'a> {
                     let r = r.ok_or(RECORD_DENIED)?;
                     write(db, &set, r, &b)?;
                     db.commit_record(set.table, r);
+                    // The files last: a refused reply undoes the record only.
+                    let reply = self.written(201, db, &set, r)?;
                     self.externals(db)?;
-                    self.written(201, db, &set, r)
+                    Ok(reply)
                 }
                 // Updates and deletions by `$filter` (public Claris
                 // documentation); without one, 400.
@@ -3027,7 +3088,10 @@ impl<'a> Call<'a> {
         // `/{nav}`, `/{nav}(key)/…`: through related records, one
         // relationship at a time.
         while let [first, rest @ ..] = more {
-            let (name, key) = split_key(first)?;
+            // Else a field, `Weight (kg) net`.
+            let Ok((name, key)) = split_key(first) else {
+                break;
+            };
             let Some(other) = pick(navigation(db, set.to), name) else {
                 break;
             };
@@ -3084,7 +3148,7 @@ impl<'a> Call<'a> {
                 (std::iter::once(f).chain(rest).copied().collect(), Some(n))
             }
             [f, rest @ ..] => {
-                let (name, rep) = split_rep(f)?;
+                let (name, rep) = split_rep(db, set.table, f);
                 (std::iter::once(&name).chain(rest).copied().collect(), rep)
             }
             [] => (Vec::new(), None),
@@ -3095,8 +3159,10 @@ impl<'a> Call<'a> {
                 let b = self.request_body()?;
                 write(db, set, r, &b)?;
                 db.commit_record(set.table, r);
+                // The files last: a refused reply undoes the record only.
+                let reply = self.written(200, db, set, r)?;
                 self.externals(db)?;
-                self.written(200, db, set, r)
+                Ok(reply)
             }
             // A container's file as the body (public Claris
             // documentation): its type in `Content-Type`, its name in
@@ -3137,6 +3203,7 @@ impl<'a> Call<'a> {
             }
             ("GET", [field, ty]) if ty.starts_with("Edm.") => {
                 let f = field_id(db, set.table, field)?;
+                repetitions(db, set.table, f, rep)?;
                 let v = Lit::of(&prop_rep(db, set.table, r, f, rep.unwrap_or(1)));
                 // 502 is in the public Claris documentation.
                 let v = cast(&v, cast_type(ty)?).ok_or(502u32)?;
@@ -3145,13 +3212,7 @@ impl<'a> Call<'a> {
             ("GET", [field] | [field, "$value"]) => {
                 let f = field_id(db, set.table, field)?;
                 let file = data_type(db, set.table, f) == DataType::Container;
-                let reps = db
-                    .table(set.table)
-                    .and_then(|t| t.field(f))
-                    .map_or(1, engine::repetitions);
-                if rep.is_some_and(|n| n == 0 || n > reps) {
-                    return Err(FIELD_MISSING);
-                }
+                let reps = repetitions(db, set.table, f, rep)?;
                 if more.len() == 2 {
                     let rep = rep.unwrap_or(1);
                     if file {
@@ -3200,8 +3261,9 @@ impl<'a> Call<'a> {
 
     /// Relates a record to a related one, or undoes it (`on` false): the
     /// match fields of one side take the other's values, or are emptied.
-    /// The related record's side is written, unless its match fields
-    /// identify it (a unique field, a serial number) or cannot be written.
+    /// The side written is the one whose match fields do not identify their
+    /// record: writing those would detach its other related records. When
+    /// that does not tell the sides apart, the request is refused.
     fn relate(
         &self,
         db: &mut Database,
@@ -3227,17 +3289,29 @@ impl<'a> Call<'a> {
                 false => (p.right_field, p.left_field),
             })
             .collect();
-        let free = |table: u32, f: u32| {
-            writable(db, table, f).is_ok()
-                && db
-                    .table(table)
-                    .and_then(|t| t.field(f))
-                    .is_some_and(|f| !f.def.validation().unique && !f.def.auto_serial())
+        // 0: never written; 1: may identify the record; 2: does not.
+        let rank = |table: u32, f: u32| {
+            let field = db.table(table).and_then(|t| t.field(f));
+            let Some(def) = field
+                .map(|f| &f.def)
+                .filter(|_| writable(db, table, f).is_ok())
+            else {
+                return 0;
+            };
+            let v = def.validation();
+            match (v.unique || def.auto_serial(), v.not_empty) {
+                (true, _) => 0,
+                (_, true) => 1,
+                _ if def.auto_calculation() => 1,
+                _ => 2,
+            }
         };
-        let theirs = pairs.iter().all(|p| free(other.table, p.1));
-        if pairs.is_empty() || !(theirs || pairs.iter().all(|p| free(set.table, p.0))) {
+        let own = pairs.iter().map(|p| rank(set.table, p.0)).min();
+        let their = pairs.iter().map(|p| rank(other.table, p.1)).min();
+        if own == their {
             return Err(BAD_PARAMETER);
         }
+        let theirs = their > own;
         let (to, y, from, z) = match theirs {
             true => (other.table, x, set.table, r),
             false => (set.table, r, other.table, x),
@@ -3250,6 +3324,11 @@ impl<'a> Call<'a> {
             }
             let text = if on {
                 let v = db.value_rep(from, z, g, 1);
+                // An empty key matches nothing: this would only undo the
+                // link the record has.
+                if v.to_text().is_empty() {
+                    return Err(BAD_PARAMETER);
+                }
                 db.store_value(to, f, &v)
             } else {
                 String::new()
@@ -4078,6 +4157,23 @@ mod tests {
     fn check(f: &str) -> bool {
         let e = parse_filter(f, &names).unwrap_or_else(|c| panic!("{f}: {c}"));
         eval(&e, &row) == Lit::Bool(true)
+    }
+
+    /// The deepest expressions taken fit in half a request thread's stack.
+    #[test]
+    fn deepest_expressions() {
+        let run = || {
+            let nots = |f: &str| format!("{}{f}{}", "not (".repeat(45), ")".repeat(45));
+            let sum = format!("1{}", " add 1".repeat(MAX_OPS));
+            assert!(!check(&nots(&format!("{sum} eq {}", MAX_OPS + 1))));
+            assert!(check(&format!("true{}", " and true".repeat(MAX_OPS))));
+            let e = parse_search(&"a ".repeat(MAX_OPS + 1), &[1]);
+            assert_eq!(e.map(|e| eval(&e, &row)), Ok(Lit::Bool(true)));
+            let over = format!("1{} eq 1", " add 1".repeat(MAX_OPS + 1));
+            assert_eq!(parse_filter(&over, &names), Err(BAD_PARAMETER));
+        };
+        let t = std::thread::Builder::new().stack_size(1 << 20).spawn(run);
+        assert!(t.is_ok_and(|t| t.join().is_ok()));
     }
 
     #[test]

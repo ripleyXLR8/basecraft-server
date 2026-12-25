@@ -70,7 +70,7 @@ The public Claris documentation gives 403 to an account that "lacks the required
 
 ### 2.2 References
 
-`{"@odata.id": "/fmi/odata/v4/{db}/Orders('A1')"}` (a full URL, a path or `Orders('A1')`) as the body of `POST`, `PATCH` or `PUT …/{nav}/$ref` relates that record to the one in the URL; `DELETE …/{nav}({key})/$ref` undoes it (public Claris documentation, "Update record references"). The match fields of the related record take the values of this record's, or are emptied. When the related record's match fields identify it (a unique field, a serial number) or cannot be written, this record's own are written instead. Only relationships whose every criterion is `=`: 400, error 960 for the others. (Which side FileMaker Server writes is to verify.)
+`{"@odata.id": "/fmi/odata/v4/{db}/Orders('A1')"}` (a full URL, a path or `Orders('A1')`) as the body of `POST`, `PATCH` or `PUT …/{nav}/$ref` relates that record to the one in the URL; `DELETE …/{nav}({key})/$ref` undoes it (public Claris documentation, "Update record references"). The match fields of one of the two records take the other's values, or are emptied. The side written is the one whose match fields do not identify their record: never a field that is unique, a serial number or cannot be written, and one that is "not empty" or filled by an auto-enter calculation only when the other side's is a stronger key. 400, error 960, and nothing written, when that does not tell the two sides apart, when the value to copy is empty (it would relate nothing), or when a criterion of the relationship is not `=`. (Which side FileMaker Server writes is to verify.)
 
 ## 3. The model
 
@@ -130,7 +130,7 @@ Flags are written only when true. Each entity set also carries the OData annotat
 Public Claris documentation:
 - **In a JSON body** (create or edit): the container's value is its file in base64, with `{field}@com.filemaker.odata.Filename` for its name and `{field}@com.filemaker.odata.ContentType` for its type. Without a name, the file is named after the field with an extension from the content type, or else from the file's first octets (PNG, JPEG, GIF, PDF, TIFF, BMP; `.bin` otherwise). `null` empties the container. Data that is not base64 gets 400, error 960.
 - **As the body**: `PATCH /{db}/{set}({key})/{field}` with the file's octets, its type in `Content-Type` and its name in `Content-Disposition` (`inline; filename=photo.png`).
-- A repetition of a container cannot be written (400); `Field[2]` writes repetition 2 of other fields.
+- A repetition of a container cannot be written (400); `Field[2]` writes repetition 2 of other fields. A repetition the field does not have gets 400, error 102; one after 255, 400, error 960 (a limit of basecraft-server).
 - A field set to external storage gets its file next to the hosted file, as Data API uploads do ([containers.md](containers.md)).
 
 ## 4. Query options
@@ -155,7 +155,7 @@ An option starting with `$` that is unknown, misspelled, given twice or not deco
 
 ### 4.2 Pages
 
-At most 10,000 records are returned at a time (public Claris documentation, "Request records from a table"), fewer with `Prefer: odata.maxpagesize`. When `$top` allows more, `@odata.nextLink` is the URL of the next page: the same options with `$skip` moved on. Pages are read separately: records created or deleted between two requests shift them. Each `$expand` list is cut at 10,000 too, with `{nav}@odata.nextLink`. A reply holds at most 250,000 records, expanded ones included; beyond that, 400, error 960 (a limit of basecraft-server).
+At most 10,000 records are returned at a time (public Claris documentation, "Request records from a table"), fewer with `Prefer: odata.maxpagesize`. When `$top` allows more, `@odata.nextLink` is the URL of the next page: the same options with `$skip` moved on. Pages are read separately: records created or deleted between two requests shift them. Each `$expand` list is cut at 10,000 too, with `{nav}@odata.nextLink`. A reply holds at most 250,000 records, expanded ones and the rows of `$apply` included; beyond that, 400, error 960 (a limit of basecraft-server).
 
 ### 4.3 `$apply`
 
@@ -169,11 +169,11 @@ Public Claris documentation ("Query option $apply"): one to three transformation
 | `aggregate` | `expression with method as Alias`, or `$count as Alias`, separated by commas; methods `sum`, `min`, `max`, `average`, `countdistinct` |
 | `groupby` | `(Field,…)`, alone or followed by `,aggregate(…)` |
 
-`null` values are left out of the methods; a sum, average, minimum or maximum of no value is `null`. Groups come in the order they first appear, text compared exactly (to verify). After an aggregation the properties are the grouping fields and the aliases: later transformations, `$filter`, `$orderby`, `$select`, `$count`, `$top` and `$skip` work on them, and `$search`, `$expand` and `$compute` get 400. `$apply` also works in `$expand`.
+`null` values are left out of the methods; a sum, average, minimum or maximum of no value is `null`. Groups come in the order they first appear, text compared exactly (to verify). After an aggregation the properties are the grouping fields and the aliases: later transformations, `$filter`, `$orderby`, `$select`, `$count`, `$top` and `$skip` work on them, and `$search`, `$expand` and `$compute` get 400. `$apply` also works in `$expand`. An aggregation has at most 100 grouping fields and aggregates together, and the whole option at most 2,000 words, operators, parentheses and commas; beyond that, 400, error 960 (limits of basecraft-server).
 
 ### 4.4 `$compute`
 
-`expression as Alias`, separated by commas (public Claris documentation, "Query option $compute"). The aliases are returned with the default properties, or when `$select` names them. An alias may be in double quotes and may not be a field's name (400). Aliases cannot be used in `$filter` (public Claris documentation) nor, here, in `$orderby`.
+`expression as Alias`, separated by commas (public Claris documentation, "Query option $compute"). The aliases are returned with the default properties, or when `$select` names them. An alias may be in double quotes and may not be a field's name (400). Aliases cannot be used in `$filter` (public Claris documentation) nor, here, in `$orderby`. At most 100 properties, and 2,000 words, operators, parentheses and commas in all; beyond that, 400, error 960 (limits of basecraft-server).
 
 ## 5. `$filter`
 
@@ -188,7 +188,7 @@ Public Claris documentation ("Query option $apply"): one to three transformation
   Function names are case-insensitive. A function whose argument is `null` or of the wrong kind gives `null` (`false` for `contains`, `startswith`, `endswith`). Also `totalseconds` (of a duration), `mindatetime()`, `maxdatetime()` and `totaloffsetminutes` (always 0: timestamps are in UTC here, literals' offsets applied). Not supported: `fractionalseconds`, `isof`, `matchesPattern`, the geo functions (400, error 960); the public Claris documentation lists `fractionalseconds`, `isof` and the geo functions as unsupported by FileMaker Server too.
 - Literals: `'text'` (a quote doubled inside), numbers, `true`, `false`, `null`, and unquoted dates `2026-03-04`, times `13:05:09` and timestamps `2026-03-04T13:05:09Z`, with an offset or a fraction of a second too: they compare as instants, to the thousandth.
 - Field names are bare words, or in double quotes when they hold spaces. They may follow their own table's name, `Purchase/ID` (public Claris documentation); each part may be in quotes: `"Order Lines"/"Unit Cost"`.
-- An expression holds at most 2,000 words, operators, parentheses and commas, nested 100 deep; beyond that, 400 (limits of basecraft-server). `$search` too.
+- An expression holds at most 2,000 words, operators, parentheses and commas, nested 100 deep, with at most 500 `and`, `or` and arithmetic operators; beyond that, 400 (limits of basecraft-server). `$search` too, where the space between two words counts as an operator.
 - Numbers compare as numbers; text compares character by character and is case-sensitive, as in the OData standard (to verify: FileMaker Server's own comparisons may ignore case). Dates, times and timestamps compare through their ISO text.
 - `x eq null` is true for an empty value; any other comparison with `null` is false.
 - Lambda operators over a navigation property (OData v4): `Orders/any(o: o/Item eq 'Pen')` is true when a related record satisfies the condition, `Orders/all(o: startswith(o/Code,'A'))` when every one does (true when there is none); `Orders/any()` when there is at least one related record. Inside the condition, fields are written `variable/Field`, and `$it/Field` names a field of the entity; bare names are refused there (400, error 960). Lambdas nest: `Orders/any(o: o/Lines/any(l: l/Qty gt o/Min))`, the inner condition seeing the variables of the lambdas around it; a variable may not reuse an outer one's name (400, error 960). The public Claris documentation lists `any` and `all` as unsupported by FileMaker Server: what FileMaker Server 26 answers to them is to verify.
