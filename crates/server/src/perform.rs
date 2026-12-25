@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use fmp12::security::LoginError;
+use fmp12::security::{Level, LoginError, MODIFIABLE, NO_ACCESS, RecordAccess};
 use fmp12::write::{Entry, Item};
 
 use crate::auth;
@@ -25,6 +25,10 @@ pub mod err {
     /// A lock held by another session ("record in use").
     pub const LOCK_CONFLICT: u16 = 8003;
     pub const FILE_LOCKED: u16 = 300;
+    /// "Record modification ID does not match": the record was changed
+    /// since this session lost its lock (the code FileMaker Server sends
+    /// here is to verify).
+    pub const MODIFIED: u16 = 306;
     pub const NO_FILE: u16 = 802;
     /// "Exceeded host's capacity": `--max-clients` reached (SEC-01).
     pub const HOST_FULL: u16 = 812;
@@ -59,12 +63,19 @@ pub struct Session {
     /// Disconnected by an administrator: ended, not parked, when its TCP
     /// connection goes.
     pub kicked: bool,
+    /// The TCP connection that carries the session (`Connection::tcp`), 0
+    /// for none, and when it was last heard.
+    pub tcp: u64,
+    pub heard: Instant,
+    /// The other TCP connection that used the session since then, while it
+    /// is open.
+    pub elsewhere: Option<u64>,
     open: BTreeMap<u32, Open>,
 }
 
 #[derive(Default)]
 struct Open {
-    login: Option<fmp12::security::Session>,
+    login: Option<Login>,
     /// Account and password of the login: a server script logs in with
     /// them in its own session (scripts.md §2).
     // ponytail: kept in memory for the session's life, as the host needs
@@ -79,6 +90,21 @@ struct Open {
     /// Records nodes `[T].[5]` whose values `UPDATE_TABLE` computed:
     /// announced at their UNLOCK.
     computed: Vec<Key>,
+    /// Keys whose lock went with the TCP connection, with their
+    /// modification count then (`None`: no such node).
+    lost: BTreeMap<Key, Option<u64>>,
+    /// The node stream being downloaded in pieces, so that they are all
+    /// of one state of the file.
+    partial: Option<Partial>,
+}
+
+/// A key, the stream under it, where its entries start and when its last
+/// piece was sent.
+type Partial = (Key, Vec<u8>, Vec<usize>, Instant);
+
+/// `[T].[5].[R]` of a table, not an item of a catalogue such as `[4].[5].[L]`.
+fn is_record(k: &[Vec<u8>]) -> bool {
+    k.len() == 3 && k[1] == [5] && fmp12::path_int(&k[0]).is_some_and(|t| t >= 128)
 }
 
 static OWNERS: AtomicU64 = AtomicU64::new(1);
@@ -104,27 +130,66 @@ impl Session {
             product: String::new(),
             since: std::time::SystemTime::now(),
             kicked: false,
+            tcp: 0,
+            heard: Instant::now(),
+            elsewhere: None,
             open: BTreeMap::new(),
         }
     }
 
     /// The TCP connection is lost: its locks go and uploads not committed
-    /// are dropped; logins and subscriptions stay for a reconnection.
+    /// are dropped; logins and subscriptions stay for a reconnection. When
+    /// the client is already back on another TCP connection, they all stay.
     pub fn park(&mut self, host: &Host) {
+        self.outbox.detach();
+        self.tcp = 0;
+        if self.elsewhere.is_none() {
+            self.drop_locks(host);
+        }
+    }
+
+    fn drop_locks(&mut self, host: &Host) {
         for f in &host.files {
-            if let Ok(mut s) = f.lock_store() {
-                s.locks.retain(|_, (o, _)| *o != self.owner);
+            let Ok(mut st) = f.lock_store() else { continue };
+            if let Some(o) = self.open.get_mut(&f.id) {
+                for (k, _) in st.locks.iter().filter(|(_, (o, _))| *o == self.owner) {
+                    // The count first lost stands until the key is locked again.
+                    o.lost.entry(k.clone()).or_insert_with(|| st.mod_count(k));
+                }
             }
+            st.locks.retain(|_, (o, _)| *o != self.owner);
         }
         for o in self.open.values_mut() {
             o.uploads.clear();
             o.uploaded.clear();
+            o.partial = None;
         }
-        self.outbox.detach();
+    }
+
+    /// Drops the downloads in pieces not continued for `age`.
+    pub fn drop_pieces(&mut self, age: std::time::Duration) {
+        for o in self.open.values_mut() {
+            o.partial.take_if(|(.., sent)| sent.elapsed() >= age);
+        }
+    }
+
+    /// Why this session may not change the structure at `key` now: another
+    /// session holds a lock there, or this one lost its lock on the schema
+    /// or on the key with a TCP connection and has not locked it again.
+    fn structure_refused(&self, st: &store::Store, file: u32, key: &[Vec<u8>]) -> Option<u16> {
+        if st.lock_holder(key, 9, self.owner).is_some() {
+            return Some(err::LOCK_CONFLICT);
+        }
+        let covers = |k: &Key| {
+            !is_record(k) && (*k == [vec![8]] || key.starts_with(k) || k.starts_with(key))
+        };
+        let lost = &self.open.get(&file)?.lost;
+        lost.keys().any(covers).then_some(err::MODIFIED)
     }
 
     /// Ends the session.
     pub fn close(&mut self, host: &Host) {
+        self.elsewhere = None;
         self.park(host);
         if let Ok(mut subs) = host.subs.lock() {
             subs.retain(|s| s.owner != self.owner);
@@ -179,9 +244,79 @@ impl Session {
             .collect()
     }
 
-    fn logged_in(&self, file: u32) -> bool {
-        self.open.get(&file).is_some_and(|o| o.login.is_some())
+    /// Whether this session has `file` open.
+    pub fn has_open(&self, file: u32) -> bool {
+        self.open.contains_key(&file)
     }
+
+    fn login(&self, file: u32) -> Option<&Login> {
+        self.open.get(&file)?.login.as_ref()
+    }
+
+    fn logged_in(&self, file: u32) -> bool {
+        self.login(file).is_some()
+    }
+
+    fn full_access(&self, file: u32) -> bool {
+        self.login(file).is_some_and(Login::full_access)
+    }
+}
+
+type Login = fmp12::security::Session;
+
+const CREATE: fn(&RecordAccess) -> Level = |a| a.create;
+const EDIT: fn(&RecordAccess) -> Level = |a| a.edit;
+const DELETE: fn(&RecordAccess) -> Level = |a| a.delete;
+
+/// Whether the account may do one of `actions` on records of `table`, and
+/// change `fields` there. The host does not rely on the client for this
+/// (what FileMaker Pro and FileMaker Server check is to verify). An action
+/// limited by a calculation passes.
+// ponytail: limiting calculations are not evaluated, and reads are not
+// filtered; both need the record's values at each command.
+fn may(
+    st: &store::Store,
+    login: Option<&Login>,
+    table: &[u8],
+    actions: &[fn(&RecordAccess) -> Level],
+    fields: &BTreeSet<u32>,
+) -> bool {
+    let Some(l) = login else { return false };
+    if l.full_access() {
+        return true;
+    }
+    // Only a base table holds records: no other node of the file.
+    let Some(t) = fmp12::save::key_int(table).filter(|_| st.table_keys.contains(table)) else {
+        return false;
+    };
+    let set = l.privileges();
+    let access = set.table(t);
+    let allowed = actions.iter().any(|a| a(&access) != Level::No)
+        && fields.iter().all(|&f| set.field(t, f) == MODIFIABLE);
+    // A client running a script set to run with full access privileges is
+    // taken to send the script's changes as the account's own (to verify).
+    allowed || st.elevated.iter().any(|&id| set.script(id) != NO_ACCESS)
+}
+
+/// A field whose value can change without the user typing it, in a new
+/// record or in one the file has: the account needs no right on it. The
+/// value itself is not checked.
+fn enters_itself(f: &fmp12::schema::Field, new: bool) -> bool {
+    use fmp12::schema::AutoStamp::*;
+    f.kind() != fmp12::schema::FieldKind::Normal
+        || f.auto_lookup()
+        || f.auto_calculation()
+        || f.auto_last_visited()
+        || match f.auto_stamp() {
+            Some(
+                ModificationDate
+                | ModificationTime
+                | ModificationTimestamp
+                | ModificationName
+                | ModificationAccountName,
+            ) => true,
+            stamp => new && (stamp.is_some() || f.auto_serial() || f.auto_constant()),
+        }
 }
 
 /// The error-information block left in upload and commit replies
@@ -271,11 +406,11 @@ pub fn perform(host: &Arc<Host>, s: &mut Session, server: &str, peer: &str, cmd:
         }
         (op, Some(f)) if s.logged_in(f.id) => match op {
             0x5C => download_list(f, &mut p),
-            0x58 => upload_binary(f, &mut p),
-            0x57 => adjust_refcount(f, &mut p),
+            0x58 => upload_binary(f, s, &mut p),
+            0x57 => adjust_refcount(f, s, &mut p),
             0x61 => verify_container(f, &mut p),
             0x5F => download_file(f, &mut p),
-            0x56 => query(f, &mut p),
+            0x56 => query(f, s, &mut p),
             0x59 => compare_mod_counts(f, &mut p),
             0x3C | 0x3D => lock(host, f, s, op, &mut p),
             0x0E => upload_temp(s, &h, &mut p),
@@ -283,8 +418,8 @@ pub fn perform(host: &Arc<Host>, s: &mut Session, server: &str, peer: &str, cmd:
             0x49 => update_table(f, s, &h, &mut p),
             0x46 => commit(host, f, s, &h, &mut p),
             0x67 => Some(Push::default().u32(0x15).done()),
-            0x47 => create_record(f, &mut p),
-            0x48 => next_serial(f, &mut p),
+            0x47 => create_record(f, s, &mut p),
+            0x48 => next_serial(f, s, &mut p),
             0x1E => perform_script(host, f, s, &h, &mut p),
             _ => None,
         },
@@ -567,18 +702,23 @@ fn tunnel_user(text: &str) -> (String, Option<std::net::IpAddr>) {
 /// end between entries; the 18-octet position in the reply's
 /// error-information block comes back in the next request
 /// (containers.md §4).
-fn download(f: &Hosted, s: &Session, h: &Header, p: &mut Pop) -> Option<Vec<u8>> {
+fn download(f: &Hosted, s: &mut Session, h: &Header, p: &mut Pop) -> Option<Vec<u8>> {
     let key = p.key()?;
     p.u8();
     let from = p.raw(22).map_or(0, resume_at);
     // `[2]` and its values (`[2].[254]`, read again when a client resumes
     // after a lost connection), `[23].[1].[1]`.
     let public = key.first() == Some(&vec![2]) || key == [vec![23], vec![1], vec![1]];
-    let found = if s.logged_in(h.file) || public {
-        f.lock_store().ok()?.download(&key)
-    } else {
-        Found::Missing
+    let begun = match s.open.get_mut(&h.file) {
+        Some(o) if from > 0 => o.partial.take_if(|(k, ..)| *k == key),
+        _ => None,
     };
+    let found = match begun {
+        Some((_, b, marks, _)) => Found::Node(b, marks),
+        None if s.logged_in(h.file) || public => f.lock_store().ok()?.download(&key),
+        None => Found::Missing,
+    };
+    let mut more = false;
     let mut r = Push::default();
     match &found {
         Found::Node(b, marks) => {
@@ -590,6 +730,7 @@ fn download(f: &Hosted, s: &Session, h: &Header, p: &mut Pop) -> Option<Vec<u8>>
                 pos[..8].copy_from_slice(&(n as u64).to_be_bytes());
                 pos[8..16].copy_from_slice(&(n as u64).to_be_bytes());
                 pos[17] = 1;
+                more = true;
             }
             r.data(piece).raw(&pos).u8(2).u16(0)
         }
@@ -606,7 +747,11 @@ fn download(f: &Hosted, s: &Session, h: &Header, p: &mut Pop) -> Option<Vec<u8>>
         Found::Missing => 0,
     };
     eprintln!("  download {} from {from} -> {size} octets", show(&key));
-    Some(r.done())
+    let reply = r.done();
+    if let (true, Found::Node(b, marks), Some(o)) = (more, found, s.open.get_mut(&h.file)) {
+        o.partial = Some((key, b, marks, Instant::now()));
+    }
+    Some(reply)
 }
 
 /// Room for a piece of a long download: the reply's capacity, but no
@@ -655,6 +800,7 @@ fn download_list(f: &Hosted, p: &mut Pop) -> Option<Vec<u8>> {
     let base = p.key()?;
     p.u8()?;
     let list = p.block()?;
+    store::check_stream(&[], list).ok()?;
     let st = f.lock_store().ok()?;
     let b = if kind == 1 {
         let keys = store::parse_stream(&[], list).ok()?;
@@ -675,15 +821,26 @@ fn download_list(f: &Hosted, p: &mut Pop) -> Option<Vec<u8>> {
 /// (zero), the open-storage folder as a text, the field key, the table
 /// key, u8, the error-information block and the container's stream. The
 /// reply names the container's id in the table's store.
-fn upload_binary(f: &Hosted, p: &mut Pop) -> Option<Vec<u8>> {
+fn upload_binary(f: &Hosted, s: &Session, p: &mut Pop) -> Option<Vec<u8>> {
     p.raw(16)?;
     let folder = p.text()?;
     let field = fmp12::path_int(p.key()?.first()?)?;
     let table = p.key()?.into_iter().next()?;
     p.u8()?;
     let item = store::parse_stream(&[], p.block()?).ok()?;
-    let mut st = f.lock_store().ok()?;
-    match st.upload_binary(&table, field, &folder, &item) {
+    let Some(mut st) = f.lock_for_write() else {
+        return Some(code(err::FILE_LOCKED));
+    };
+    // Whether the record is new is not known here: the commit judges.
+    let own = fmp12::save::key_int(&table)
+        .and_then(|t| st.field(t, field))
+        .is_some_and(|d| enters_itself(&d, true));
+    let fields = if own { [].into() } else { [field].into() };
+    if !may(&st, s.login(f.id), &table, &[CREATE, EDIT], &fields) {
+        eprintln!("  container of field {field} refused: privileges");
+        return Some(code(err::NO_PRIVILEGE));
+    }
+    match st.upload_binary(&table, field, &folder, &item, s.conn) {
         Ok((id, again)) => {
             let note = if again { " (stored already)" } else { "" };
             eprintln!("  container of field {field} -> id {id}{note}");
@@ -704,10 +861,20 @@ fn upload_binary(f: &Hosted, p: &mut Pop) -> Option<Vec<u8>> {
 
 /// `0x57` ADJUST_REFCOUNT: i32 change on top, the stored container's key;
 /// the reply is the new use count (containers.md §2).
-fn adjust_refcount(f: &Hosted, p: &mut Pop) -> Option<Vec<u8>> {
+fn adjust_refcount(f: &Hosted, s: &Session, p: &mut Pop) -> Option<Vec<u8>> {
     let delta = p.u32()? as i32;
     let key = p.key()?;
-    let n = f.lock_store().ok()?.adjust_refcount(&key, delta);
+    let n = match f.lock_for_write() {
+        Some(mut st) => {
+            let acts = [CREATE, EDIT, DELETE];
+            if !may(&st, s.login(f.id), key.first()?, &acts, &[].into()) {
+                eprintln!("  use count of {} refused: privileges", show(&key));
+                return Some(code(err::NO_PRIVILEGE));
+            }
+            st.adjust_refcount(&key, delta)
+        }
+        None => Err("file not open".into()),
+    };
     eprintln!("  use count of {} {delta:+} -> {n:?}", show(&key));
     Some(Push::default().u32(n.unwrap_or(0)).done())
 }
@@ -746,8 +913,10 @@ fn download_file(f: &Hosted, p: &mut Pop) -> Option<Vec<u8>> {
     }
 }
 
-/// `0x56`: a query program (find.md); the reply is its node `[3]`.
-fn query(f: &Hosted, p: &mut Pop) -> Option<Vec<u8>> {
+/// `0x56`: a query program (find.md); the reply is its node `[3]`. Steps
+/// that change the file's structure: full access only, as for `upload`,
+/// new fonts in `[25].[5]` included (to verify).
+fn query(f: &Hosted, s: &Session, p: &mut Pop) -> Option<Vec<u8>> {
     p.u8()?;
     let program = store::parse_stream(&[], p.block()?).ok()?;
     if std::env::var_os("BASECRAFT_LOG_QUERIES").is_some() {
@@ -755,7 +924,31 @@ fn query(f: &Hosted, p: &mut Pop) -> Option<Vec<u8>> {
             eprintln!("    {} {:02x?}", show(&e.path), e.item);
         }
     }
-    let b = f.lock_store().ok()?.query(&program)?;
+    let changes = crate::find::changes(&program);
+    // No node of a file is that deep; each entry is copied under it.
+    if changes.iter().any(|(k, _)| k.len() > 16)
+        || !s.full_access(f.id) && crate::find::changes_structure(&program)
+    {
+        eprintln!("  query refused: it changes the structure");
+        return Some(code(err::NO_PRIVILEGE));
+    }
+    let b = if changes.is_empty() {
+        f.lock_store().ok()?.query(&program)?
+    } else {
+        let Some(mut st) = f.lock_for_write() else {
+            return Some(code(err::FILE_LOCKED));
+        };
+        for (dest, children) in changes {
+            for c in children {
+                let k = [&dest[..], &[c]].concat();
+                if let Some(e) = s.structure_refused(&st, f.id, &k) {
+                    eprintln!("  query insert of {} refused: {e}", show(&k));
+                    return Some(code(e));
+                }
+            }
+        }
+        st.query(&program)?
+    };
     eprintln!("  query -> {}", brief(&b));
     Some(Push::default().data(&b).raw(&[0; 19]).done())
 }
@@ -785,7 +978,7 @@ fn timestamp() -> Vec<u8> {
 
 /// `0x3C` LOCK and `0x3D` LOCK_UPGRADE on one key. Locks conflict along
 /// the key's path as well (intent locks on ancestors, `Store::lock_holder`).
-fn lock(host: &Host, f: &Hosted, s: &Session, op: u8, p: &mut Pop) -> Option<Vec<u8>> {
+fn lock(host: &Host, f: &Hosted, s: &mut Session, op: u8, p: &mut Pop) -> Option<Vec<u8>> {
     let mut ty = p.u16()?;
     if op == 0x3D {
         ty = p.u16()?;
@@ -815,6 +1008,11 @@ fn lock(host: &Host, f: &Hosted, s: &Session, op: u8, p: &mut Pop) -> Option<Vec
         );
     }
     st.locks.insert(key.clone(), (s.owner, ty));
+    // The client gets the record's present count with the lock, or reads
+    // the item again; an upgrade tells it nothing.
+    if let (0x3C, Some(o)) = (op, s.open.get_mut(&f.id)) {
+        o.lost.remove(&key);
+    }
     eprintln!("  lock {} type {ty}", show(&key));
     if op == 0x3D || !record {
         return Some(code(0));
@@ -847,6 +1045,12 @@ fn unlock(host: &Host, f: &Hosted, s: &mut Session, op: u8, p: &mut Pop) {
         p.key()
     })();
     let Ok(mut st) = f.lock_store() else { return };
+    // The client is done with a structure item whose lock was lost.
+    if let (0x3E | 0x41, Some(o)) = (op, s.open.get_mut(&f.id)) {
+        let one = key.as_ref().filter(|k| op == 0x3E && !k.is_empty());
+        o.lost
+            .retain(|k, _| is_record(k) || one.is_some_and(|u| u != k));
+    }
     match (op, key) {
         (0x42, _) => {}
         (0x3E, Some(k)) if !k.is_empty() => {
@@ -883,12 +1087,7 @@ fn upload_temp(s: &mut Session, h: &Header, p: &mut Pop) -> Option<Vec<u8>> {
 /// (empty), u16 `ff ff`, 16 zero octets, u32 length and the stream.
 /// Structure changes: full access only.
 fn upload(f: &Hosted, s: &mut Session, h: &Header, p: &mut Pop) -> Option<Vec<u8>> {
-    let full = s
-        .open
-        .get(&h.file)
-        .and_then(|o| o.login.as_ref())
-        .is_some_and(|l| l.full_access());
-    if !full {
+    if !s.full_access(h.file) {
         return Some(code(err::NO_PRIVILEGE));
     }
     let key = p.key()?;
@@ -905,7 +1104,13 @@ fn upload(f: &Hosted, s: &mut Session, h: &Header, p: &mut Pop) -> Option<Vec<u8
             return Some(code(err::UNAVAILABLE));
         }
     };
-    let mut st = f.lock_store().ok()?;
+    let Some(mut st) = f.lock_for_write() else {
+        return Some(code(err::FILE_LOCKED));
+    };
+    if let Some(e) = s.structure_refused(&st, h.file, &key) {
+        eprintln!("  upload to {} refused: {e}", show(&key));
+        return Some(code(e));
+    }
     if let Err(e) = st.upload(&key, op) {
         eprintln!("  upload to {} refused: {e}", show(&key));
         return Some(code(err::FILE_LOCKED));
@@ -934,9 +1139,21 @@ fn compare_mod_counts(f: &Hosted, p: &mut Pop) -> Option<Vec<u8>> {
 }
 
 /// `0x49` UPDATE_TABLE: the table key; the reply is empty (schema.md §4).
+/// It ends a structure change: full access only, as the uploads it follows.
 fn update_table(f: &Hosted, s: &mut Session, h: &Header, p: &mut Pop) -> Option<Vec<u8>> {
+    if !s.full_access(h.file) {
+        return Some(code(err::NO_PRIVILEGE));
+    }
     let table = p.key()?.into_iter().next()?;
-    match f.lock_store().ok()?.update_table(&table) {
+    let Some(mut st) = f.lock_for_write() else {
+        return Some(code(err::FILE_LOCKED));
+    };
+    // It carries out what the field catalogue lists.
+    if let Some(e) = s.structure_refused(&st, h.file, &[table.clone(), vec![3]]) {
+        eprintln!("  update of table {} refused: {e}", show(&[table]));
+        return Some(code(e));
+    }
+    match st.update_table(&table) {
         Ok(computed) => {
             eprintln!("  table {} updated", show(std::slice::from_ref(&table)));
             if let (true, Some(o)) = (computed, s.open.get_mut(&h.file)) {
@@ -958,14 +1175,68 @@ fn commit(host: &Host, f: &Hosted, s: &mut Session, h: &Header, p: &mut Pop) -> 
     p.u16()?;
     let list = store::parse_stream(&[], p.block()?).ok()?;
     let (changes, codes): (Vec<Change>, Vec<u32>) = listed(&list)?.into_iter().unzip();
-    if f.state() == FileState::Paused {
-        eprintln!("  commit refused: file paused");
-        return Some(code(err::FILE_LOCKED));
+    // Only tables hold records.
+    if changes
+        .iter()
+        .any(|c| fmp12::path_int(&c.table).is_none_or(|t| t < 128))
+    {
+        eprintln!("  commit refused: {changes:?} is not of a table");
+        return Some(code(err::NO_PRIVILEGE));
     }
     let open = s.open.get_mut(&h.file)?;
-    let mut st = f.lock_store().ok()?;
+    let Some(mut st) = f.lock_for_write() else {
+        eprintln!("  commit refused: file paused");
+        return Some(code(err::FILE_LOCKED));
+    };
+    // FileMaker Pro locks a record at the first keystroke only: after a
+    // lost connection it may commit a record that another session has
+    // locked or changed since.
+    for c in &changes {
+        let rec = vec![c.table.clone(), vec![5], fmp12::save::path_elem(c.record)];
+        let e = if st.lock_holder(&rec, 9, s.owner).is_some() {
+            err::LOCK_CONFLICT
+        } else if open
+            .lost
+            .get(&rec)
+            .is_some_and(|n| *n != st.mod_count(&rec))
+        {
+            err::MODIFIED
+        } else {
+            continue;
+        };
+        eprintln!("  commit of {} refused: {e}", show(&rec));
+        open.uploads.retain(|e| !e.path.starts_with(&rec));
+        return Some(code(e));
+    }
     let t = std::time::Instant::now();
-    let result = st.commit(&open.uploads, &changes);
+    let l = open.login.as_ref();
+    let full = l.is_some_and(Login::full_access);
+    let tables = if full {
+        Vec::new()
+    } else {
+        fmp12::schema::tables(&st.file).ok()?
+    };
+    // Judged by what the file holds, not by what the list says.
+    let allowed = |c: &Change| {
+        if c.delete || full {
+            return may(&st, l, &c.table, &[DELETE], &[].into());
+        }
+        let t = fmp12::save::key_int(&c.table);
+        let Some(t) = tables.iter().find(|x| Some(x.id) == t) else {
+            return false;
+        };
+        let rec = [c.table.clone(), vec![5], fmp12::save::path_elem(c.record)];
+        let (exists, mut fields) = st.changed_fields(&open.uploads, &rec, &t.fields);
+        fields.retain(|f| !enters_itself(&t.fields[f], !exists));
+        let act = if exists { EDIT } else { CREATE };
+        may(&st, l, &c.table, &[act], &fields)
+    };
+    let refused = !changes.iter().all(allowed);
+    let result = if refused {
+        Err("the account's privileges do not allow it".into())
+    } else {
+        st.commit(&open.uploads, &changes)
+    };
     let took = t.elapsed();
     let recs: Vec<Key> = changes
         .iter()
@@ -976,6 +1247,9 @@ fn commit(host: &Host, f: &Hosted, s: &mut Session, h: &Header, p: &mut Pop) -> 
     // The commit releases the record locks (commands.md §2).
     st.locks
         .retain(|k, (o, _)| *o != s.owner || !recs.contains(k));
+    if result.is_ok() {
+        open.lost.retain(|k, _| !recs.contains(k));
+    }
     match result {
         Ok(()) => {
             eprintln!("  commit {changes:?}: saved in {took:?}");
@@ -989,7 +1263,11 @@ fn commit(host: &Host, f: &Hosted, s: &mut Session, h: &Header, p: &mut Pop) -> 
         }
         Err(e) => {
             eprintln!("  commit {changes:?} refused: {e}");
-            Some(code(err::FILE_LOCKED))
+            Some(code(if refused {
+                err::NO_PRIVILEGE
+            } else {
+                err::FILE_LOCKED
+            }))
         }
     }
 }
@@ -1115,8 +1393,10 @@ fn perform_script(
     let wait = req.wait;
     let (account, password) = s.open.get(&h.file)?.creds.clone()?;
     eprintln!(
-        "  perform script {} on server, parameter {:?}, wait {}",
-        req.script, req.parameter, req.wait
+        "  perform script {} on server, parameter of {} characters, wait {}",
+        req.script,
+        req.parameter.chars().count(),
+        req.wait
     );
     if f.state() == FileState::Paused {
         return Some(code(err::FILE_LOCKED));
@@ -1134,10 +1414,10 @@ fn perform_script(
         };
         let ran = crate::scripts::run(f, owner, &account, &password, &req);
         eprintln!(
-            "  server script {} ended: error {}, result {:?}, {} record(s) changed",
+            "  server script {} ended: error {}, result of {} characters, {} record(s) changed",
             req.script,
             ran.error,
-            ran.result,
+            ran.result.chars().count(),
             ran.changes.len()
         );
         for (c, k) in &ran.changes {
@@ -1196,11 +1476,16 @@ fn perform_script(
 }
 
 /// `0x47`: a new record id for a table.
-fn create_record(f: &Hosted, p: &mut Pop) -> Option<Vec<u8>> {
+fn create_record(f: &Hosted, s: &Session, p: &mut Pop) -> Option<Vec<u8>> {
     p.u32()?;
     p.u32()?;
     let table = p.key()?.into_iter().next()?;
-    let id = f.lock_store().ok()?.new_record_id(&table);
+    let mut st = f.lock_store().ok()?;
+    if !may(&st, s.login(f.id), &table, &[CREATE], &[].into()) {
+        eprintln!("  new record in {} refused: privileges", show(&[table]));
+        return Some(code(err::NO_PRIVILEGE));
+    }
+    let id = st.new_record_id(&table);
     eprintln!("  new record {id} in {}", show(&[table]));
     Some(
         Push::default()
@@ -1211,13 +1496,20 @@ fn create_record(f: &Hosted, p: &mut Pop) -> Option<Vec<u8>> {
 }
 
 /// `0x48`: the next value of a serial-number field.
-fn next_serial(f: &Hosted, p: &mut Pop) -> Option<Vec<u8>> {
+fn next_serial(f: &Hosted, s: &Session, p: &mut Pop) -> Option<Vec<u8>> {
     p.u32()?;
     p.u32()?;
     p.u32()?;
     let field = fmp12::path_int(p.key()?.first()?)?;
     let table = p.key()?.into_iter().next()?;
-    match f.lock_store().ok()?.next_serial(&table, field) {
+    let Some(mut st) = f.lock_for_write() else {
+        return Some(code(err::FILE_LOCKED));
+    };
+    if !may(&st, s.login(f.id), &table, &[CREATE, EDIT], &[].into()) {
+        eprintln!("  serial of field {field} refused: privileges");
+        return Some(code(err::NO_PRIVILEGE));
+    }
+    match st.next_serial(&table, field) {
         Ok(v) => {
             eprintln!("  serial of field {field}: {v:?}");
             Some(Push::default().u32(0).text(&v).done())
@@ -1306,6 +1598,48 @@ mod tests {
 
         fn table(&self) -> Vec<u8> {
             fmp12::save::path_elem(self.fx.table)
+        }
+
+        /// A session logged in as `account`.
+        fn session(&self, account: &str) -> Session {
+            let mut s = Session::new(SALT);
+            self.open(&mut s);
+            assert_eq!(self.login(&mut s, account, "test123")[..3], [0, 9, 1]);
+            s
+        }
+
+        /// commands.md `0x0E`: the record's entries under `[T].[5]`.
+        fn upload_record(&self, s: &mut Session, rec: u8, values: &[(u32, &str)]) {
+            let mut b = vec![0x20, rec, 0x80];
+            for (f, v) in values {
+                b.extend(fmp12::write::encode(&Item::Kv {
+                    key: *f,
+                    data: fmp12::save::encode_text(v),
+                }));
+            }
+            b.extend([0x02, 0xfc, 0x01, 0x01, 0x40, 0x40]);
+            let mut st = Push::default();
+            st.data(&b)
+                .raw(&[0; 16])
+                .u16(0xffff)
+                .u32(0x82)
+                .key(&[self.table(), vec![5]]);
+            assert_eq!(self.run(s, 0x0E, &st.done()), DONE);
+        }
+
+        /// `0x46` with `list` under `[T].[5]`.
+        fn commit(&self, s: &mut Session, list: &[u8]) -> Vec<u8> {
+            let tp = self.table();
+            let mut b = vec![0x80, 0x28, tp[0], tp[1], 0x80, 0x20, 0x05, 0x80];
+            b.extend(list);
+            b.extend([0x40, 0x40, 0x40]);
+            let mut st = Push::default();
+            st.data(&b).raw(&[0; 16]).u16(0xffff).u16(1).u32(3);
+            self.run(s, 0x46, &st.done())
+        }
+
+        fn on_disk(&self) -> Vec<u8> {
+            std::fs::read(self.dir.join("Test.fmp12")).unwrap_or_else(|e| panic!("{e}"))
         }
 
         fn download(&self, s: &mut Session, key: &[Vec<u8>]) -> Vec<u8> {
@@ -1751,35 +2085,9 @@ mod tests {
         t.login(&mut s, "Admin", "test123");
         let fx = &t.fx;
         let tp = t.table();
-        let e = |f: u32, v: &str| {
-            fmp12::write::encode(&Item::Kv {
-                key: f,
-                data: fmp12::save::encode_text(v),
-            })
-        };
-        let upload = |s: &mut Session, rec: u8, values: &[(u32, &str)]| {
-            // commands.md `0x0E`: the record's entries under `[T].[5]`.
-            let mut b = vec![0x20, rec, 0x80];
-            for (f, v) in values {
-                b.extend(e(*f, v));
-            }
-            b.extend([0x02, 0xfc, 0x01, 0x01, 0x40, 0x40]);
-            let mut st = Push::default();
-            st.data(&b)
-                .raw(&[0; 16])
-                .u16(0xffff)
-                .u32(0x82)
-                .key(&[tp.clone(), vec![5]]);
-            assert_eq!(t.run(s, 0x0E, &st.done()), DONE);
-        };
-        let commit = |s: &mut Session, list: &[u8]| {
-            let mut b = vec![0x80, 0x28, tp[0], tp[1], 0x80, 0x20, 0x05, 0x80];
-            b.extend(list);
-            b.extend([0x40, 0x40, 0x40]);
-            let mut st = Push::default();
-            st.data(&b).raw(&[0; 16]).u16(0xffff).u16(1).u32(3);
-            t.run(s, 0x46, &st.done())
-        };
+        let upload =
+            |s: &mut Session, rec: u8, values: &[(u32, &str)]| t.upload_record(s, rec, values);
+        let commit = |s: &mut Session, list: &[u8]| t.commit(s, list);
         // Edit record 2's City, as in the live session.
         upload(
             &mut s,
@@ -1964,6 +2272,191 @@ mod tests {
             q(&mut s, &[(1, step(0x0C, vec![(3, path(&[2, 3]))]))], &es),
             [2]
         );
+    }
+
+    /// Steps of a query program that write (schema.md §5) need full access,
+    /// as `UPLOAD_TO_HOST` does.
+    #[test]
+    fn writing_query_steps_need_full_access() {
+        let t = setup("sec-query");
+        let comp = |p: &[u8]| p.iter().flat_map(|c| [1, *c]).collect::<Vec<u8>>();
+        let kv = |k: u32, v: Vec<u8>| fmp12::write::encode(&Item::Kv { key: k, data: v });
+        let run = |s: &mut Session, step: Vec<u8>, input: &[u8]| {
+            let mut b = vec![0x80, 0x20, 1, 0x80, 0x20, 1, 0x80];
+            b.extend(step);
+            b.extend([0x40, 0x40]);
+            b.extend(input);
+            b.push(0x40);
+            let mut st = Push::default();
+            st.data(&b).raw(&[0; 16]).u16(0xffff).u8(0);
+            t.run(s, 0x56, &st.done())
+        };
+        let font = [
+            0x20, 2, 0x80, 0x20, 1, 0x80, 0x28, 0x80, 0x05, 0x80, 0x04, 0x03, 0x0e, 0x3b, 0x32,
+            0x35, 0x37, 0x3b, 0x40, 0x40, 0x40,
+        ];
+        let insert = [
+            kv(0, vec![0x28]),
+            kv(1, comp(&[2, 1])),
+            kv(2, comp(&[25, 5])),
+        ]
+        .concat();
+        let alloc = [kv(0, vec![0x2b]), kv(10, vec![1, 4]), kv(13, comp(&[3, 1]))].concat();
+        let exists = [kv(0, vec![0x29]), kv(1, comp(&[38])), kv(2, comp(&[3, 1]))].concat();
+        let before = t.on_disk();
+        let mut u = t.session("user");
+        assert_eq!(run(&mut u, insert, &font), code(err::NO_PRIVILEGE));
+        assert_eq!(run(&mut u, alloc, &[]), code(err::NO_PRIVILEGE));
+        assert!(before == t.on_disk());
+        // Reading steps go on.
+        assert_eq!(run(&mut u, exists, &[])[..2], [0x80, 0x20]);
+    }
+
+    /// An edited record in a commit list, `field` in its set of fields.
+    fn edited(r: u8, field: u32) -> Vec<u8> {
+        let set = store::id_set_entries(&[], &[field].into());
+        let set = set.into_iter().flat_map(|e| e.item);
+        [0x20, r, 0x80]
+            .into_iter()
+            .chain(set)
+            .chain([0x40])
+            .collect()
+    }
+
+    /// Record commands follow the privilege set's table and field rights.
+    #[test]
+    fn record_commands_follow_the_privilege_set() {
+        let t = setup("sec-records");
+        let fx = &t.fx;
+        let refused = code(err::NO_PRIVILEGE);
+        let edit = |r| edited(r, fx.city);
+        let ada = |city| [(fx.id, "1"), (fx.name, "Ada"), (fx.city, city)];
+        let before = t.on_disk();
+        let mut v = t.session("view");
+        let mut st = Push::default();
+        st.key(&[t.table()]).u32(1).u32(4);
+        let create = st.done();
+        assert_eq!(t.run(&mut v, 0x47, &create), refused);
+        t.upload_record(&mut v, 4, &[(fx.name, "New")]);
+        assert_eq!(t.commit(&mut v, &[0x01, 0x04, 0x01]), refused);
+        t.upload_record(&mut v, 1, &ada("Paris"));
+        assert_eq!(t.commit(&mut v, &edit(1)), refused);
+        assert_eq!(t.commit(&mut v, &[0x01, 0x01, 0x03]), refused);
+        let mut st = Push::default();
+        st.key(&[t.table(), vec![31], vec![5], vec![1]])
+            .u32(u32::MAX);
+        assert_eq!(t.run(&mut v, 0x57, &st.done()), refused);
+        let mut st = Push::default();
+        st.data(&[0x80, 0x40])
+            .raw(&[0; 16])
+            .u16(0xffff)
+            .u8(0)
+            .key(&[t.table()])
+            .key(&[fmp12::save::path_elem(fx.name)])
+            .text("")
+            .raw(&[0; 16]);
+        assert_eq!(t.run(&mut v, 0x58, &st.done()), refused);
+        assert!(before == t.on_disk());
+
+        // A view-only field: refused when its value changes, and only then.
+        let mut n = t.session("nocity");
+        t.upload_record(&mut n, 1, &ada("Paris"));
+        assert_eq!(t.commit(&mut n, &edit(1)), refused);
+        assert!(before == t.on_disk());
+        let same = [(fx.id, "1"), (fx.name, "Ada L."), (fx.city, "London")];
+        t.upload_record(&mut n, 1, &same);
+        assert_eq!(t.commit(&mut n, &edit(1)), DONE);
+
+        // Data entry: records yes, other nodes of the file no.
+        let mut u = t.session("user");
+        t.upload_record(&mut u, 1, &ada("Paris"));
+        assert_eq!(t.commit(&mut u, &edit(1)), DONE);
+        assert_eq!(t.commit(&mut u, &[0x01, 0x03, 0x03]), DONE);
+        let before = t.on_disk();
+        let list = [
+            0x80, 0x20, 0x19, 0x80, 0x20, 5, 0x80, 1, 1, 3, 0x40, 0x40, 0x40,
+        ];
+        let mut st = Push::default();
+        st.data(&list).raw(&[0; 16]).u16(0xffff).u16(1).u32(3);
+        assert_eq!(t.run(&mut u, 0x46, &st.done()), refused);
+        assert!(before == t.on_disk());
+    }
+
+    /// A field that enters its own value on creation only: free in a new
+    /// record, held to the field's rights in one the file has.
+    #[test]
+    fn creation_values_are_protected_on_edits() {
+        let t = setup("sec-serial");
+        let (fx, before) = (&t.fx, t.on_disk());
+        if let Ok(mut st) = t.host.files[0].lock_store() {
+            for s in st.security.sets.iter_mut().filter(|s| s.name == "No city") {
+                for a in s.tables.values_mut() {
+                    a.fields.insert(fx.id, fmp12::security::VIEW_ONLY);
+                }
+            }
+        }
+        let mut n = t.session("nocity");
+        let row = |id| [(fx.id, id), (fx.name, "Ada"), (fx.city, "London")];
+        t.upload_record(&mut n, 1, &row("9"));
+        assert_eq!(t.commit(&mut n, &edited(1, fx.id)), code(err::NO_PRIVILEGE));
+        assert!(before == t.on_disk());
+        t.upload_record(&mut n, 4, &[(fx.id, "4"), (fx.name, "New")]);
+        assert_eq!(t.commit(&mut n, &[0x01, 0x04, 0x01]), DONE);
+    }
+
+    /// The rights of a long commit list are judged without reading the
+    /// file again for each record.
+    #[test]
+    fn long_commit_lists_are_judged_at_once() {
+        const N: u32 = 1_000;
+        let t = with_scripts("sec-long");
+        let key = vec![vec![17], vec![5], vec![1], vec![0xf1]];
+        let mut scan = std::time::Duration::MAX;
+        if let Ok(mut st) = t.host.files[0].lock_store() {
+            st.upload(&key, Upload::Put(1u64.to_be_bytes().to_vec()))
+                .unwrap_or_else(|e| panic!("{e}"));
+            // "View" has no right to delete, but may run the script.
+            for s in st.security.sets.iter_mut().filter(|s| s.name == "View") {
+                s.set_item_access(fmp12::security::SCRIPTS, None, fmp12::security::EXECUTABLE);
+            }
+            for _ in 0..3 {
+                let at = Instant::now();
+                assert!(fmstore::scripts::read_scripts(st.file.bytes()).is_ok());
+                scan = scan.min(at.elapsed());
+            }
+        }
+        let mut v = t.session("view");
+        // Deletions of records 3 to N + 2 (a record listed twice counts once).
+        let ids = (3..N + 3).map(|id| fmstore::stream::Event::Value {
+            key: fmp12::save::path_elem(id),
+            value: vec![3],
+            flags: 0,
+        });
+        let list =
+            fmstore::stream::encode(&ids.collect::<Vec<_>>()).unwrap_or_else(|e| panic!("{e:?}"));
+        let at = Instant::now();
+        assert_eq!(t.commit(&mut v, &list), DONE);
+        let took = at.elapsed();
+        assert!(took < scan * (N / 4), "{took:?}, one scan {scan:?}");
+    }
+
+    /// An account that may run a script with full access privileges is not
+    /// refused: the client is taken to send the script's changes as the
+    /// account's own (to verify).
+    #[test]
+    fn full_access_scripts_may_commit() {
+        for (flags, want) in [(0u64, code(err::NO_PRIVILEGE)), (1, DONE.to_vec())] {
+            let t = with_scripts("sec-elevated");
+            // Script 1, key F1: "Run with full access privileges".
+            let key = vec![vec![17], vec![5], vec![1], vec![0xf1]];
+            let put = Upload::Put(flags.to_be_bytes().to_vec());
+            if let Ok(mut st) = t.host.files[0].lock_store() {
+                st.upload(&key, put).unwrap_or_else(|e| panic!("{e}"));
+            }
+            let mut n = t.session("nocity");
+            t.upload_record(&mut n, 1, &[(t.fx.name, "Ada"), (t.fx.city, "Paris")]);
+            assert_eq!(t.commit(&mut n, &edited(1, t.fx.city)), want, "{flags}");
+        }
     }
 
     /// Replays QUERY requests captured between FileMaker Pro and FileMaker
@@ -2616,6 +3109,10 @@ mod tests {
         assert_eq!(std::mem::take(&mut s.back), [idx, done.clone()].concat());
         t.run(&mut s, 0x1E, &psos(4, "", true));
         assert_eq!(std::mem::take(&mut s.back), done);
+        // A script the account has no access to does not run.
+        let mut v = t.session("view");
+        let r = t.run(&mut v, 0x1E, &psos(1, "abc", true));
+        assert_eq!(reply(&r), (String::new(), 9, Some(0)));
         // maxPSOS (ADM-01): 0 refuses every run with 812; nothing runs.
         t.host.set_max_psos(0);
         let r = t.run(&mut s, 0x1E, &psos(2, "1", true));
@@ -2636,5 +3133,584 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
         panic!("the no-wait script did not save its record");
+    }
+
+    /// A `QUERY` stack: steps `[1].[n]` and the input nodes (find.md §2).
+    fn query_stack(steps: &[Vec<u8>], input: &[u8]) -> Vec<u8> {
+        let mut b = vec![0x80, 0x20, 1, 0x80];
+        for (n, items) in steps.iter().enumerate() {
+            b.extend([0x20, n as u8 + 1, 0x80]);
+            b.extend(items);
+            b.push(0x40);
+        }
+        b.push(0x40);
+        b.extend(input);
+        b.push(0x40);
+        let mut st = Push::default();
+        st.data(&b).raw(&[0; 16]).u16(0xffff).u8(0);
+        st.done()
+    }
+
+    fn step(items: &[(u32, &[u8])]) -> Vec<u8> {
+        items
+            .iter()
+            .flat_map(|(key, d)| {
+                fmp12::write::encode(&Item::Kv {
+                    key: *key,
+                    data: d.to_vec(),
+                })
+            })
+            .collect()
+    }
+
+    /// The insert step: the children of `[2].[1]` into the file node `dest`.
+    fn insert_stack(dest: &[u8]) -> Vec<u8> {
+        let steps = [step(&[(0, &[0x28]), (1, &[1, 2, 1, 1]), (2, dest)])];
+        let node = [
+            0x20, 2, 0x80, 0x20, 1, 0x80, 0x28, 0x80, 0x05, 0x80, 0x04, 0x03, 0x0e, 0x3b, 0x32,
+            0x35, 0x37, 0x3b, 0x40, 0x40, 0x40,
+        ];
+        query_stack(&steps, &node)
+    }
+
+    impl T {
+        fn lock_record(&self, s: &mut Session, rec: u8) -> Vec<u8> {
+            let id = self.host.files[0].id;
+            let mut st = Push::default();
+            st.u64(1).u32(u32::MAX).u8(1);
+            st.key(&[self.table(), vec![5], vec![rec]]);
+            st.u32(id).u32(id).u32(3).u16(9);
+            self.run(s, 0x3C, &st.done())
+        }
+
+        /// `0x0E` of record `rec` with City `city` and count `count`.
+        fn upload_city(&self, s: &mut Session, rec: u8, city: &str, count: u8) {
+            let mut b = vec![0x20, rec, 0x80];
+            b.extend(step(&[(self.fx.city, &fmp12::save::encode_text(city))]));
+            b.extend([0x02, 0xfc, 0x01, count, 0x40, 0x40]);
+            let mut st = Push::default();
+            st.data(&b).raw(&[0; 16]).u16(0xffff).u32(0x82);
+            st.key(&[self.table(), vec![5]]);
+            assert_eq!(self.run(s, 0x0E, &st.done()), DONE);
+        }
+
+        /// `0x46` of the edited record `rec` of the table spelled `tp`.
+        fn commit_record(&self, s: &mut Session, tp: &[u8], rec: u8) -> Vec<u8> {
+            let mut b = vec![0x80];
+            store::push_code(tp, &mut b);
+            b.extend([0x80, 0x20, 0x05, 0x80, 0x20, rec, 0x80]);
+            for e in store::id_set_entries(&[], &[self.fx.city].into()) {
+                b.extend(e.item);
+            }
+            b.extend([0x40; 4]);
+            let mut st = Push::default();
+            st.data(&b).raw(&[0; 16]).u16(0xffff).u16(1).u32(3);
+            self.run(s, 0x46, &st.done())
+        }
+
+        fn city(&self, rec: u8) -> String {
+            let st = self.host.files[0].lock_store();
+            st.ok()
+                .and_then(|st| st.value(&[self.table(), vec![5], vec![rec]], self.fx.city))
+                .map(|v| fmp12::text(&v))
+                .unwrap_or_default()
+        }
+    }
+
+    /// An upload whose key is empty names the whole file: refused.
+    #[test]
+    fn empty_upload_key_refused() {
+        let t = setup("emptykey");
+        let mut s = t.session("Admin");
+        let before = t.on_disk();
+        assert_ne!(t.run(&mut s, 0x0D, &[0; 64]), DONE);
+        let replace = upload_stack(&[], 0x82, &[], &[0x80, 0x20, 9, 0x80, 0x40, 0x40]);
+        assert_ne!(t.run(&mut s, 0x5B, &replace), DONE);
+        t.run(&mut s, 0x56, &insert_stack(&[]));
+        // `[2]`, the file's own node, cannot be deleted either.
+        let gone = upload_stack(&[vec![2]], 0, &[], &[]);
+        assert_ne!(t.run(&mut s, 0x0D, &gone), DONE);
+        assert!(t.on_disk() == before);
+    }
+
+    /// A step whose destination is an empty path gives no result; it does
+    /// not end the thread with the file locked.
+    #[test]
+    fn query_with_empty_destination() {
+        let t = setup("emptydest");
+        let mut s = t.session("Admin");
+        for op in [0x29, 0x2A] {
+            let q = query_stack(&[step(&[(0, &[op]), (1, &[1, 2, 1, 0]), (2, &[])])], &[]);
+            assert_eq!(t.run(&mut s, 0x56, &q)[..2], [0x80, 0x40]);
+        }
+        let alloc = step(&[(0, &[0x2B]), (10, &[1, 4]), (13, &[]), (14, &[1, 9])]);
+        let r = t.run(&mut s, 0x56, &query_stack(&[alloc], &[]));
+        assert_eq!(r[..2], [0x80, 0x40]);
+    }
+
+    /// Without full access an account changes neither the structure nor
+    /// the accounts, whichever command carries the change.
+    #[test]
+    fn structure_changes_need_full_access() {
+        let t = setup("needfull");
+        let mut s = t.session("user");
+        let before = t.on_disk();
+        let refused = err::NO_PRIVILEGE.to_be_bytes();
+        // Accounts `[23].[1].[5]`.
+        let r = t.run(&mut s, 0x56, &insert_stack(&[1, 23, 1, 1, 1, 5]));
+        assert_eq!(r, refused);
+        let mut st = Push::default();
+        st.key(&[t.table()]);
+        assert_eq!(t.run(&mut s, 0x49, &st.done()), refused);
+        // A record commit under `[23].[5]`, which is no table.
+        let mut st = Push::default();
+        st.data(&[0x20, 1, 0x80, 0x01, 1, 9, 0x40, 0x40])
+            .raw(&[0; 16]);
+        st.u16(0xffff).u32(0x82).key(&[vec![23], vec![5]]);
+        assert_eq!(t.run(&mut s, 0x0E, &st.done()), DONE);
+        assert_ne!(t.commit_record(&mut s, &[23], 1), DONE);
+        assert!(t.on_disk() == before);
+        // The same insert with full access is carried out.
+        let mut a = t.session("Admin");
+        let r = t.run(&mut a, 0x56, &insert_stack(&[1, 25, 1, 5]));
+        assert_eq!(r[..2], [0x80, 0x40]);
+        assert!(t.on_disk() != before);
+    }
+
+    /// A session whose lock went with its TCP connection does not
+    /// overwrite what another session changed or is changing.
+    #[test]
+    fn commit_after_a_lost_lock() {
+        let t = setup("lostlock");
+        let (mut a, mut b) = (t.session("Admin"), t.session("Admin"));
+        let tp = t.table();
+        assert_eq!(t.lock_record(&mut a, 2)[..2], [1, 0]);
+        a.park(&t.host);
+        assert_eq!(t.lock_record(&mut b, 2)[..2], [1, 0]);
+        // B is editing the record.
+        t.upload_city(&mut a, 2, "Aville", 1);
+        assert_ne!(t.commit_record(&mut a, &tp, 2), DONE);
+        assert_eq!(t.city(2), "Arlington");
+        // B has changed it.
+        t.upload_city(&mut b, 2, "Bville", 1);
+        assert_eq!(t.commit_record(&mut b, &tp, 2), DONE);
+        t.upload_city(&mut a, 2, "Aville", 1);
+        assert_ne!(t.commit_record(&mut a, &tp, 2), DONE);
+        assert_eq!(t.city(2), "Bville");
+        // Locked again (the reply has the new count), A's change goes in.
+        assert_eq!(t.lock_record(&mut a, 2)[..2], [1, 1]);
+        t.upload_city(&mut a, 2, "Aville", 2);
+        assert_eq!(t.commit_record(&mut a, &tp, 2), DONE);
+        assert_eq!(t.city(2), "Aville");
+        // A lost lock on a record nobody touched does no harm.
+        assert_eq!(t.lock_record(&mut a, 3)[..2], [1, 0]);
+        a.park(&t.host);
+        t.upload_city(&mut a, 3, "Cville", 1);
+        assert_eq!(t.commit_record(&mut a, &tp, 3), DONE);
+        // A record deleted meanwhile, its count still 0, stays deleted.
+        assert_eq!(t.lock_record(&mut a, 1)[..2], [1, 0]);
+        a.park(&t.host);
+        let mut st = Push::default();
+        let list = [&[0x80, 0x28][..], &tp, &[0x80, 0x20, 5, 0x80, 1, 1, 3]].concat();
+        st.data(&[&list[..], &[0x40; 3]].concat()).raw(&[0; 16]);
+        st.u16(0xffff).u16(1).u32(3);
+        assert_eq!(t.run(&mut b, 0x46, &st.done()), DONE);
+        t.upload_city(&mut a, 1, "Aville", 1);
+        let r = t.commit_record(&mut a, &tp, 1);
+        assert_eq!(r, err::MODIFIED.to_be_bytes());
+        assert_eq!(t.city(1), "");
+    }
+
+    /// A commit refused for the account's rights leaves the lost lock
+    /// noted: the next one is still compared with what others changed.
+    #[test]
+    fn refused_commit_keeps_the_lost_lock() {
+        let t = setup("lostrights");
+        let (mut a, mut b) = (t.session("nocity"), t.session("Admin"));
+        let tp = t.table();
+        assert_eq!(t.lock_record(&mut a, 2)[..2], [1, 0]);
+        a.park(&t.host);
+        t.upload_city(&mut a, 2, "Aville", 1);
+        assert_eq!(t.commit_record(&mut a, &tp, 2), code(err::NO_PRIVILEGE));
+        t.upload_city(&mut b, 2, "Bville", 1);
+        assert_eq!(t.commit_record(&mut b, &tp, 2), DONE);
+        t.upload_city(&mut a, 2, "Bville", 1);
+        assert_eq!(t.commit_record(&mut a, &tp, 2), code(err::MODIFIED));
+    }
+
+    /// The address of a session is kept while the session is live or
+    /// parked, and forgotten after.
+    #[test]
+    fn addresses_go_with_their_sessions() {
+        let t = setup("addresses");
+        let mut c = crate::Config::new("test-host".into(), t.host.clone());
+        let s = || crate::shared(Session::new(SALT));
+        if let (Ok(l), Ok(p), Ok(a)) = (c.live.get_mut(), c.parked.get_mut(), c.addresses.get_mut())
+        {
+            l.insert(1, s());
+            p.insert(2, (Instant::now(), s()));
+            a.extend([1, 2, 3].map(|id| (id, std::net::Ipv4Addr::LOCALHOST.into())));
+        }
+        c.purge_parked();
+        let known = [1, 2, 3].map(|id| c.issued_to(id, std::net::Ipv4Addr::LOCALHOST.into()));
+        assert_eq!(known, [true, true, false]);
+    }
+
+    /// A key of many components is paid for each entry read under it.
+    #[test]
+    fn upload_under_a_deep_key_refused() {
+        let t = setup("deepkey");
+        let mut s = t.session("user");
+        let mut st = Push::default();
+        st.data(&[0x80].repeat(100_000)).raw(&[0; 16]).u16(0xffff);
+        st.u32(0x82).key(&vec![vec![7]; 127]);
+        let r = t.run(&mut s, 0x0E, &st.done());
+        assert_eq!(r, err::UNAVAILABLE.to_be_bytes());
+    }
+
+    /// An account without full access neither adds nor replaces a font, nor
+    /// the whole list.
+    #[test]
+    fn fonts_need_full_access() {
+        let t = setup("fonts");
+        let mut s = t.session("user");
+        let refused = err::NO_PRIVILEGE.to_be_bytes();
+        let font = insert_stack(&[1, 25, 1, 5]);
+        let steps = [step(&[(0, &[0x28]), (1, &[1, 2, 1, 1]), (2, &[1, 25])])];
+        let list = [
+            0x20, 2, 0x80, 0x20, 1, 0x80, 0x20, 5, 0x80, 0x40, 0x40, 0x40,
+        ];
+        let list = query_stack(&steps, &list);
+        let before = t.on_disk();
+        // A font new to the file.
+        assert_eq!(t.run(&mut s, 0x56, &font), refused);
+        assert!(t.on_disk() == before);
+        let r = t.run(&mut t.session("Admin"), 0x56, &font);
+        assert_eq!(r[..2], [0x80, 0x40]);
+        let before = t.on_disk();
+        // The same font again, then the whole list.
+        assert_eq!(t.run(&mut s, 0x56, &font), refused);
+        assert_eq!(t.run(&mut s, 0x56, &list), refused);
+        assert!(t.on_disk() == before);
+    }
+
+    /// A structure lock that went with the TCP connection: what the session
+    /// uploads then is refused until it locks the item again.
+    #[test]
+    fn structure_after_a_lost_lock() {
+        let t = setup("lostschema");
+        let (mut a, mut b) = (t.session("Admin"), t.session("Admin"));
+        let id = t.host.files[0].id;
+        let lock = |s: &mut Session, op: u8, key: &[Vec<u8>]| {
+            let mut st = Push::default();
+            st.u64(1).u32(u32::MAX);
+            if op == 0x3C {
+                st.u8(0).key(key).u32(id).u32(1).u32(0).u16(9);
+            } else {
+                st.key(key).u32(id).u32(1).u16(10).u16(9);
+            }
+            t.run(s, op, &st.done())
+        };
+        let unlock = |s: &mut Session, key: &[Vec<u8>]| {
+            let mut st = Push::default();
+            st.u64(1).key(key).u32(id).u32(1).u16(9);
+            t.run(s, 0x3E, &st.done());
+        };
+        let schema = [vec![8]];
+        let layout = [vec![4], vec![5], vec![9]];
+        let put = upload_stack(&[&layout[..], &[vec![200]]].concat(), 1, b"x", &[]);
+        let other = upload_stack(&[vec![4], vec![1], vec![200]], 1, b"x", &[]);
+        let mut table = Push::default();
+        let table = table.key(&[t.table()]).done();
+        let modified = err::MODIFIED.to_be_bytes();
+        // The schema lock covers every upload of the dialog.
+        assert_eq!(lock(&mut a, 0x3C, &schema), [0, 0]);
+        a.park(&t.host);
+        let before = t.on_disk();
+        assert_eq!(t.run(&mut a, 0x0D, &other), modified);
+        assert_eq!(t.run(&mut a, 0x5B, &other), modified);
+        assert_eq!(t.run(&mut a, 0x49, &table), modified);
+        let font = insert_stack(&[1, 25, 1, 5]);
+        assert_eq!(t.run(&mut a, 0x56, &font), modified);
+        assert!(t.on_disk() == before);
+        // The dialog closed, the session works on.
+        unlock(&mut a, &schema);
+        assert_eq!(t.run(&mut a, 0x0D, &other), DONE);
+        // An item's lock covers that item; an upgrade does not give it back.
+        assert_eq!(lock(&mut a, 0x3C, &layout), [0, 0]);
+        a.park(&t.host);
+        assert_eq!(lock(&mut b, 0x3C, &layout), [0, 0]);
+        let conflict = err::LOCK_CONFLICT.to_be_bytes();
+        assert_eq!(t.run(&mut a, 0x0D, &put), conflict);
+        unlock(&mut b, &layout);
+        assert_eq!(lock(&mut a, 0x3D, &layout), [0, 0]);
+        assert_eq!(t.run(&mut a, 0x0D, &put), modified);
+        assert_eq!(t.run(&mut a, 0x0D, &other), DONE);
+        assert_eq!(lock(&mut a, 0x3C, &layout), [0, 0]);
+        assert_eq!(t.run(&mut a, 0x0D, &put), DONE);
+    }
+
+    /// A paused file takes no write, whichever command carries it.
+    #[test]
+    fn paused_file_takes_no_write() {
+        let t = setup("paused");
+        let mut s = t.session("Admin");
+        let f = &t.host.files[0];
+        assert!(f.act(crate::hosting::Action::Pause).is_some());
+        let before = t.on_disk();
+        let tp = t.table();
+        let put = upload_stack(&[vec![2], vec![200]], 1, b"x", &[]);
+        let mut table = Push::default();
+        table.key(std::slice::from_ref(&tp));
+        let mut serial = Push::default();
+        serial.key(std::slice::from_ref(&tp));
+        serial.key(&[fmp12::save::path_elem(t.fx.id)]);
+        serial.u32(0).u32(0).u32(0);
+        for (op, stack) in [
+            (0x0D, put.clone()),
+            (0x5B, put),
+            (0x49, table.done()),
+            (0x56, insert_stack(&[1, 25, 1, 5])),
+            (0x48, serial.done()),
+        ] {
+            let r = t.run(&mut s, op, &stack);
+            assert_eq!(r, err::FILE_LOCKED.to_be_bytes(), "{op:#x}");
+        }
+        t.upload_city(&mut s, 2, "Aville", 1);
+        assert_ne!(t.commit_record(&mut s, &tp, 2), DONE);
+        assert!(t.on_disk() == before);
+    }
+
+    /// The pieces of one download are cut from one state of the file, even
+    /// when another session commits between two of them.
+    #[test]
+    fn pieces_of_a_download_are_one_state() {
+        let t = setup("pieces");
+        let (mut a, mut b) = (t.session("Admin"), t.session("Admin"));
+        let node = vec![t.table(), vec![5]];
+        let stream = |r: &[u8]| {
+            let mut p = Pop::new(r);
+            p.raw(3 + 21);
+            p.text_raw().unwrap_or_default().to_vec()
+        };
+        let whole = stream(&t.download(&mut a, &node));
+        a.cap = 512 + 40;
+        let first = Push::default().raw(&DONE[..22]).u8(0).key(&node).done();
+        t.run(&mut a, 0x5A, &first);
+        // Not continued, it is not kept.
+        let id = t.host.files[0].id;
+        let config = crate::Config::new("test-host".into(), t.host.clone());
+        let live = crate::shared(a);
+        config
+            .live
+            .lock()
+            .unwrap_or_else(|e| panic!("{e}"))
+            .insert(1, live.clone());
+        for (age, kept) in [(60, true), (0, false)] {
+            config.purge_pieces(std::time::Duration::from_secs(age));
+            assert_eq!(crate::lock(&live).open[&id].partial.is_some(), kept);
+        }
+        let mut a = crate::lock(&live);
+        let (mut got, mut pos) = (Vec::new(), DONE[4..22].to_vec());
+        for n in 0..100 {
+            let mut st = Push::default();
+            st.raw(&[0; 4]).raw(&pos).u8(0).key(&node);
+            let r = t.run(&mut a, 0x5A, &st.done());
+            got.extend(stream(&r));
+            pos = r[r.len() - 24..r.len() - 6].to_vec();
+            if pos == [0; 18] {
+                break;
+            }
+            if n == 0 {
+                t.upload_city(&mut b, 1, "A much longer town name", 1);
+                assert_eq!(t.commit_record(&mut b, &t.table(), 1), DONE);
+            }
+        }
+        assert_eq!(got, whole);
+    }
+
+    /// The store and the shared database come back after a panic under
+    /// their locks.
+    #[test]
+    fn locks_survive_a_panic() {
+        let t = setup("poison");
+        let host = t.host.clone();
+        let r = std::thread::spawn(move || {
+            let _db = host.files[0].db.lock();
+            let mut st = host.files[0].lock_store().unwrap_or_else(|e| panic!("{e}"));
+            st.entries.clear();
+            panic!("test panic under the store lock");
+        })
+        .join();
+        assert!(r.is_err());
+        let mut s = t.session("Admin");
+        assert_eq!(t.city(2), "Arlington");
+        let r = t.run(&mut s, 0x47, &[&[2, 0x80, 1, 3][..], &[0; 8]].concat());
+        assert_ne!(r, err::UNAVAILABLE.to_be_bytes());
+        let ran =
+            crate::scripts::transact(&t.host.files[0], s.owner, "Admin", "test123", |db, _| {
+                Ok(db.tables.len())
+            });
+        assert!(ran.is_ok_and(|(n, _)| n == 1));
+    }
+
+    /// Every command with one octet changed, cut short or longer (a fixed
+    /// sequence): each gets an answer, none ends the thread, and the file
+    /// on disk stays a file that opens.
+    #[test]
+    fn damaged_commands_are_answered() {
+        let t = setup("mutate");
+        let id = t.host.files[0].id;
+        let tp = t.table();
+        let rec = vec![tp.clone(), vec![5], vec![2]];
+        let key = |k: &[Vec<u8>]| Push::default().raw(&[0; 12]).key(k).done();
+        let block = |b: &[u8], more: &[u8]| {
+            let mut st = Push::default();
+            st.data(b).raw(&[0; 16]).u16(0xffff).raw(more);
+            st.done()
+        };
+        let find = {
+            let k = |c: &[u8]| [&[c.len() as u8 + 1, c.len() as u8][..], c].concat();
+            let field = k(&fmp12::save::path_elem(t.fx.city));
+            let finder = |kind: u8, tail: &[u8]| {
+                [&[kind, 1, 3][..], &k(&tp), &field, &[0, 1], tail].concat()
+            };
+            let pattern = [
+                &[0, 3, 3, 0, 4, 1, 3][..],
+                &fmp12::save::encode_text("nd"),
+                &[0],
+            ];
+            let input = [
+                &[0x20, 2, 0x80, 0x20, 1, 0x80][..],
+                &step(&[(1, &finder(8, &pattern.concat()))]),
+                &step(&[(2, &finder(2, &[2, 1, 1, 2, 1, 0xff]))]),
+                &[0x40, 0x40],
+            ]
+            .concat();
+            let table = [&[tp.len() as u8][..], &tp].concat();
+            let path = |a: u8, b: u8| [1, a, 1, b];
+            let steps = [
+                step(&[
+                    (0, &[0x0A]),
+                    (1, &path(2, 1)),
+                    (2, &path(3, 1)),
+                    (5, &table),
+                ]),
+                step(&[
+                    (0, &[0x0B]),
+                    (1, &path(3, 1)),
+                    (2, &path(3, 2)),
+                    (5, &table),
+                ]),
+                step(&[
+                    (0, &[0x13]),
+                    (2, &path(3, 3)),
+                    (5, &table),
+                    (9, &field[1..]),
+                ]),
+            ];
+            query_stack(&steps, &input)
+        };
+        let record = [&[0x20, 2, 0x80, 0x02, 0xfc, 0x01, 0x01][..], &[0x40, 0x40]].concat();
+        let list = [
+            &[0x80, 0x28][..],
+            &tp,
+            &[0x80, 0x20, 5, 0x80, 1, 2, 1, 0x40, 0x40, 0x40],
+        ];
+        let table_key = Push::default().key(std::slice::from_ref(&tp)).done();
+        let lock = {
+            let mut st = Push::default();
+            st.u64(1).u32(u32::MAX).u8(1).key(&rec);
+            st.u32(id).u32(id).u32(3).u16(9);
+            st.done()
+        };
+        let commands: Vec<(u8, Vec<u8>)> = vec![
+            (0x4D, vec![0; 40]),
+            (
+                0x4E,
+                Push::default()
+                    .raw(&[0; 12])
+                    .text("Test.fmp12")
+                    .text("h")
+                    .u16(8)
+                    .done(),
+            ),
+            (0x3F, hex("ffffffff 00000001 00000000 06 fffffffd")),
+            (0x5A, [&DONE[..22], &[0], &key(&rec)[12..]].concat()),
+            (0x0F, [&DONE[..22], &[0], &key(&rec[..2])[12..]].concat()),
+            (0x3C, lock.clone()),
+            (0x3D, [&lock[..], &[0, 9]].concat()),
+            (0x3E, key(&rec)),
+            (
+                0x5C,
+                block(&[1, 2], &[&[0], &key(&rec[..2])[12..], &[0]].concat()),
+            ),
+            (
+                0x5C,
+                block(&[1, 2, 1], &[&[0], &key(&rec)[12..], &[1]].concat()),
+            ),
+            (0x57, [&key(&rec)[..], &[0, 0, 0, 1]].concat()),
+            (0x61, [&table_key[..], &[1, 1, 2, 0]].concat()),
+            (0x56, find),
+            (0x56, insert_stack(&[1, 25, 1, 5])),
+            (
+                0x59,
+                block(
+                    &[&[0x28][..], &tp, &[0x20, 5, 2, 2, 1, 9]].concat(),
+                    &[0; 5],
+                ),
+            ),
+            (
+                0x0E,
+                block(&record, &[&[0, 0, 0, 0x82], &key(&rec[..2])[12..]].concat()),
+            ),
+            (0x46, block(&list.concat(), &[0, 1, 0, 0, 0, 3])),
+            (0x0D, upload_stack(&rec, 2, &[], &[0x80, 0x01, 9, 9, 0x40])),
+            (0x0D, upload_stack(&rec, 1, &[7; 9], &[])),
+            (0x47, [&table_key[..], &[0; 8]].concat()),
+            (0x48, [&table_key[..], &table_key, &[0; 12]].concat()),
+            (0x49, table_key.clone()),
+            (0x1E, psos(1, "x", true)),
+            (0x5F, vec![0; 48]),
+            (0x58, [&table_key[..], &table_key, &[0; 40]].concat()),
+        ];
+        let mut seed = 0x9e37_79b9_u32;
+        let mut random = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as usize % n
+        };
+        let mut s = t.session("Admin");
+        for (op, stack) in &commands {
+            t.run(&mut s, *op, stack);
+            for _ in 0..60 {
+                let mut m = stack.clone();
+                match random(8) {
+                    0 => m.truncate(random(stack.len())),
+                    1 => drop(m.drain(..random(stack.len()))),
+                    2 => m.extend(vec![0; 1 + random(4)]),
+                    3 => {
+                        let at = random(m.len());
+                        for b in m.iter_mut().skip(at).take(4) {
+                            *b = 0xff;
+                        }
+                    }
+                    _ => {
+                        let at = random(m.len());
+                        m[at] ^= 1 << random(8);
+                    }
+                }
+                if !s.logged_in(id) {
+                    s = Session::new(SALT);
+                    t.open(&mut s);
+                    t.login(&mut s, "Admin", "test123");
+                }
+                assert!(t.run(&mut s, *op, &m).len() < 1 << 22, "{op:#x} {m:02x?}");
+            }
+        }
+        assert!(!t.host.files[0].store.is_poisoned());
+        let f = fmp12::File::open(t.dir.join("Test.fmp12")).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(f.unreached_leaves(), 0);
     }
 }

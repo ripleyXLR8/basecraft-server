@@ -554,6 +554,58 @@ fn http_reply(r: &mut impl std::io::BufRead) -> (String, String) {
     (head, String::from_utf8_lossy(&body).into_owned())
 }
 
+/// `/fmws` lists the session's own files, serves a session only to the
+/// address it was opened from, and gives up on a client that tries keys.
+#[test]
+fn session_keys_over_https() {
+    use std::io::{BufReader, Write};
+    let t = setup("ctr-keys");
+    ok(std::fs::copy(
+        t.dir.join("Test.fmp12"),
+        t.dir.join("Zoo.fmp12"),
+    ));
+    for all in [false, true] {
+        let mut host = ok(Host::open_dir(&t.dir, || 0x8786_5d2f));
+        host.list_all_files = all;
+        assert_eq!(host.files.len(), 2);
+        let host = Arc::new(host);
+        let mut config = basecraft_server::Config::new("test-host".into(), host);
+        // Sessions 7 and 8, logged in to Test only; 8 from elsewhere.
+        if let Ok(l) = config.live.get_mut() {
+            l.extend([7, 8].map(|id| (id, Arc::new(std::sync::Mutex::new(t.session())))));
+        }
+        if let Ok(a) = config.addresses.get_mut() {
+            a.insert(7, std::net::Ipv4Addr::LOCALHOST.into());
+            a.insert(8, std::net::Ipv4Addr::new(192, 0, 2, 7).into());
+        }
+        let l = ok(std::net::TcpListener::bind("127.0.0.1:0"));
+        let addr = ok(l.local_addr());
+        let (cert, _) = ok(basecraft_server::tls::self_signed(vec!["localhost".into()]));
+        std::thread::spawn(move || {
+            basecraft_server::http::serve(l, Arc::new(cert), Arc::new(config))
+        });
+        let mut w = ok(std::net::TcpStream::connect(addr));
+        ok(w.set_read_timeout(Some(std::time::Duration::from_secs(10))));
+        let mut r = BufReader::new(ok(w.try_clone()));
+        let mut list = |id: u64| {
+            ok(write!(
+                w,
+                "GET /fmws HTTP/1.1\r\nX-FMS-Command: getfilelist\r\nX-FMS-Session-Key: {}\r\n\r\n",
+                id << 32 | 1
+            ));
+            http_reply(&mut r)
+        };
+        let (_, body) = list(7);
+        assert!(body.contains("MainDB/Test.fmp12"), "{body}");
+        assert_eq!(body.contains("MainDB/Zoo.fmp12"), all, "{body}");
+        for id in [8, 99, 100, 101, 102] {
+            assert!(list(id).0.starts_with("HTTP/1.1 403"), "{id}");
+        }
+        // The fifth refusal closed the connection.
+        assert_eq!(ok(std::io::Read::read(&mut r, &mut [0])), 0);
+    }
+}
+
 #[test]
 fn large_data_over_https() {
     use std::io::{BufReader, Write};
@@ -562,9 +614,15 @@ fn large_data_over_https() {
     let mut config = basecraft_server::Config::new("test-host".into(), t.host.clone());
     // A live session with connection id 7: session key 7 << 32 | 1.
     let key = (7u64 << 32 | 1).to_string();
+    // Connection id 9 is live too, and logged in to nothing.
     if let Ok(l) = config.live.get_mut() {
-        l.insert(7, Arc::new(std::sync::Mutex::new(Session::new(SALT))));
+        l.insert(7, Arc::new(std::sync::Mutex::new(t.session())));
+        l.insert(9, Arc::new(std::sync::Mutex::new(Session::new(SALT))));
     }
+    if let Ok(a) = config.addresses.get_mut() {
+        a.extend([7, 9].map(|id| (id, std::net::Ipv4Addr::LOCALHOST.into())));
+    }
+    s.conn = Some(7);
     let config = Arc::new(config);
     let l = ok(std::net::TcpListener::bind("127.0.0.1:0"));
     let addr = ok(l.local_addr());
@@ -583,6 +641,26 @@ X-FMS-Session-Key: 99
 ",
     ));
     assert!(http_reply(&mut r).0.starts_with("HTTP/1.1 403"));
+    // So is a session without a login.
+    let nobody = (9u64 << 32 | 1).to_string();
+    for (method, path, command) in [
+        ("GET", "/fmws".to_string(), "getfilelist"),
+        (
+            "PUT",
+            format!("/fmws/MainDB/UploadTemp_FMS/{nobody}/x"),
+            "upload",
+        ),
+    ] {
+        ok(write!(
+            w,
+            "{method} {path} HTTP/1.1\r\nX-FMS-Command: {command}\r\nX-FMS-Session-Key: {nobody}\r\nContent-Length: 1\r\n\r\nx"
+        ));
+        assert!(
+            http_reply(&mut r).0.starts_with("HTTP/1.1 403"),
+            "{command}"
+        );
+    }
+    assert!(!t.dir.join("UploadTemp_FMS").join(&nobody).exists());
     // The folders, then where to upload for the file.
     ok(write!(
         w,
@@ -631,6 +709,12 @@ Expect: 100-continue
         ok(w.write_all(&big));
         assert!(http_reply(&mut r).0.starts_with(status));
     }
+
+    // Another session cannot name it.
+    s.conn = Some(8);
+    let r8 = t.upload(&mut s, t.pic, "", &item_uploaded("big.png", &folder));
+    assert_ne!(r8[r8.len() - 2..], [0, 0]);
+    s.conn = Some(7);
 
     // `UPLOAD_BINARY` names the uploaded file: the host stores it inside
     // the file (sliced) and removes the upload.

@@ -525,6 +525,55 @@ fn two_clients_lock_notify_resume() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A connection id is good only from the address its session was opened
+/// from.
+#[test]
+fn sessions_belong_to_their_address() {
+    let (dir, _) = common::build("addr");
+    let host = ok(Host::open_dir(&dir, basecraft_server::random_u64));
+    let l = ok(TcpListener::bind("127.0.0.1:0"));
+    let addr = ok(l.local_addr());
+    let config = Arc::new(Config::new("test-host".into(), Arc::new(host)));
+    let c = config.clone();
+    std::thread::spawn(move || serve(l, c));
+    let mut a = Client::connect(addr);
+    open_login(&mut a, "alice");
+    let tickle = |conn: u32| {
+        let s = ok(TcpStream::connect(addr));
+        ok(s.set_read_timeout(Some(Duration::from_secs(10))));
+        let mut c = Client {
+            s,
+            id: 2,
+            conn,
+            salt: [0; 16],
+            notified: Vec::new(),
+            host_ids: Vec::new(),
+        };
+        let h = RequestHeader {
+            request_id: 2,
+            response_expected: true,
+            object_key: fm::OBJECT_KEY.to_vec(),
+            operation: "Disconnect".into(),
+            service_contexts: vec![],
+        };
+        let mut e = Encoder::new(true);
+        e.ulong(conn);
+        ok(c.s.write_all(&giop::encode_request(2, true, &h, &e.into_bytes())));
+        let m = c.next_reply();
+        ok(giop::parse_reply(&m)).0.reply_status
+    };
+    let set = |ip: [u8; 4]| {
+        if let Ok(mut m) = config.addresses.lock() {
+            m.insert(a.conn, ip.into());
+        }
+    };
+    set([192, 0, 2, 1]);
+    assert_eq!(tickle(a.conn), giop::REPLY_SYSTEM_EXCEPTION);
+    set([127, 0, 0, 1]);
+    assert_eq!(tickle(a.conn), 0);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// A schema edit as FileMaker Pro sends it from Manage Database
 /// (docs/protocol/schema.md §1): A adds a field; B, watching the file, is
 /// told and downloads the new field catalogue.
@@ -632,6 +681,18 @@ fn admin_call(
     auth: &str,
     body: &str,
 ) -> (u16, serde_json::Value) {
+    let (status, b) = admin_bytes(addr, method, path, auth, body);
+    (status, serde_json::from_slice(&b).unwrap_or_default())
+}
+
+/// [`admin_call`]'s status and body as sent.
+fn admin_bytes(
+    addr: std::net::SocketAddr,
+    method: &str,
+    path: &str,
+    auth: &str,
+    body: &str,
+) -> (u16, Vec<u8>) {
     use std::io::{BufRead, BufReader, Read};
     let mut s = ok(TcpStream::connect(addr));
     let head = format!(
@@ -660,7 +721,7 @@ fn admin_call(
     }
     let mut b = vec![0; len];
     ok(r.read_exact(&mut b));
-    (status, serde_json::from_slice(&b).unwrap_or_default())
+    (status, b)
 }
 
 /// The host closed this client's connection: a GIOP CloseConnection,
@@ -843,6 +904,349 @@ fn admin_api_disconnects_clients() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// SEC-05: a role with a home folder sees and touches the files of that
+/// folder only, additional database folders included, and their clients;
+/// a folder whose name only starts the same is another one. API-03: a
+/// close with `graceTime` leaves the clients that long.
+#[test]
+fn roles_keep_to_their_folder_and_close_has_a_grace_time() {
+    let (dir, _) = common::build("sec05-home");
+    let mut second = dir.clone().into_os_string();
+    second.push("2");
+    let second = std::path::PathBuf::from(second);
+    ok(std::fs::create_dir_all(&second));
+    ok(std::fs::copy(
+        dir.join("Test.fmp12"),
+        second.join("Other.fmp12"),
+    ));
+    let mut host = ok(Host::open_dir(&dir, basecraft_server::random_u64));
+    ok(host.add_dir(&second, basecraft_server::random_u64));
+    let acct = dir.with_extension("admin.json");
+    ok(basecraft_server::admin::Account::save(
+        &acct,
+        "admin",
+        "correct horse",
+        1000,
+    ));
+    let mut config = Config::new("test-host".into(), Arc::new(host));
+    config.admin = Some(ok(basecraft_server::admin::Account::load(&acct)));
+    let config = Arc::new(config);
+    let l = ok(TcpListener::bind("127.0.0.1:0"));
+    let web = ok(TcpListener::bind("127.0.0.1:0"));
+    let (addr, http) = (ok(l.local_addr()), ok(web.local_addr()));
+    let (cert, _) = ok(basecraft_server::tls::self_signed(vec!["localhost".into()]));
+    let c2 = config.clone();
+    std::thread::spawn(move || serve(l, c2));
+    std::thread::spawn(move || basecraft_server::http::serve(web, Arc::new(cert), config));
+    let login = |user: &str, password: &str| {
+        let basic = common::basic(user, password);
+        let (_, j) = admin_call(http, "POST", "/user/auth", &basic, "");
+        format!(
+            "Bearer {}",
+            j["response"]["token"].as_str().unwrap_or_default()
+        )
+    };
+    let root = login("admin", "correct horse");
+    let (_, j) = admin_call(http, "GET", "/databases", &root, "");
+    let dbs = j["response"]["databases"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(dbs.len(), 2);
+    let mut roles = Vec::new();
+    for (i, d) in dbs.iter().enumerate() {
+        let name = format!("role{i}");
+        // The home folder with and without its last slash.
+        let home = d["folder"].as_str().unwrap_or_default();
+        let home = if i == 0 {
+            home.trim_end_matches('/')
+        } else {
+            home
+        };
+        let body = serde_json::json!({"name": name, "password": "role pass 1",
+            "homeFolder": home, "db_pri": true});
+        let (st, j) = admin_call(http, "POST", "/server/adminrole", &root, &body.to_string());
+        assert_eq!(st, 200, "{j}");
+        roles.push(login(&name, "role pass 1"));
+    }
+    let seen = |tok: &str| {
+        let (_, j) = admin_call(http, "GET", "/databases", tok, "");
+        j["response"]["databases"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|d| d["filename"].as_str().unwrap_or_default().to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(seen(&roles[0]), ["Test.fmp12"]);
+    assert_eq!(seen(&roles[1]), ["Other.fmp12"]);
+    let url = |i: usize| format!("/databases/{}", dbs[i]["id"].as_str().unwrap_or_default());
+    let close = r#"{"status": "CLOSED"}"#;
+    assert_eq!(admin_call(http, "PATCH", &url(1), &roles[0], close).0, 404);
+    assert_eq!(admin_call(http, "GET", &url(0), &roles[1], "").0, 404);
+
+    // alice has Test.fmp12 open: only the first role sees her.
+    let mut alice = Client::connect(addr);
+    open_login(&mut alice, "alice");
+    let clients = |tok: &str| admin_call(http, "GET", "/clients", tok, "").1["response"].clone();
+    assert_eq!(clients(&roles[1])["clients"], serde_json::json!([]));
+    assert_eq!(clients(&roles[0])["clients"][0]["userName"], "alice");
+    let one = format!("/clients/{}", alice.conn);
+    assert_eq!(admin_call(http, "DELETE", &one, &roles[1], "").0, 404);
+    let hi = r#"{"messageText": "hi"}"#;
+    let message = format!("{one}/message");
+    assert_eq!(admin_call(http, "POST", &message, &roles[1], hi).0, 404);
+    assert_eq!(admin_call(http, "POST", &message, &roles[0], hi).0, 200);
+
+    // A grace time that is not a whole number of seconds: refused, and
+    // nobody is cut off.
+    for g in ["\"90s\"", "-1", "1.5", "true", "\"\""] {
+        for (path, status) in [
+            (url(0).as_str(), "CLOSED"),
+            ("/databases", "CLOSED"),
+            ("/server/status", "STOPPED"),
+        ] {
+            let body = format!(r#"{{"status": "{status}", "graceTime": {g}}}"#);
+            let (st, j) = admin_call(http, "PATCH", path, &root, &body);
+            assert_eq!(st, 400, "{path} {body}: {j}");
+        }
+    }
+    let wrong = format!("{one}?graceTime=90s");
+    assert_eq!(admin_call(http, "DELETE", &wrong, &root, "").0, 400);
+    assert_eq!(clients(&root)["clients"][0]["userName"], "alice");
+
+    // The grace time, as a number or text, then the disconnection; none
+    // is waited when nobody has a file open.
+    let began = std::time::Instant::now();
+    let slow = r#"{"status": "CLOSED", "graceTime": 1.0}"#;
+    assert_eq!(admin_call(http, "PATCH", &url(0), &roles[0], slow).0, 200);
+    assert!(began.elapsed() >= Duration::from_secs(1));
+    closed_by_host(&mut alice);
+    let open = r#"{"status": "OPENED"}"#;
+    assert_eq!(admin_call(http, "PATCH", &url(0), &root, open).0, 200);
+    let mut bob = Client::connect(addr);
+    open_login(&mut bob, "bob");
+    let began = std::time::Instant::now();
+    let stop = r#"{"status": "STOPPED", "graceTime": "1"}"#;
+    assert_eq!(
+        admin_call(http, "PATCH", "/server/status", &root, stop).0,
+        200
+    );
+    assert!(began.elapsed() >= Duration::from_secs(1));
+    closed_by_host(&mut bob);
+    let began = std::time::Instant::now();
+    let stop = r#"{"status": "STOPPED", "graceTime": 60}"#;
+    assert_eq!(
+        admin_call(http, "PATCH", "/server/status", &root, stop).0,
+        200
+    );
+    assert!(began.elapsed() < Duration::from_secs(30));
+    let _ = std::fs::remove_file(&acct);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&second);
+}
+
+/// Closing a file, or stopping the server, through the Admin API ends the
+/// endless script a client waits for (Perform Script on Server) once the
+/// grace time is over, nothing saved. Meanwhile the databases are listed,
+/// and another file closes without waiting for the script.
+#[test]
+fn close_and_stop_end_a_script_a_client_waits_for() {
+    use fmp12::scripts::{Script, Step, id};
+    let (dir, fx) = common::build("host04-close");
+    let path = dir.join("Test.fmp12");
+    let endless = Script {
+        id: 1,
+        name: "Endless".into(),
+        options: 8,
+        steps: [id::NEW_RECORD, id::LOOP, id::END_LOOP]
+            .into_iter()
+            .map(Step::new)
+            .collect(),
+    };
+    let file = ok(fmp12::File::open(&path));
+    let bytes = ok(fmp12::scripts_save::save_scripts(&file, &[endless]));
+    ok(std::fs::write(&path, bytes));
+    // Closed before Test.fmp12 when the server stops.
+    ok(std::fs::copy(&path, dir.join("Other.fmp12")));
+    let host = Arc::new(ok(Host::open_dir(&dir, basecraft_server::random_u64)));
+    let names: Vec<&str> = host.files.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, ["Other.fmp12", "Test.fmp12"]);
+    let (other, test) = (&host.files[0], &host.files[1]);
+    let acct = dir.with_extension("admin.json");
+    ok(basecraft_server::admin::Account::save(
+        &acct,
+        "admin",
+        "correct horse",
+        1000,
+    ));
+    let mut config = Config::new("test-host".into(), host.clone());
+    config.admin = Some(ok(basecraft_server::admin::Account::load(&acct)));
+    let config = Arc::new(config);
+    let l = ok(TcpListener::bind("127.0.0.1:0"));
+    let web = ok(TcpListener::bind("127.0.0.1:0"));
+    let (addr, http) = (ok(l.local_addr()), ok(web.local_addr()));
+    let (cert, _) = ok(basecraft_server::tls::self_signed(vec!["localhost".into()]));
+    let c2 = config.clone();
+    std::thread::spawn(move || serve(l, c2));
+    std::thread::spawn(move || basecraft_server::http::serve(web, Arc::new(cert), config));
+    let basic = common::basic("admin", "correct horse");
+    let (_, j) = admin_call(http, "POST", "/user/auth", &basic, "");
+    let token = j["response"]["token"].as_str().unwrap_or_default();
+    let tok = format!("Bearer {token}");
+    // A call that must answer although the script never ends by itself.
+    let call = |method: &'static str, path: &str, body: &'static str| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (path, tok) = (path.to_string(), tok.clone());
+        let began = std::time::Instant::now();
+        std::thread::spawn(move || tx.send(admin_call(http, method, &path, &tok, body)));
+        let (st, j) = rx
+            .recv_timeout(Duration::from_secs(30))
+            .unwrap_or_else(|_| panic!("{method} {body}: waits for the script"));
+        assert_eq!(st, 200, "{method} {body}: {j}");
+        (j, began.elapsed())
+    };
+    let until = |what: &str, done: &dyn Fn() -> bool| {
+        let t = std::time::Instant::now();
+        while !done() {
+            assert!(t.elapsed() < Duration::from_secs(60), "{what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let running = || test.db.try_lock().is_err();
+    let run = || {
+        let mut c = Client::connect(addr);
+        let file = open_login(&mut c, "carol");
+        assert_eq!(file, test.id);
+        let mut st = Push::default();
+        st.raw(&[0; 8])
+            .text("")
+            .key(&[fmp12::save::path_elem(1)])
+            .u16(0);
+        let mut cmd = vec![0x1E, 0, 0, 0, 0, 0, 0, 1];
+        cmd.extend(1u32.to_be_bytes());
+        cmd.extend(file.to_be_bytes());
+        cmd.extend(0u32.to_be_bytes());
+        cmd.extend(st.done());
+        let mut e = Encoder::new(true);
+        e.ulong(c.conn);
+        e.string("");
+        e.ulong(1 << 20);
+        e.octets(&cmd);
+        let h = RequestHeader {
+            request_id: c.id,
+            response_expected: true,
+            object_key: fm::OBJECT_KEY.to_vec(),
+            operation: "Perform".into(),
+            service_contexts: vec![],
+        };
+        let b = giop::encode_request(2, true, &h, &e.into_bytes());
+        ok(c.s.write_all(&b));
+        until("the script starts", &running);
+        // Into its loop: closed sooner, it would not have run at all.
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(running(), "the script runs");
+        c
+    };
+    let ended = |c: Client| {
+        until("the script ends", &|| !running());
+        let f = ok(fmp12::File::open(&path));
+        let db =
+            engine::Database::load_as(&f, "Admin", "test123").unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!(db.table(fx.table).map(|t| t.records.len()), Some(3));
+        // The client is disconnected: its stream ends.
+        let mut s = c.s;
+        let mut rest = Vec::new();
+        match std::io::Read::read_to_end(&mut s, &mut rest) {
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => panic!("still connected"),
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => panic!("still connected"),
+            _ => {}
+        }
+    };
+    let opened = r#"{"status": "OPENED"}"#;
+    let (test_url, other_url) = (
+        format!("/databases/{}", test.id),
+        format!("/databases/{}", other.id),
+    );
+
+    let c = run();
+    let (j, _) = call("GET", "/databases", "");
+    assert_eq!(j["response"]["databases"][1]["clients"], 1);
+    call("PATCH", &other_url, r#"{"status": "CLOSED"}"#);
+    assert!(running(), "only the other file is closed");
+    let (_, took) = call(
+        "PATCH",
+        &test_url,
+        r#"{"status": "CLOSED", "graceTime": 1}"#,
+    );
+    assert!(took >= Duration::from_secs(1), "{took:?}");
+    ended(c);
+    for url in [&test_url, &other_url] {
+        call("PATCH", url, opened);
+    }
+
+    let c = run();
+    call(
+        "PATCH",
+        &test_url,
+        r#"{"status": "CLOSED", "graceTime": 0}"#,
+    );
+    ended(c);
+    call("PATCH", &test_url, opened);
+
+    let c = run();
+    call("PATCH", "/server/status", r#"{"status": "STOPPED"}"#);
+    ended(c);
+    let _ = std::fs::remove_file(&acct);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// ADM-02: `fmsadmin restart server` starts the server again after a
+/// grace time longer than the token's idle time and than `-w`, with a
+/// client that stays connected.
+#[test]
+fn restart_outlasts_the_token_and_the_wait() {
+    use basecraft_server::{admin::Account, fmsadmin, hosting::FileState};
+    let (dir, _) = common::build("adm02-restart");
+    let host = Arc::new(ok(Host::open_dir(&dir, basecraft_server::random_u64)));
+    let acct = dir.with_extension("admin.json");
+    ok(Account::save(&acct, "admin", "test123", 1000));
+    let mut config = Config::new("test-host".into(), host.clone());
+    config.admin = Some(ok(Account::load(&acct)));
+    config.admin_api.idle = Duration::from_secs(1);
+    let config = Arc::new(config);
+    let l = ok(TcpListener::bind("127.0.0.1:0"));
+    let web = ok(TcpListener::bind("127.0.0.1:0"));
+    let (addr, http) = (ok(l.local_addr()), ok(web.local_addr()));
+    let (cert, _) = ok(basecraft_server::tls::self_signed(vec!["localhost".into()]));
+    let c2 = config.clone();
+    std::thread::spawn(move || serve(l, c2));
+    std::thread::spawn(move || basecraft_server::http::serve(web, Arc::new(cert), config));
+    let mut alice = Client::connect(addr);
+    open_login(&mut alice, "alice");
+
+    let port = http.port().to_string();
+    let args = [
+        "-u", "admin", "-p", "test123", "--port", &port, "restart", "server", "-t", "4", "-w", "2",
+    ]
+    .map(String::from);
+    let (o, w) = ok(fmsadmin::parse(&args));
+    let restart = std::thread::spawn(move || {
+        let mut out = String::new();
+        fmsadmin::run(&o, &w, &mut out).map(|()| out)
+    });
+    // Another login, which drops lapsed tokens, during the grace time.
+    std::thread::sleep(Duration::from_secs(2));
+    let basic = common::basic("admin", "test123");
+    assert_eq!(admin_call(http, "POST", "/user/auth", &basic, "").0, 200);
+    let r = restart.join().unwrap_or_else(|_| panic!("restart"));
+    assert_eq!(r, Ok("Server STOPPED\nServer RUNNING\n".to_string()));
+    closed_by_host(&mut alice);
+    assert_eq!(host.files[0].state(), FileState::Open);
+    let _ = std::fs::remove_file(&acct);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// NET-04: repeated wrong passwords lock the account out of the file
 /// (214) whatever the password, until the window has passed; other
 /// accounts are not affected.
@@ -870,16 +1274,31 @@ fn login_lockout() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The test file, encrypted with `password` (SEC-04).
-fn encrypt(path: &std::path::Path, password: &str) {
-    let mut f = ok(fmp12::File::open(path));
-    f.set_encryption(Some(ok(fmp12::new_encryption(
-        password,
-        "the usual",
-        "id-1",
-    ))));
-    let bytes = ok(f.to_disk(f.bytes().to_vec()));
-    ok(std::fs::write(path, bytes));
+/// Closing an encrypted file, or opening it, while a script runs on it
+/// waits for the script without holding the store the script saves to.
+#[test]
+fn encrypted_file_closed_during_a_script() {
+    let (dir, _) = common::build("sec04-lock");
+    common::encrypt(&dir.join("Test.fmp12"), "Ear pass 1");
+    let host = ok(Host::open_dir(&dir, basecraft_server::random_u64));
+    let f = &host.files[0];
+    ok(f.unlock("Ear pass 1"));
+    let free_while = |act: &(dyn Fn() + Sync)| {
+        std::thread::scope(|s| {
+            let script = ok(f.db.lock());
+            let h = s.spawn(act);
+            std::thread::sleep(Duration::from_millis(500));
+            let free = f.store.try_lock().is_ok();
+            drop(script);
+            ok(h.join().map_err(|_| "panicked"));
+            free
+        })
+    };
+    assert!(free_while(&|| f.forget_key()));
+    assert!(f.needs_key());
+    assert!(free_while(&|| ok(f.unlock("Ear pass 1"))));
+    assert!(!f.needs_key());
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// SEC-04: an encrypted file stays closed until an administrator opens
@@ -890,7 +1309,7 @@ fn encrypt(path: &std::path::Path, password: &str) {
 fn encrypted_file_hosted() {
     let (dir, _) = common::build("sec04-ear");
     let path = dir.join("Test.fmp12");
-    encrypt(&path, "Ear pass 1");
+    common::encrypt(&path, "Ear pass 1");
     let keys = dir.with_extension("keys.json");
     let _ = std::fs::remove_file(&keys);
     let host = ok(Host::open_dir_keys(
@@ -937,6 +1356,14 @@ fn encrypted_file_hosted() {
     assert_eq!(db["hasSavedDecryptKey"], false);
     let id = db["id"].as_str().unwrap_or_default().to_string();
     let url = format!("/databases/{id}");
+    // A download is the encrypted file, closed without its password or
+    // (below) open.
+    let on_disk = ok(std::fs::read(&path));
+    let downloaded_encrypted = || {
+        let (st, zip) = admin_bytes(http, "GET", &url, &tok, "");
+        st == 200 && zip[30 + "Test.fmp12".len()..].starts_with(&on_disk)
+    };
+    assert!(downloaded_encrypted());
     // Closed: FileMaker Pro cannot open it.
     let mut c = Client::connect(addr);
     let mut st = Push::default();
@@ -954,6 +1381,7 @@ fn encrypted_file_hosted() {
     assert_eq!(st, 200, "{j}");
     let text = ok(std::fs::read_to_string(&keys));
     assert!(text.contains("Ear pass 1"));
+    assert!(downloaded_encrypted());
     open_login(&mut c, "alice");
     // Closed and opened again without the key: the saved one is used.
     let closed = r#"{"status": "CLOSED"}"#;
@@ -991,4 +1419,366 @@ fn encrypted_file_hosted() {
         let _ = std::fs::remove_file(f);
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A hosted test file served on a loopback port, its settings changed by
+/// `set`.
+fn serving(
+    tag: &str,
+    set: impl FnOnce(&mut Config),
+) -> (
+    std::path::PathBuf,
+    common::Fixture,
+    Arc<Config>,
+    std::net::SocketAddr,
+) {
+    let (dir, fx) = common::build(tag);
+    let host = ok(Host::open_dir(&dir, basecraft_server::random_u64));
+    let l = ok(TcpListener::bind("127.0.0.1:0"));
+    let addr = ok(l.local_addr());
+    let mut config = Config::new("test-host".into(), Arc::new(host));
+    set(&mut config);
+    let config = Arc::new(config);
+    let c = config.clone();
+    std::thread::spawn(move || serve(l, c));
+    (dir, fx, config, addr)
+}
+
+/// `REQUEST_NOTIFICATION` as captured, id -3.
+fn subscribe(c: &mut Client, file: u32) {
+    let mut st = Push::default();
+    st.u32(u32::MAX).u32(1).u32(0);
+    st.u8(file as u8).u32(0xffff_fffd);
+    assert_eq!(c.perform(0x3F, file, &st.done()), [0, 0]);
+}
+
+/// Upload and commit of record `rec` with City `town`.
+fn edit(c: &mut Client, file: u32, fx: &common::Fixture, rec: u8, town: &str) -> Vec<u8> {
+    let tp = fmp12::save::path_elem(fx.table);
+    let mut d = vec![0x20, rec, 0x80];
+    d.extend(fmp12::write::encode(&fmp12::write::Item::Kv {
+        key: fx.city,
+        data: fmp12::save::encode_text(town),
+    }));
+    d.extend([0x40, 0x40]);
+    let mut st = Push::default();
+    st.data(&d).raw(&[0; 16]).u16(0xffff).u32(0x82);
+    st.key(&[tp.clone(), vec![5]]);
+    c.perform(0x0E, file, &st.done());
+    let mut d = vec![
+        0x80, 0x28, tp[0], tp[1], 0x80, 0x20, 0x05, 0x80, 0x20, rec, 0x80,
+    ];
+    for e in basecraft_server::store::id_set_entries(&[], &[fx.city].into()) {
+        d.extend(e.item);
+    }
+    d.extend([0x40; 4]);
+    let mut st = Push::default();
+    st.data(&d).raw(&[0; 16]).u16(0xffff).u16(1).u32(1);
+    c.perform(0x46, file, &st.done())
+}
+
+/// The logical connection of `c` on a new TCP connection, as FileMaker
+/// Pro resumes one (notifications.md §5).
+fn resumed(c: &Client, addr: std::net::SocketAddr) -> Client {
+    let s = ok(TcpStream::connect(addr));
+    ok(s.set_read_timeout(Some(Duration::from_secs(10))));
+    Client {
+        s,
+        id: 2,
+        conn: c.conn,
+        salt: c.salt,
+        notified: Vec::new(),
+        host_ids: Vec::new(),
+    }
+}
+
+/// Asks for the whole file 600 times over and reads nothing.
+fn flood(b: &mut Client, file: u32) {
+    let mut cmd = vec![0x5A, 0, 0, 0, 0, 0, 0, 1];
+    cmd.extend(1u32.to_be_bytes());
+    cmd.extend(file.to_be_bytes());
+    cmd.extend(0u32.to_be_bytes());
+    let mut st = Push::default();
+    st.raw(&[0; 20]).raw(&[0xff, 0xff, 0]).key(&[]);
+    cmd.extend(st.done());
+    let mut e = Encoder::new(true);
+    e.ulong(b.conn);
+    e.string("");
+    e.ulong(1 << 20);
+    e.octets(&cmd);
+    let h = RequestHeader {
+        request_id: b.id,
+        response_expected: true,
+        object_key: fm::OBJECT_KEY.to_vec(),
+        operation: "Perform".into(),
+        service_contexts: vec![],
+    };
+    let one = giop::encode_request(2, true, &h, &e.into_bytes());
+    for _ in 0..600 {
+        ok(b.s.write_all(&one));
+    }
+}
+
+/// A client that asks for data and stops reading holds up nobody else.
+#[test]
+fn stalled_client_blocks_nobody() {
+    let (dir, fx, _, addr) = serving("stalled", |_| {});
+    let mut a = Client::connect(addr);
+    let file = open_login(&mut a, "alice");
+    let mut b = Client::connect(addr);
+    open_login(&mut b, "bob");
+    subscribe(&mut b, file);
+    flood(&mut b, file);
+    std::thread::sleep(Duration::from_millis(1500));
+    let t = std::time::Instant::now();
+    for town in ["Leeds", "York", "Bath"] {
+        assert_eq!(edit(&mut a, file, &fx, 2, town).len(), 23);
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    subscribe(&mut a, file);
+    assert!(t.elapsed() < Duration::from_secs(6), "{:?}", t.elapsed());
+    drop(b);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A client that takes nothing for the write time-out is disconnected.
+#[test]
+fn stalled_client_is_disconnected() {
+    let (dir, _, _, addr) = serving("stalled-out", |c| c.write_timeout = Duration::from_secs(1));
+    let mut b = Client::connect(addr);
+    let file = open_login(&mut b, "bob");
+    flood(&mut b, file);
+    std::thread::sleep(Duration::from_secs(4));
+    let mut got = 0;
+    while let Ok(Some(_)) = giop::read_message(&mut b.s, 1 << 22) {
+        got += 1;
+    }
+    assert!(got < 600, "{got} replies");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// An encrypted file forgets its key while a server script runs on it:
+/// both end.
+#[test]
+fn key_forgotten_during_a_script() {
+    let (dir, fx) = common::build("forget");
+    let path = dir.join("Test.fmp12");
+    common::encrypt(&path, "Ear pass 1");
+    let host = Arc::new(ok(Host::open_dir(&dir, basecraft_server::random_u64)));
+    ok(host.files[0].unlock("Ear pass 1"));
+    // No script starts on a closed file.
+    let open = host.files[0].act(basecraft_server::hosting::Action::Open);
+    assert!(open.is_some());
+    let (started, wait) = std::sync::mpsc::channel();
+    let (done, ended) = std::sync::mpsc::channel();
+    let (h, d) = (host.clone(), done.clone());
+    std::thread::spawn(move || {
+        let r = basecraft_server::scripts::transact(&h.files[0], 0, "Admin", "test123", |db, _| {
+            let _ = started.send(());
+            std::thread::sleep(Duration::from_millis(700));
+            let t = db.tables.iter_mut().find(|t| t.id == fx.table);
+            if let Some(r) = t.and_then(|t| t.records.first_mut()) {
+                r.values.insert(fx.city, "Leeds".into());
+                r.modifications += 1;
+            }
+            Ok(())
+        });
+        let _ = d.send(r.is_ok());
+    });
+    ok(wait.recv());
+    std::thread::spawn(move || {
+        host.files[0].forget_key();
+        let _ = done.send(host.files[0].needs_key());
+    });
+    for _ in 0..2 {
+        assert_eq!(ended.recv_timeout(Duration::from_secs(10)), Ok(true));
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The network of a client goes without a word to the host; the client
+/// comes back on a new TCP connection. When the host at last drops the old
+/// connection, the locks taken since stay.
+#[test]
+fn silent_connection_replaced() {
+    let (dir, fx, _, addr) = serving("silent", |c| c.idle_timeout = Duration::from_secs(8));
+    let rec = |n: u8| vec![fmp12::save::path_elem(fx.table), vec![5], vec![n]];
+    let mut a = Client::connect(addr);
+    let file = open_login(&mut a, "alice");
+    let mut c = Client::connect(addr);
+    open_login(&mut c, "carol");
+    subscribe(&mut c, file);
+    // A is back soon, C after more than half the idle time.
+    std::thread::sleep(Duration::from_secs(3));
+    let mut a2 = resumed(&a, addr);
+    assert_eq!(lock(&mut a2, file, &rec(1))[..2], [1, 0]);
+    std::thread::sleep(Duration::from_secs(2));
+    let mut c2 = resumed(&c, addr);
+    assert_eq!(lock(&mut c2, file, &rec(2))[..2], [1, 0]);
+    std::thread::sleep(Duration::from_secs(4));
+    let mut b = Client::connect(addr);
+    open_login(&mut b, "bob");
+    for n in [1, 2] {
+        assert_eq!(error(&lock(&mut b, file, &rec(n))), 8003, "record {n}");
+    }
+    // C is told of changes on the connection it uses.
+    assert_eq!(edit(&mut b, file, &fx, 3, "Leeds").len(), 23);
+    assert!(c2.wait_notify().len() > 2);
+    // A goes on where it was.
+    assert_eq!(edit(&mut a2, file, &fx, 1, "York").len(), 23);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A client that used an extra TCP connection, closed since, then crashed:
+/// its locks go at once. While the extra one is open they stay, and go
+/// with it.
+#[test]
+fn crash_after_an_extra_connection() {
+    let (dir, fx, _, addr) = serving("extra", |_| {});
+    let rec = vec![fmp12::save::path_elem(fx.table), vec![5], vec![1]];
+    let mut b = Client::connect(addr);
+    let file = open_login(&mut b, "bob");
+    for extra_first in [true, false] {
+        let mut a = Client::connect(addr);
+        open_login(&mut a, "alice");
+        assert_eq!(lock(&mut a, file, &rec)[..2], [1, 0]);
+        let mut extra = resumed(&a, addr);
+        extra.perform(0x52, file, &[]);
+        let (one, two) = if extra_first { (extra, a) } else { (a, extra) };
+        for c in [one, two] {
+            assert_eq!(error(&lock(&mut b, file, &rec)), 8003);
+            drop(c);
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        assert_eq!(lock(&mut b, file, &rec)[..2], [1, 0]);
+        let mut st = Push::default();
+        st.u64(1).key(&rec).u32(file).u32(1).u16(9);
+        b.perform(0x3E, file, &st.done());
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A client that crashed leaves its place once the idle time-out has
+/// passed, with no other client needed to go.
+#[test]
+fn crashed_client_leaves_its_place() {
+    let (dir, _, _, addr) = serving("place", |c| {
+        c.idle_timeout = Duration::from_secs(1);
+        c.host
+            .max_clients
+            .store(1, std::sync::atomic::Ordering::Relaxed);
+    });
+    let mut a = Client::connect(addr);
+    open_login(&mut a, "alice");
+    let mut b = Client::connect(addr);
+    assert_eq!(error(&open_as(&mut b, "bob", "Admin").1), 812);
+    drop(b);
+    std::thread::sleep(Duration::from_millis(100));
+    drop(a);
+    std::thread::sleep(Duration::from_millis(3000));
+    let mut b = Client::connect(addr);
+    open_login(&mut b, "bob");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Damaged messages (each octet changed in turn, cut short, grown) end at
+/// most their own connection: another client is answered all along.
+#[test]
+fn damaged_messages_end_only_their_connection() {
+    let (dir, _, _, addr) = serving("damaged", |c| c.idle_timeout = Duration::from_secs(5));
+    let mut good = Client::connect(addr);
+    let file = open_login(&mut good, "alice");
+    let body = |f: &dyn Fn(&mut Encoder)| {
+        let mut e = Encoder::new(true);
+        f(&mut e);
+        e.into_bytes()
+    };
+    let hex: String = include_str!("vectors/net02_v1_connect_body.hex")
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .flat_map(|l| l.split_whitespace().skip(1))
+        .collect();
+    let connect: Vec<u8> = (0..hex.len())
+        .step_by(2)
+        .map(|i| ok(u8::from_str_radix(&hex[i..i + 2], 16)))
+        .collect();
+    let conn = good.conn;
+    let perform = body(&|e| {
+        e.ulong(conn);
+        e.string("");
+        e.ulong(1 << 20);
+        e.octets(&[
+            0x52, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0,
+        ]);
+    });
+    let mut frames: Vec<Vec<u8>> = [
+        ("_is_a", body(&|e| e.string(fm::REPO_ID))),
+        ("Connect", connect),
+        ("Perform", perform),
+    ]
+    .into_iter()
+    .map(|(op, b)| {
+        let h = RequestHeader {
+            request_id: 2,
+            response_expected: true,
+            object_key: fm::OBJECT_KEY.to_vec(),
+            operation: op.into(),
+            service_contexts: vec![],
+        };
+        giop::encode_request(2, true, &h, &b)
+    })
+    .collect();
+    frames.push(giop::encode_locate_request(2, 2, fm::OBJECT_KEY));
+    let mut seed = 0x9e37_79b9_u32;
+    let mut random = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed
+    };
+    let send = |m: &[u8]| {
+        let mut s = ok(TcpStream::connect(addr));
+        // The host may close before it has read everything.
+        let _ = s.write_all(m);
+        let _ = s.shutdown(std::net::Shutdown::Write);
+        ok(s.set_read_timeout(Some(Duration::from_secs(10))));
+        let mut all = Vec::new();
+        let r = std::io::Read::read_to_end(&mut s, &mut all);
+        if let Err(e) = r {
+            assert!(
+                !matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ),
+                "not closed after {m:02x?}"
+            );
+        }
+    };
+    for f in &frames {
+        for i in 0..f.len() {
+            // The identification block is long and all alike.
+            if i > 200 && i % 5 != 0 {
+                continue;
+            }
+            let mut m = f.clone();
+            m[i] ^= (random() % 255 + 1) as u8;
+            send(&m);
+            if i % 7 == 0 {
+                send(&f[..i]);
+                let mut m = f.clone();
+                m.splice(i..i, (0..random() % 9).map(|x| x as u8));
+                send(&m);
+            }
+        }
+        // Lengths of the largest values.
+        for i in (8..f.len().min(200)).step_by(4) {
+            let mut m = f.clone();
+            for b in m.iter_mut().skip(i).take(4) {
+                *b = 0xff;
+            }
+            send(&m);
+        }
+        assert_eq!(good.perform(0x67, file, &[0; 12]), [0, 0, 0, 0x15]);
+    }
+    let _ = std::fs::remove_dir_all(dir);
 }

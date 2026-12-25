@@ -87,6 +87,36 @@ fn forty_thousand_records() {
         x => panic!("{x:?}"),
     }
 
+    // A client that has cached every record, three of them outdated
+    // (`COMPARE_MOD_COUNTS`): those are listed, wherever their id falls.
+    let node = vec![tp.clone(), vec![5]];
+    let old = [7, 300, 39_000];
+    let kept = st.len_int(&rec, 252);
+    let cached: Vec<Entry> = (1..=RECORDS)
+        .map(|i| {
+            let count = kept + u64::from(old.contains(&i));
+            let count = fmp12::save::len_int(count);
+            Entry {
+                path: node.clone(),
+                item: fmp12::save::kv_raw(&path_elem(i), &count),
+            }
+        })
+        .collect();
+    let t = Instant::now();
+    let reply = st.stale(&cached);
+    let took = t.elapsed();
+    eprintln!("compare: {took:?}");
+    assert!(took < BOUND * 5, "compare took {took:?}");
+    let es = ok(basecraft_server::store::parse_stream(&[], &reply));
+    let listed: Vec<_> = es.iter().filter(|e| e.path == node).collect();
+    let want: Vec<Vec<u8>> = std::iter::once(vec![0x80])
+        .chain(old.map(|i| fmp12::save::kv_raw(&path_elem(i), &[1, 1])))
+        .collect();
+    assert_eq!(
+        listed.iter().map(|e| &e.item).collect::<Vec<_>>(),
+        want.iter().collect::<Vec<_>>()
+    );
+
     // Edit, create, delete: one commit each.
     let up = record(&tp, far, &[(name, "Edited"), (city, "Lisbon")]);
     let change = |record, delete| Change {

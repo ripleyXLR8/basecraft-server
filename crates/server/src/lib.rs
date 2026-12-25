@@ -34,7 +34,8 @@ pub mod web_console;
 use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
 use std::io::{self, BufReader};
-use std::net::{SocketAddr, TcpListener};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -44,9 +45,15 @@ use basecraft_wire::ior::read_ior;
 
 use tls::Link;
 
-/// Largest message body accepted. NET-01 U2: FileMaker Server's own limit is
-/// unknown; this one only stops a peer from making us buffer without bound.
-pub const MAX_MESSAGE: usize = 64 << 20;
+/// Largest message body accepted, twice the largest command
+/// (interfaces.md §1.4). NET-01 U2: FileMaker Server's own limit is
+/// unknown; this one only stops a peer from making us buffer without bound,
+/// login or not.
+pub const MAX_MESSAGE: usize = 4 << 20;
+
+/// Requests quoting an unknown connection id after which a TCP connection
+/// is closed.
+const MAX_UNKNOWN: u32 = 5;
 
 /// Default of `--max-body-mb`: 256 MB.
 pub const DEFAULT_MAX_BODY: u64 = 256 << 20;
@@ -54,6 +61,9 @@ pub const DEFAULT_MAX_BODY: u64 = 256 << 20;
 pub struct Config {
     /// Close a connection idle this long (NET-01 B-17: at least 140 s).
     pub idle_timeout: Duration,
+    /// Close a connection whose client takes nothing of what it is sent
+    /// for this long (interfaces.md §3.5: 30 s for a network call).
+    pub write_timeout: Duration,
     /// Server name sent in the `Connect` reply (NET-02 B-4).
     pub server_name: String,
     /// 32 upper-case hex digits (NET-02 B-4).
@@ -66,6 +76,13 @@ pub struct Config {
     /// Sessions on a TCP connection, by connection id: FileMaker Pro may
     /// send a request for one on another TCP connection (find.md §8).
     pub live: Mutex<HashMap<u32, Shared>>,
+    /// The address each of these sessions was opened from: only requests
+    /// from there may quote its connection id.
+    pub addresses: Mutex<HashMap<u32, IpAddr>>,
+    /// TCP connections open on both ports. Past `max_connections`, a new
+    /// one is closed at once.
+    pub connections: AtomicUsize,
+    pub max_connections: usize,
     /// Set: clients that open with a TLS handshake get TLS, the others are
     /// served in clear (NET-14, tls.md).
     pub tls: Option<Arc<rustls::ServerConfig>>,
@@ -108,16 +125,28 @@ pub struct Config {
 }
 
 impl Config {
+    /// Whether the session of connection id `id` was opened from address
+    /// `from`: on both ports, a request from elsewhere may not quote it.
+    fn issued_to(&self, id: u32, from: IpAddr) -> bool {
+        self.addresses
+            .lock()
+            .is_ok_and(|a| a.get(&id) == Some(&from.to_canonical()))
+    }
+
     pub fn new(server_name: String, host: Arc<hosting::Host>) -> Self {
         // ponytail: a new id per run; persist it once the server has a data folder.
         let server_id = format!("{:016X}{:016X}", random_u64(), random_u64());
         Self {
             idle_timeout: Duration::from_secs(150),
+            write_timeout: Duration::from_secs(30),
             server_name,
             server_id,
             host,
             parked: Mutex::default(),
             live: Mutex::default(),
+            addresses: Mutex::default(),
+            connections: AtomicUsize::new(0),
+            max_connections: 4_000,
             tls: None,
             https_port: 443,
             https_tunnel: false,
@@ -197,14 +226,7 @@ impl Config {
         };
         let Some(s) = s else { return false };
         let host = self.host.clone();
-        let hang_up = move || {
-            let mut g = lock(&s);
-            g.kicked = true;
-            g.outbox.hang_up();
-            // Ended now (its locks go, Access.log has its close), not when
-            // its TCP connection's thread notices.
-            g.close(&host);
-        };
+        let hang_up = move || kick(lock(&s), &host);
         if grace.is_zero() {
             hang_up();
         } else {
@@ -218,36 +240,94 @@ impl Config {
 
     /// Ends every session that has file `file` open: connected ones are
     /// disconnected, parked ones closed (a database closed by an
-    /// administrator).
+    /// administrator). Returns how many. One that is busy, with a script on
+    /// another file for instance, is waited for half a second at most: past
+    /// it, it ends as soon as it is free.
     pub fn disconnect_file(&self, file: u32) -> usize {
-        let has = |s: &Shared| lock(s).files().iter().any(|(id, _)| *id == file);
-        let live: Vec<u32> = self
-            .live
-            .lock()
-            .map(|l| l.iter().filter(|(_, s)| has(s)).map(|(k, _)| *k).collect())
-            .unwrap_or_default();
-        for &c in &live {
-            self.disconnect(c, Duration::ZERO);
+        let mut all = self.sessions();
+        if let Ok(p) = self.parked.lock() {
+            all.extend(p.iter().map(|(k, (_, s))| (*k, s.clone())));
         }
-        let parked: Vec<Shared> = self
-            .parked
-            .lock()
-            .map(|mut p| {
-                let ids: Vec<u32> = p
-                    .iter()
-                    .filter(|(_, (_, s))| has(s))
-                    .map(|(k, _)| *k)
-                    .collect();
-                ids.iter()
-                    .filter_map(|k| p.remove(k))
-                    .map(|(_, s)| s)
-                    .collect()
-            })
-            .unwrap_or_default();
-        for s in &parked {
-            lock(s).close(&self.host);
+        let mut ended = 0;
+        let (tx, rx) = std::sync::mpsc::channel();
+        for (c, s) in all {
+            let Some(g) = try_lock(&s) else {
+                let (tx, host) = (tx.clone(), self.host.clone());
+                std::thread::spawn(move || {
+                    let g = lock(&s);
+                    let has = g.has_open(file);
+                    if has {
+                        kick(g, &host);
+                    }
+                    let _ = tx.send((c, has));
+                });
+                continue;
+            };
+            if g.has_open(file) {
+                kick(g, &self.host);
+                self.forget(c);
+                ended += 1;
+            }
         }
-        live.len() + parked.len()
+        drop(tx);
+        let until = Instant::now() + Duration::from_millis(500);
+        while let Ok((c, has)) = rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            if has {
+                self.forget(c);
+                ended += 1;
+            }
+        }
+        ended
+    }
+
+    /// Session `conn`, which ended, is listed no more.
+    fn forget(&self, conn: u32) {
+        if let Ok(mut l) = self.live.lock() {
+            l.remove(&conn);
+        }
+        if let Ok(mut p) = self.parked.lock() {
+            p.remove(&conn);
+        }
+    }
+
+    /// Ends the sessions parked for longer than `idle_timeout`, and forgets
+    /// the addresses of ended ones.
+    pub fn purge_parked(&self) {
+        let mut gone = Vec::new();
+        if let Ok(mut p) = self.parked.lock() {
+            p.retain(|_, (since, s)| {
+                let keep = since.elapsed() < self.idle_timeout;
+                if !keep {
+                    gone.push(s.clone());
+                }
+                keep
+            });
+        }
+        for s in gone {
+            let mut s = lock(&s);
+            // Not one resumed meanwhile.
+            if s.tcp == 0 {
+                s.close(&self.host);
+            }
+        }
+        // The addresses of ended sessions go. Lock order: `live`, `parked`,
+        // `addresses`.
+        if let (Ok(live), Ok(parked), Ok(mut a)) =
+            (self.live.lock(), self.parked.lock(), self.addresses.lock())
+        {
+            a.retain(|id, _| live.contains_key(id) || parked.contains_key(id));
+        }
+    }
+
+    /// Drops the downloads in pieces not continued for `age`: the next
+    /// piece, if it comes, is read from the file again.
+    pub fn purge_pieces(&self, age: Duration) {
+        for (_, s) in self.sessions() {
+            // One that is busy is looked at next time.
+            if let Some(mut s) = try_lock(&s) {
+                s.drop_pieces(age);
+            }
+        }
     }
 
     /// The connected FileMaker Pro sessions, by connection id.
@@ -262,10 +342,6 @@ impl Config {
     }
 }
 
-/// Not cryptographic. NET-02 B-3 leaves open whether connection ids must be
-/// unpredictable.
-// ponytail: the connection salt comes from here too; it only keys the
-// credential obfuscation, real confidentiality needs TLS (authentication.md §1).
 /// A session, used by the TCP connection that carries it and by the extra
 /// TCP connections FileMaker Pro opens for it.
 pub type Shared = Arc<Mutex<perform::Session>>;
@@ -280,17 +356,95 @@ pub fn lock(s: &Shared) -> std::sync::MutexGuard<'_, perform::Session> {
     s.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// [`lock`], or `None` while the session is busy: it stays locked for the
+/// whole of a script it waits for.
+pub fn try_lock(s: &Shared) -> Option<std::sync::MutexGuard<'_, perform::Session>> {
+    match s.try_lock() {
+        Ok(g) => Some(g),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
+/// Disconnects a session: it ends now (its locks go, Access.log has its
+/// close), not when its TCP connection's thread notices.
+fn kick(mut g: std::sync::MutexGuard<'_, perform::Session>, host: &hosting::Host) {
+    g.kicked = true;
+    g.outbox.hang_up();
+    g.close(host);
+}
+
+/// From the system's secure generator: a connection id is all a request
+/// quotes to act for its session.
 pub fn random_u64() -> u64 {
-    RandomState::new().hash_one(Instant::now())
+    let mut b = [0u8; 8];
+    match rustls::crypto::ring::default_provider()
+        .secure_random
+        .fill(&mut b)
+    {
+        Ok(()) => u64::from_le_bytes(b),
+        Err(_) => RandomState::new().hash_one(Instant::now()),
+    }
+}
+
+/// Runs `run` for an accepted connection on a thread of its own, with the
+/// limits of both ports: how many are open, and how long a read or a write
+/// may wait.
+pub(crate) fn on_thread(
+    config: &Arc<Config>,
+    sock: TcpStream,
+    peer: SocketAddr,
+    run: impl FnOnce(TcpStream, &Arc<Config>) + Send + 'static,
+) {
+    struct Open(Arc<Config>);
+    impl Drop for Open {
+        fn drop(&mut self) {
+            self.0.connections.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+    let before = config.connections.fetch_add(1, Ordering::Relaxed);
+    let open = Open(config.clone());
+    if before >= config.max_connections {
+        eprintln!("{peer} refused: {before} connections open");
+        return;
+    }
+    let wait = Some(config.idle_timeout);
+    let started = sock
+        .set_read_timeout(wait)
+        .and_then(|()| sock.set_write_timeout(Some(config.write_timeout)))
+        .and_then(|()| {
+            std::thread::Builder::new().spawn(move || {
+                let open = open;
+                run(sock, &open.0);
+            })
+        });
+    if let Err(e) = started {
+        eprintln!("{peer} refused: {e}");
+    }
+}
+
+/// `text` for the log: escaped, its first 64 characters.
+fn loggable(text: &str) -> String {
+    text.escape_debug().take(64).collect()
 }
 
 /// Accepts connections forever, one thread per connection.
 pub fn serve(listener: TcpListener, config: Arc<Config>) -> io::Result<()> {
+    let c = config.clone();
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(c.idle_timeout.min(Duration::from_secs(10)));
+            c.purge_parked();
+            c.purge_pieces(c.idle_timeout / 5);
+        }
+    });
     for stream in listener.incoming() {
         let stream = match stream {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("accept: {e}");
+                // Out of handles, say: not a busy loop.
+                std::thread::sleep(Duration::from_millis(100));
                 continue;
             }
         };
@@ -302,20 +456,15 @@ pub fn serve(listener: TcpListener, config: Arc<Config>) -> io::Result<()> {
             eprintln!("{peer} refused: address not allowed");
             continue;
         }
-        let config = config.clone();
-        std::thread::spawn(move || {
-            let link = stream
-                .set_read_timeout(Some(config.idle_timeout))
-                .and_then(|()| Link::accept(stream, config.tls.as_ref()));
-            let link = match link {
-                Ok(l) => l,
-                Err(e) => {
-                    eprintln!("{peer}: {e}");
-                    return;
-                }
-            };
-            session(link, peer, config);
-        });
+        on_thread(
+            &config,
+            stream,
+            peer,
+            move |stream, config| match Link::accept(stream, config.tls.as_ref()) {
+                Ok(link) => session(link, peer, config.clone()),
+                Err(e) => eprintln!("{peer}: {e}"),
+            },
+        );
     }
     Ok(())
 }
@@ -331,17 +480,25 @@ pub fn session(link: Link, peer: SocketAddr, config: Arc<Config>) {
             _ => "",
         }
     );
-    let session = perform::Session::new([0; 16]);
+    static TCP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let tcp = TCP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let session = blank(tcp);
     session.outbox.attach(link.clone(), 0);
     let mut c = Connection {
+        tcp,
         peer,
         config,
         stream: link.clone(),
         active: None,
         connected_at: Instant::now(),
         session: shared(session),
+        unknown: 0,
+        lent: None,
     };
-    let end = c.run(&link);
+    // A panic ends this connection only: its session is parked or closed
+    // as when the client goes.
+    let end = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| c.run(&link)))
+        .unwrap_or_else(|_| Err(io::Error::other("internal error")));
     c.end();
     eprintln!(
         "{peer} closed: {}",
@@ -350,7 +507,16 @@ pub fn session(link: Link, peer: SocketAddr, config: Arc<Config>) {
     let _ = link.socket().shutdown(std::net::Shutdown::Both);
 }
 
+/// The session of TCP connection `tcp` before its `Connect`.
+fn blank(tcp: u64) -> perform::Session {
+    let mut s = perform::Session::new([0; 16]);
+    s.tcp = tcp;
+    s
+}
+
 struct Connection {
+    /// Unique per TCP connection; the session it carries has it too.
+    tcp: u64,
     peer: SocketAddr,
     config: Arc<Config>,
     /// Handed to the session's outbox at `Connect` or on a resumption.
@@ -359,6 +525,10 @@ struct Connection {
     active: Option<u32>,
     connected_at: Instant,
     session: Shared,
+    /// Requests that quoted an unknown connection id.
+    unknown: u32,
+    /// The session of another TCP connection last used from this one.
+    lent: Option<Shared>,
 }
 
 type Reply = (u32, Vec<u8>);
@@ -375,40 +545,71 @@ impl Connection {
     /// The TCP connection ended: a connected session is parked for a
     /// resumption, sessions parked too long are closed.
     fn end(&mut self) {
-        let host = &self.config.host;
-        let Ok(mut parked) = self.config.parked.lock() else {
-            return;
-        };
-        let timeout = self.config.idle_timeout;
-        parked.retain(|_, (since, s)| {
-            let keep = since.elapsed() < timeout;
-            if !keep {
-                lock(s).close(host);
+        self.config.purge_parked();
+        // The last connection its client had: the locks go now.
+        if let Some(s) = self.lent.take() {
+            let mut g = lock(&s);
+            if g.elsewhere == Some(self.tcp) {
+                g.elsewhere = None;
+                if g.tcp == 0 {
+                    g.park(&self.config.host);
+                }
             }
-            keep
-        });
-        if let Some(id) = self.active {
-            self.unlist(id);
         }
-        let s = std::mem::replace(&mut self.session, shared(perform::Session::new([0; 16])));
+        let s = std::mem::replace(&mut self.session, shared(blank(self.tcp)));
+        let mut g = lock(&s);
+        // Not a session that another TCP connection has taken over.
+        if g.tcp != self.tcp && g.conn.is_some() {
+            return;
+        }
         match self.active {
-            Some(id) if !lock(&s).kicked => {
-                lock(&s).park(host);
-                parked.insert(id, (Instant::now(), s));
+            Some(id) if g.conn.is_some() && !g.kicked => {
+                g.park(&self.config.host);
+                // Listed as parked before it leaves the live ones
+                // ([`Connection::check_id`] looks there first).
+                if let Ok(mut p) = self.config.parked.lock() {
+                    p.insert(id, (Instant::now(), s.clone()));
+                }
             }
-            _ => lock(&s).close(host),
+            _ => g.close(&self.config.host),
+        }
+        if let (Some(id), Ok(mut l)) = (self.active, self.config.live.lock())
+            && l.get(&id).is_some_and(|x| Arc::ptr_eq(x, &s))
+        {
+            l.remove(&id);
         }
     }
 
     fn write(&self, b: &[u8]) -> io::Result<()> {
         let outbox = lock(&self.session).outbox.clone();
-        outbox.send(b)
+        outbox.send(&self.stream, b)
     }
 
-    /// This connection's session is listed as live under `id`.
-    fn list(&self, id: u32) {
+    /// The session, if this TCP connection still carries it, was heard.
+    fn heard(&self) {
+        let mut s = lock(&self.session);
+        if s.tcp == self.tcp {
+            s.heard = Instant::now();
+            s.elsewhere = None;
+        }
+    }
+
+    /// Ends this connection's session, unless another TCP connection
+    /// carries it now.
+    fn leave(&self) {
+        let mut s = lock(&self.session);
+        if s.tcp == self.tcp {
+            s.close(&self.config.host);
+        }
+    }
+
+    /// `s`, now this connection's session, is listed as live under `id`.
+    fn list(&self, id: u32, s: &Shared) {
         if let Ok(mut l) = self.config.live.lock() {
-            l.insert(id, self.session.clone());
+            l.insert(id, s.clone());
+            if let Ok(mut a) = self.config.addresses.lock() {
+                a.insert(id, self.peer.ip().to_canonical());
+            }
         }
     }
 
@@ -441,12 +642,16 @@ impl Connection {
                 // NET-01 B-5: not GIOP -> close, send nothing.
                 Err(e) => return Err(e),
             };
+            self.heard();
             let minor = msg.header.minor;
             match msg.header.msg_type {
                 MsgType::Request => {
                     last_minor = minor;
                     if let Some(out) = self.request(&msg)? {
                         self.write(&out)?;
+                    }
+                    if self.unknown >= MAX_UNKNOWN {
+                        return Ok("too many unknown connection ids");
                     }
                 }
                 MsgType::LocateRequest => {
@@ -460,7 +665,7 @@ impl Connection {
                     eprintln!(
                         "{} locate id={id} key={} -> {status}",
                         self.peer,
-                        key.escape_ascii()
+                        key[..key.len().min(64)].escape_ascii()
                     );
                     self.write(&giop::encode_locate_reply(minor, id, status))?;
                 }
@@ -489,8 +694,8 @@ impl Connection {
             "{} request id={} op={} key={}{} args={}B",
             self.peer,
             h.request_id,
-            h.operation,
-            h.object_key.escape_ascii(),
+            loggable(&h.operation),
+            h.object_key[..h.object_key.len().min(64)].escape_ascii(),
             if h.response_expected { "" } else { " oneway" },
             body.remaining()
         );
@@ -507,13 +712,15 @@ impl Connection {
             // NET-01 B-11, whatever the operation.
             exception("OBJECT_NOT_EXIST", 0x4F4D_0001)
         } else {
-            let args = body.clone().rest();
+            // The arguments are not printed: they may hold credentials, or
+            // what identifies the client's computer.
+            let n = body.remaining();
             self.dispatch(&h, &mut body).unwrap_or_else(|e| {
-                eprintln!("{} {}: bad arguments: {e}", self.peer, h.operation);
-                // Perform arguments may hold credentials.
-                if h.operation != "Perform" {
-                    eprintln!("  args {args:02x?}");
-                }
+                eprintln!(
+                    "{} {}: bad arguments ({n} octets): {e}",
+                    self.peer,
+                    loggable(&h.operation)
+                );
                 exception("MARSHAL", 0)
             })
         };
@@ -576,7 +783,7 @@ impl Connection {
                     self.peer,
                     a.ident.machine_name,
                     a.ident.product,
-                    cb.map_or("?", |p| p.host.as_str()),
+                    cb.map_or("?".into(), |p| loggable(&p.host)),
                     cb.map_or(0, |p| p.port),
                     cb.map_or(0, |p| p.alternate_addresses().len()),
                     a.unknown
@@ -595,8 +802,9 @@ impl Connection {
                 // The first 16 octets are the connection salt (authentication.md §1).
                 let mut salt = [0; 16];
                 salt.copy_from_slice(&header[..16]);
-                lock(&self.session).close(&self.config.host);
+                self.leave();
                 let mut s = perform::Session::new(salt);
+                s.tcp = self.tcp;
                 s.conn = Some(id);
                 s.peer = self.peer.to_string();
                 s.machine = a.ident.machine_name.clone();
@@ -612,7 +820,7 @@ impl Connection {
                 );
                 s.outbox.attach(self.stream.clone(), id);
                 self.session = shared(s);
-                self.list(id);
+                self.list(id, &self.session);
                 let block = fm::server_block(
                     &header,
                     &self.config.server_name,
@@ -692,8 +900,16 @@ impl Connection {
                         reply.len()
                     );
                 }
+                if session.tcp == self.tcp {
+                    session.heard = Instant::now();
+                }
+                // What does not fit the reply's block follows as `Notify`.
                 let back = std::mem::take(&mut session.back);
-                ok(fm::perform_reply(&reply, &back))
+                let first = notify::blocks(&back).first().map_or(0, |b| b.len());
+                if first < back.len() {
+                    session.outbox.post(&back[first..]);
+                }
+                ok(fm::perform_reply(&reply, &back[..first]))
             }
             _ => Ok(exception("BAD_OPERATION", 0)),
         }
@@ -709,11 +925,12 @@ impl Connection {
         };
         let out = {
             let s = lock(&self.session);
-            s.last.elapsed() >= limit && s.idle_disconnect()
+            s.tcp == self.tcp && s.last.elapsed() >= limit && s.idle_disconnect()
         };
         if out && self.active == Some(id) {
             eprintln!("{} idle for {limit:?}: disconnected", self.peer);
-            let _ = self.write(&giop::encode_close_connection(2));
+            let outbox = lock(&self.session).outbox.clone();
+            outbox.hang_up();
             self.unlist(id);
             self.active = None;
             lock(&self.session).close(&self.config.host);
@@ -725,50 +942,67 @@ impl Connection {
     /// session resumes on this TCP connection (notifications.md §5). A
     /// session live on another TCP connection is used from here as well:
     /// FileMaker Pro opens an extra TCP connection to send a request while
-    /// one is in progress, quoting the same connection id (find.md §8). An id
-    /// this host never issued, or one that ended, is refused (`None`):
-    /// FileMaker Server answers it with `BAD_PARAM` and the client makes a
-    /// fresh `Connect` (interfaces.md §1.3).
+    /// one is in progress, quoting the same connection id (find.md §8). But
+    /// when that other one has been silent for longer than a client's
+    /// keep-alive interval, the client has left it without the host being
+    /// told: the session moves here. An id this host never issued, or one
+    /// that ended, is refused (`None`): FileMaker Server answers it with
+    /// `BAD_PARAM` and the client makes a fresh `Connect` (interfaces.md
+    /// §1.3). So is one quoted from another address than its session's.
     fn check_id(&mut self, id: u32) -> Option<Shared> {
-        if self.active == Some(id) {
+        if self.active == Some(id) && lock(&self.session).tcp == self.tcp {
             return Some(self.session.clone());
         }
-        let parked = self
-            .config
-            .parked
-            .lock()
-            .ok()
-            .and_then(|mut p| p.remove(&id));
-        match parked {
-            Some((since, s)) if since.elapsed() >= self.config.idle_timeout => {
-                lock(&s).close(&self.config.host);
-            }
-            Some((_, s)) => {
-                eprintln!("{} resumes connection id {id:08x}", self.peer);
-                lock(&self.session).close(&self.config.host);
-                lock(&s).outbox.attach(self.stream.clone(), id);
-                self.session = s;
-                if let Some(old) = self.active.replace(id) {
-                    self.unlist(old);
-                }
-                self.list(id);
-                return Some(self.session.clone());
-            }
-            None => {}
+        if !self.config.issued_to(id, self.peer.ip()) {
+            eprintln!(
+                "{} warning: connection id {id:08x} is unknown from this address: refused",
+                self.peer
+            );
+            self.unknown += 1;
+            return None;
         }
-        let live = self
-            .config
-            .live
-            .lock()
-            .ok()
-            .and_then(|l| l.get(&id).cloned());
-        if live.is_none() {
+        self.config.purge_parked();
+        let live = self.config.live.lock().ok()?.get(&id).cloned();
+        let found = live.or_else(|| {
+            let p = self.config.parked.lock().ok()?;
+            p.get(&id).map(|(_, s)| s.clone())
+        });
+        // An ended session has no connection id any more.
+        let g = found.as_ref().map(lock).filter(|g| g.conn == Some(id));
+        let (Some(s), Some(mut g)) = (&found, g) else {
             eprintln!(
                 "{} warning: connection id {id:08x} is unknown: refused",
                 self.peer
             );
+            self.unknown += 1;
+            return None;
+        };
+        // Half the idle time-out: 75 s, for a keep-alive every 60 s.
+        if g.tcp != 0 && g.heard.elapsed() < self.config.idle_timeout / 2 {
+            g.elsewhere = Some(self.tcp);
+            drop(g);
+            self.lent.clone_from(&found);
+            return found;
         }
-        live
+        eprintln!("{} resumes connection id {id:08x}", self.peer);
+        g.tcp = self.tcp;
+        g.heard = Instant::now();
+        g.elsewhere = None;
+        g.outbox.attach(self.stream.clone(), id);
+        self.list(id, s);
+        if let Ok(mut p) = self.config.parked.lock() {
+            p.remove(&id);
+        }
+        drop(g);
+        if !Arc::ptr_eq(s, &self.session) {
+            self.leave();
+            if let Some(old) = self.active {
+                self.unlist(old);
+            }
+        }
+        self.active = Some(id);
+        self.session = s.clone();
+        found
     }
 }
 

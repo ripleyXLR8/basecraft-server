@@ -340,3 +340,20 @@ fn calls_are_metered() {
     assert!(lines.iter().all(|l| l.split('\t').count() == 12));
     assert_eq!(c.meter.take().calls, 0);
 }
+
+/// A connection that keeps quoting connection ids nobody was given is
+/// closed.
+#[test]
+fn unknown_connection_ids_end_the_connection() {
+    let mut c = Client::connect(start(Duration::from_secs(60)));
+    for id in 1..=5 {
+        let e = c.exception_id(
+            fm::OBJECT_KEY,
+            "Tickle",
+            &Client::command(id, *b"tick", &[]),
+        );
+        assert!(e.contains("BAD_PARAM"), "{e}");
+    }
+    let end = giop::read_message(&mut c.s, 1 << 20);
+    assert!(matches!(end, Ok(None)), "{end:?}");
+}

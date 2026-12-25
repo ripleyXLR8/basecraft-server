@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use basecraft_server::backup::{self, Options};
-use basecraft_server::hosting::Host;
+use basecraft_server::hosting::{Action, Host};
 use basecraft_server::schedule::{self, Scheduler};
 use fmp12::scripts::{Calc, FieldRef, Script, Step, StepParams, id};
 
@@ -211,8 +211,8 @@ fn script_schedule_edits_records() {
     let s = Scheduler::new(host.clone(), Some(file.clone()), None);
     s.reload();
     // Run now, though disabled (FileMaker Server's "Run Now").
-    assert!(s.run_named("Add one"));
-    assert!(!s.run_named("Missing"));
+    assert_eq!(s.run_named("Add one"), Some(true));
+    assert_eq!(s.run_named("Missing"), None);
     // What every session reads: the hosted store, and the file on disk.
     let n = host.files[0]
         .store
@@ -301,7 +301,7 @@ fn script_sequence_schedule() {
             .lock()
             .map_or(0, |st| st.all_records(&table).len())
     };
-    assert!(s.run_named("Seq"));
+    assert_eq!(s.run_named("Seq"), Some(true));
     assert_eq!(count(), 4);
     let read = |n: &str| std::fs::read_to_string(scripts.join(n)).unwrap_or_default();
     assert_eq!(read("pre.txt").trim(), "one");
@@ -314,5 +314,108 @@ fn script_sequence_schedule() {
     assert!(!scripts.join("post.txt").exists());
     let _ = std::fs::remove_file(&file);
     let _ = std::fs::remove_dir_all(&scripts);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A run that has nothing to copy, or whose copy is damaged, never removes
+/// an older one.
+#[test]
+fn last_good_backup_stays() {
+    let (dir, host, _) = fixture("bk-good");
+    let root = dir.with_extension("good");
+    let _ = std::fs::remove_dir_all(&root);
+    let opts = Options {
+        keep: 1,
+        verify: true,
+        clone: true,
+    };
+    let good = ok(backup::offline(&dir, &root, "N", opts));
+    assert!(good.failed.is_empty());
+    // No open file: an error, and no folder.
+    let folders = || ok(std::fs::read_dir(&root)).count();
+    let r = backup::hosted(&host, &root, "N", &["Nope".into()], opts);
+    assert!(r.is_err_and(|e| e.contains("no open databases")));
+    assert_eq!(folders(), 1);
+    // A damaged file: its copy fails the check.
+    let whole = ok(std::fs::read(dir.join("Test.fmp12")));
+    ok(std::fs::write(
+        dir.join("Test.fmp12"),
+        &whole[..whole.len() / 2],
+    ));
+    let bad = ok(backup::offline(&dir, &root, "N", opts));
+    assert_eq!(bad.failed, ["Test.fmp12"]);
+    assert!(bad.removed.is_empty() && good.dir.exists() && bad.dir.exists());
+    // Whole again: this run is good and the older ones go. A folder left
+    // by a run cut short goes too; another schedule's stays.
+    let (left, other) = (
+        root.join("N_2026-01-01_0000_InProgress"),
+        root.join("Other_2026-01-01_0000_InProgress"),
+    );
+    // One begun today may be another process's, still being written.
+    let live = root.join(format!("N_{}_InProgress", backup::stamp()));
+    ok(std::fs::create_dir_all(&live));
+    ok(std::fs::create_dir_all(&left));
+    ok(std::fs::create_dir_all(&other));
+    let r = ok(backup::hosted(&host, &root, "N", &[], opts));
+    assert!(r.failed.is_empty(), "{:?}", r.failed);
+    assert_eq!(r.removed.len(), 2);
+    assert!(r.dir.exists() && !left.exists() && other.exists() && live.exists());
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A file closed during a run keeps its last good copy, whatever the number
+/// of runs to keep; once it is backed up again the older runs go.
+#[test]
+fn closed_file_keeps_its_last_backup() {
+    let (dir, _, _) = fixture("bk-closed");
+    ok(std::fs::copy(
+        dir.join("Test.fmp12"),
+        dir.join("Other.fmp12"),
+    ));
+    let host = ok(Host::open_dir(&dir, || 0x1234_5678));
+    let root = dir.with_extension("closed");
+    let _ = std::fs::remove_dir_all(&root);
+    let opts = Options {
+        keep: 1,
+        verify: true,
+        clone: false,
+    };
+    let run = || ok(backup::hosted(&host, &root, "N", &[], opts));
+    let both = run();
+    assert_eq!(both.files.len(), 2);
+    let other = host.by_name("Other").unwrap_or_else(|| panic!("no file"));
+    assert!(other.act(Action::Close).is_some());
+    let second = run();
+    assert_eq!(second.files, ["Test.fmp12"]);
+    assert!(second.removed.is_empty() && both.dir.exists());
+    // The run without the closed file goes as usual.
+    let third = run();
+    assert_eq!(third.removed, [second.dir]);
+    assert!(both.dir.exists());
+    // A damaged copy in a newer run does not stand for the good one.
+    ok(std::fs::write(third.dir.join("Other.fmp12"), b"damaged"));
+    let fourth = run();
+    assert!(fourth.removed.is_empty() && both.dir.exists());
+    assert!(other.act(Action::Open).is_some());
+    let last = run();
+    assert_eq!((last.files.len(), last.removed.len()), (2, 3));
+    assert_eq!(ok(std::fs::read_dir(&root)).count(), 1);
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The run just made stays, even when an older one has a later date in its
+/// name: the hour repeated when daylight saving ends, a clock set back.
+#[test]
+fn rotation_keeps_the_newest_run() {
+    let (dir, host, _) = fixture("bk-dst");
+    let root = dir.with_extension("dst");
+    let _ = std::fs::remove_dir_all(&root);
+    let later = root.join("Progressive_2099-10-25_0255");
+    ok(std::fs::create_dir_all(&later));
+    let r = ok(backup::progressive(&host, &root));
+    assert!(r.dir.exists() && !later.exists());
+    let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -14,6 +14,7 @@ use basecraft_server::admin::Account;
 use basecraft_server::hosting::{FileState, Host};
 use basecraft_server::schedule::Scheduler;
 use basecraft_server::{Config, http, tls};
+use common::basic;
 use serde_json::{Value as Json, json};
 
 fn ok<T, E: std::fmt::Debug>(r: Result<T, E>) -> T {
@@ -319,6 +320,45 @@ fn data_api_switch() {
 
 /// The schedule file stays the only store: each call reads it, each
 /// change is written to it and the scheduler reads it again.
+/// A schedule the server refuses, written by an earlier version, keeps
+/// neither the others from loading nor the API from changing them.
+#[test]
+fn wrong_schedule_leaves_the_others() {
+    let t = start("api03-wrong", Duration::from_secs(60));
+    let file = t.dir.with_extension("schedules.json");
+    ok(std::fs::write(
+        &file,
+        r#"{"schedules": [
+            {"id": 1, "name": "Old", "every_days": 3, "backup": {"keep": 2}},
+            {"id": 2, "name": "Hand", "at": "01:00", "backup": {"keep": 2}}]}"#,
+    ));
+    let names = |l: &[basecraft_server::schedule::Schedule]| -> Vec<String> {
+        l.iter().map(|s| s.name.clone()).collect()
+    };
+    // What the server does at its start.
+    let l = ok(basecraft_server::schedule::load(&file));
+    assert_eq!(names(&l), ["Hand"]);
+    let tok = login(&t);
+    let patch =
+        |id: u32, b: Json| call(t.addr, "PATCH", &format!("/schedules/{id}"), &tok, Some(b));
+    let (st, j) = patch(2, json!({"name": "Renamed"}));
+    assert_eq!(st, 200, "{j}");
+    let s = t
+        .config
+        .scheduler
+        .as_ref()
+        .unwrap_or_else(|| panic!("none"));
+    assert_eq!(names(&ok(s.schedules.lock())), ["Renamed"]);
+    // The wrong one itself: refused until it is right.
+    assert_eq!(patch(1, json!({"enabled": true})).0, 400);
+    let right =
+        json!({"everyndaysType": {"startTimeStamp": "2026-12-01T08:00:00", "dailyDays": 3}});
+    assert_eq!(patch(1, right).0, 200);
+    assert_eq!(names(&ok(s.schedules.lock())), ["Old", "Renamed"]);
+    let _ = std::fs::remove_file(&file);
+    let _ = std::fs::remove_dir_all(&t.dir);
+}
+
 #[test]
 fn schedules_round_trip_through_the_file() {
     let t = start("api03-sched", Duration::from_secs(60));
@@ -399,7 +439,7 @@ fn schedules_round_trip_through_the_file() {
     );
     assert_eq!(st, 200);
     assert_eq!(loaded(&t)[2], ("Nightly".to_string(), false));
-    let (st, _) = call(
+    let (st, j) = call(
         t.addr,
         "PATCH",
         "/schedules/3",
@@ -407,6 +447,15 @@ fn schedules_round_trip_through_the_file() {
         Some(json!({"status": "RUNNING"})),
     );
     assert_eq!(st, 200);
+    // Answered at once; the run goes on by itself.
+    assert_eq!(j["response"]["schedule"]["status"], "RUNNING");
+    for _ in 0..500 {
+        let (_, j) = call(t.addr, "GET", "/schedules/3", &tok, None);
+        if j["response"]["schedule"]["status"] == "IDLE" {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let backups = t.dir.with_extension("backups");
     assert!(
         ok(std::fs::read_dir(&backups)).count() > 0,
@@ -599,6 +648,142 @@ fn schedules_round_trip_through_the_file() {
     let _ = std::fs::remove_file(&file);
 }
 
+/// HOST-02, HOST-03: a backup without an open file fails and leaves the
+/// earlier runs alone; a failed run is told to the caller and kept in the
+/// schedule's `lastError`.
+#[test]
+fn failed_runs_are_told_and_cost_no_backup() {
+    let t = start("host03-failed", Duration::from_secs(60));
+    let tok = login(&t);
+    let body = json!({"backupType": {"maxBackups": 1}});
+    assert_eq!(
+        call(t.addr, "PATCH", "/schedules/1", &tok, Some(body)).0,
+        200
+    );
+    let show = || call(t.addr, "GET", "/schedules/1", &tok, None).1["response"]["schedule"].clone();
+    let s = show();
+    assert_eq!((&s["status"], &s["lastError"]), (&json!("IDLE"), &json!(0)));
+    assert!(s.get("lastRun").is_none(), "{s}");
+    assert!(
+        s["nextRun"]
+            .as_str()
+            .is_some_and(|n| n.ends_with("T01:00:00")),
+        "{s}"
+    );
+    let run = || {
+        call(
+            t.addr,
+            "PATCH",
+            "/schedules/1",
+            &tok,
+            Some(json!({"status": "RUNNING"})),
+        )
+    };
+    let (st, j) = run();
+    assert_eq!(st, 200, "{j}");
+    let s = show();
+    assert_eq!(s["lastError"], 0);
+    assert!(s["lastRun"].as_str().is_some_and(|l| l.len() == 19), "{s}");
+    let backups = t.dir.with_extension("backups");
+    let runs = || {
+        let mut v: Vec<_> = ok(std::fs::read_dir(&backups))
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        v.sort();
+        v
+    };
+    let before = runs();
+    assert_eq!(before.len(), 1);
+    call(
+        t.addr,
+        "PATCH",
+        "/server/status",
+        &tok,
+        Some(json!({"status": "STOPPED"})),
+    );
+    let (st, j) = run();
+    assert_eq!((st, code(&j)), (500, "3"), "{j}");
+    assert_eq!(runs(), before, "the good backup stays, no empty folder");
+    assert!(before[0].join("Test.fmp12").is_file());
+    assert_eq!(show()["lastError"], -1);
+    let _ = std::fs::remove_dir_all(&t.dir);
+    let _ = std::fs::remove_dir_all(&backups);
+}
+
+/// HOST-03: while a schedule started by hand runs, the schedule calls
+/// still answer, and show it running.
+#[test]
+fn schedules_answer_during_a_run() {
+    let t = start("host03-busy", Duration::from_secs(60));
+    let tok = login(&t);
+    // Held: the backup waits, as a long one would.
+    let hold = t.config.host.backup_lock.lock();
+    let (addr, tok2) = (t.addr, tok.clone());
+    let run = std::thread::spawn(move || {
+        let body = json!({"status": "RUNNING"});
+        call(addr, "PATCH", "/schedules/1", &tok2, Some(body)).0
+    });
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        loop {
+            let (_, j) = call(addr, "GET", "/schedules", &tok, None);
+            if j["response"]["schedules"][0]["status"] == "RUNNING" {
+                let _ = tx.send(());
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    });
+    let answered = rx.recv_timeout(Duration::from_secs(20));
+    drop(hold);
+    assert!(answered.is_ok(), "GET /schedules waited for the run");
+    assert_eq!(ok(run.join().map_err(|_| "run")), 200);
+    let _ = std::fs::remove_dir_all(&t.dir);
+    let _ = std::fs::remove_dir_all(t.dir.with_extension("backups"));
+}
+
+/// API-03: a backup folder in FileMaker's path form backs up there; a
+/// relative one, and a repetition that ends before it starts, are refused.
+#[test]
+fn schedule_folders_and_times_are_checked() {
+    let t = start("api03-target", Duration::from_secs(60));
+    let tok = login(&t);
+    let to = t.dir.with_extension("target");
+    let plain = to.display().to_string().replace('\\', "/");
+    let form = if cfg!(windows) {
+        format!("filewin:/{plain}/")
+    } else {
+        format!("filelinux:{plain}/")
+    };
+    let edit = |b: Json| call(t.addr, "PATCH", "/schedules/1", &tok, Some(b));
+    let target = |to: &str| json!({"backupType": {"backupTarget": to}});
+    assert_eq!(edit(target(&form)).0, 200);
+    let (st, j) = edit(json!({"status": "RUNNING"}));
+    assert_eq!(st, 200, "{j}");
+    assert_eq!(ok(std::fs::read_dir(&to)).count(), 1);
+    assert_eq!(edit(target("Backups/here")).0, 400);
+    let (st, j) = call(
+        t.addr,
+        "POST",
+        "/server/backup",
+        &tok,
+        Some(json!({"folder": form})),
+    );
+    assert_eq!(st, 200, "{j}");
+    assert_eq!(ok(std::fs::read_dir(&to)).count(), 2);
+
+    let until = |end: &str| {
+        json!({"everyndaysType": {"startTimeStamp": "2026-12-04T22:00:00",
+            "repeatTask": {"repeatFrequency": 60, "repeatInterval": "MINUTES", "endTime": end}}})
+    };
+    assert_eq!(edit(until("06:00:00")).0, 400);
+    assert_eq!(edit(until("soon")).0, 400);
+    assert_eq!(edit(until("23:00:00")).0, 200);
+    let _ = std::fs::remove_dir_all(&t.dir);
+    let _ = std::fs::remove_dir_all(&to);
+}
+
 /// Settings, a message to a client, download and upload.
 #[test]
 fn settings_messages_download_upload() {
@@ -789,32 +974,15 @@ fn settings_messages_download_upload() {
     let _ = std::fs::remove_file(t.dir.with_extension("schedules.json"));
 }
 
-/// `Basic <base64 of user:password>`.
-fn basic(user: &str, password: &str) -> String {
-    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let b = format!("{user}:{password}").into_bytes();
-    let mut out = String::new();
-    for c in b.chunks(3) {
-        let n = c
-            .iter()
-            .enumerate()
-            .fold(0u32, |n, (i, x)| n | (u32::from(*x) << (16 - 8 * i)));
-        for i in 0..4 {
-            out.push(if i <= c.len() {
-                A[(n >> (18 - 6 * i) & 63) as usize] as char
-            } else {
-                '='
-            });
-        }
-    }
-    format!("Basic {out}")
-}
-
 /// SEC-05: repeated failed logins lock an administrator name out (214),
-/// even with the right password; other names still log in.
+/// even with the right password; other names still log in. ADM-03:
+/// refused logins, which anybody can send, do not fill `Event.log`.
 #[test]
 fn admin_lockout() {
     let t = start("sec05-lockout", Duration::from_secs(60));
+    let logs_dir = t.dir.with_extension("logs");
+    let _ = std::fs::remove_dir_all(&logs_dir);
+    ok(basecraft_server::logs::init(&logs_dir, 1 << 20));
     for _ in 0..5 {
         let (st, j) = call(t.addr, "POST", "/user/auth", WRONG, None);
         assert_eq!((st, code(&j)), (401, "212"));
@@ -825,6 +993,26 @@ fn admin_lockout() {
     let (st, j) = call(t.addr, "POST", "/user/auth", &basic("ops", "x"), None);
     assert_eq!((st, code(&j)), (401, "212"));
     let _ = std::fs::remove_dir_all(&t.dir);
+
+    // A server of its own: refusals are counted per server.
+    let t = start("sec05-flood", Duration::from_secs(60));
+    let refuse = |name: &str| {
+        let r = call(t.addr, "POST", "/user/auth", &basic(name, "x"), None);
+        assert_eq!(r.0, 401);
+    };
+    let lines = |name: &str| {
+        let ev = ok(std::fs::read_to_string(logs_dir.join("Event.log")));
+        ev.lines().filter(|l| l.contains(name)).count()
+    };
+    // Five failures lock the name; the later attempts write nothing.
+    (0..12).for_each(|_| refuse("mallory"));
+    assert_eq!(lines("\"mallory\" from [127.0.0.1]"), 5);
+    assert_eq!(lines("\"mallory\" from [127.0.0.1], locked out"), 1);
+    // Nor does changing the name each time: ten lines a minute in all.
+    (0..12).for_each(|i| refuse(&format!("flood{i}")));
+    assert!(lines("\"flood") <= 5);
+    let _ = std::fs::remove_dir_all(&t.dir);
+    let _ = std::fs::remove_dir_all(&logs_dir);
 }
 
 /// SEC-05: administrator roles: created, listed and changed by the root

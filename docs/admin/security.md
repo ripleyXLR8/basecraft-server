@@ -102,6 +102,7 @@ A FileMaker Pro client counts from its first successful LOGIN until its session 
 | `--lockout-minutes N` | How close together the failures must be, and how long the lock lasts. | 5 |
 
 - Counted per file and account name (names compare ignoring case), across port 5003 (LOGIN and the file list) and the Data API: an account guessed through one door is locked at the other. Only a wrong password (or an unknown name) counts; an inactive account or a missing privilege does not.
+- Listing the databases with credentials (Data API, OData) tries them on every file and counts nothing against the files; credentials no file takes count one failure for the list alone, which then answers empty for that account name until the window has passed.
 - After N failures in a row, each within the window of the one before, the account gets 214 ("Too many login attempts") until the window has passed since its last failure, even with the right password: its password is not checked while it is locked. A successful login clears the count. Other accounts, and the same account in other files, are not affected.
 - The file list: a file whose account is locked is left out; if that leaves none, the reply is 214. The Data API answers 401 with code 214.
 - The log says when an account is locked, never the password.
@@ -132,6 +133,33 @@ The public Claris documentation describes a server preference, `DenyGuestAndAuto
 
 Not checked with FileMaker Pro 26 (the alert FileMaker Pro shows is not known).
 
+### 2.10 What a logged-in account may do
+
+The rights below are those of the account's privilege set. How FileMaker Server answers in these cases is to verify; ours is error 9.
+
+| Door | Check |
+|---|---|
+| Port 5003, record commands (create, next serial number, commit, delete, container data) | the set's create, edit and delete rights on the table, and its rights on the fields changed (see below for fields that enter their own value). Rights limited by a calculation are let through: the calculation is not evaluated here |
+| Port 5003, structure commands, and `QUERY` steps that write | [Full Access] |
+| Scripts, at every door | a script the set has no access to does not run; the Data API and OData do not list it |
+| Data API | a layout the set has no access to is missing (105); one whose records are view only refuses changes, and one whose records have no access refuses record reads and finds too, also as `layout.response` |
+
+Exceptions and open points at port 5003:
+
+- **Fields that enter their own value.** An account without the right to modify such a field may still send a value for it, and the value is not compared with what the field would enter. In a new record: every calculation and summary field, and every field with an auto-enter option. In a record the file already has: calculations and summaries, modification stamps, "last visited" values, lookups and auto-enter calculations only; creation stamps, serial numbers and constants are held to the field's rights.
+- **Scripts with full access privileges.** An account that may run a script set to run with full access privileges is not held to the record rights: the script's commits are taken to arrive as the account's own (to verify), and cannot be told from others.
+- **Fonts.** The one `QUERY` insertion seen in the protocol captures adds a font record to `[25]` (schema.md §1). It needs [Full Access] like the others. Whether FileMaker Pro sends it for a data entry account, when text is styled with a font new to the file, is (to verify); that account would get error 9.
+
+### 2.11 Limits before a login
+
+- At most 4,000 TCP connections are open at once, on both ports together; the next is closed at once and logged. No option sets it yet. A read that waits longer than the idle time-out (150 s), or a write longer than 30 s, ends its connection.
+- A connection id is served only to the address its session was opened from; from another it is unknown, and FileMaker Pro makes a new `Connect`. The HTTPS port applies the same rule to the connection id in the session key of `/fmws`. After 5 requests with an unknown id the TCP connection is closed.
+- HTTPS port: a request head holds at most 64 KB and takes at most 60 s; a request whose length can be read in two ways gets 400. A body over 64 KB is read only for a request that is logged in; otherwise the refusal comes at once.
+- The Data API, OData and container URLs answer clear HTTP to the same machine only (403 otherwise), as the Admin API does.
+- FileMaker Pro's container uploads (`/fmws`) need a session logged in to a file; it lists that session's files only (all with `--list-all-files`), and a session can insert only what it uploaded itself.
+- The log holds no query string of a request, and only the lengths of script parameters and results.
+- The settings, schedule, administrator, key and certificate files are written with mode 600 on Unix, from their creation.
+
 ## 3. Server certificate (SEC-02)
 
 | Option | Effect |
@@ -161,5 +189,5 @@ basecraft-server certificate import --certs DIR --cert issued.pem [--chain inter
 
 - FileMaker Server's own message to a client disconnected for idleness (§2.6).
 - Admin Console address restrictions (no Admin Console yet).
-- The other doors (`fmodata`, `fmxml`, `fmwebdirect`): not served.
+- The other doors (`fmxml`, `fmwebdirect`): not served.
 - Giving an encryption password from the server console: `open` there works only for a file whose password is in the key file (the Admin API takes one).

@@ -2,7 +2,7 @@
 //! (docs/protocol/architecture.md §3), read and written with BaseCraft's
 //! `fmp12` crate.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use fmp12::Chunk;
@@ -61,6 +61,10 @@ pub struct Store {
     pub(crate) file: std::sync::Arc<fmp12::File>,
     pub entries: Vec<Entry>,
     pub security: Security,
+    /// The keys of the base tables, as `[3].[16].[5]` spells them.
+    pub table_keys: BTreeSet<Vec<u8>>,
+    /// The scripts set to run with full access privileges.
+    pub elevated: Vec<u32>,
     /// `[2]` key 254, which the LOGIN key mixes in (authentication.md §3.2).
     pub file_value: u32,
     /// False when a rewrite could lose data (leaves the index does not reach).
@@ -200,6 +204,8 @@ impl Store {
             file: std::sync::Arc::new(file),
             entries: Vec::new(),
             security: Security::default(),
+            table_keys: BTreeSet::new(),
+            elevated: Vec::new(),
             file_value: 0,
             writable: false,
             allocated: BTreeMap::new(),
@@ -223,6 +229,8 @@ impl Store {
             file: std::sync::Arc::new(blank),
             entries: Vec::new(),
             security: Security::default(),
+            table_keys: BTreeSet::new(),
+            elevated: Vec::new(),
             file_value: 0,
             writable: false,
             allocated: BTreeMap::new(),
@@ -238,11 +246,40 @@ impl Store {
         self.file.is_encrypted()
     }
 
+    /// Reads the entries again from the file last saved, after a panic that
+    /// may have left them half changed.
+    pub(crate) fn recover(&mut self) -> Result<()> {
+        self.behind.all = true;
+        // A locked encrypted file's stand-in has none.
+        if self.writable { self.reload() } else { Ok(()) }
+    }
+
     fn reload(&mut self) -> Result<()> {
         self.entries = write::entries(&self.file).map_err(|e| e.to_string())?;
         self.writable = self.file.unreached_leaves() == 0;
         self.indexes.clear();
         self.security = Security::load(&self.file).map_err(|e| e.to_string())?;
+        self.table_keys.clear();
+        self.elevated.clear();
+        for e in &self.entries {
+            let path: Vec<&[u8]> = e.path.iter().map(Vec::as_slice).collect();
+            match path[..] {
+                [[3], [16], [5], t] => {
+                    self.table_keys.insert(t.to_vec());
+                }
+                // Key F1: the script's flags.
+                [[17], [5], id] => {
+                    if let Ok([Chunk::Kv { key: 0xF1, data }]) =
+                        fmp12::chunk::parse(&e.item).as_deref()
+                        && let Ok(f) = <[u8; 8]>::try_from(*data)
+                        && u64::from_be_bytes(f) & fmstore::scripts::F1_FULL_ACCESS != 0
+                    {
+                        self.elevated.extend(key_int(id));
+                    }
+                }
+                _ => {}
+            }
+        }
         self.file_value = self
             .value(&[vec![2]], 254)
             .and_then(|v| v.try_into().ok())
@@ -457,6 +494,13 @@ impl Store {
             .unwrap_or(0)
     }
 
+    /// The modification count of the node `path`, `None` when it does not
+    /// exist.
+    pub fn mod_count(&self, path: &[Vec<u8>]) -> Option<u64> {
+        let found = self.entries.iter().any(|e| e.path.starts_with(path));
+        found.then(|| self.len_int(path, 252))
+    }
+
     /// The next value of the serial-number field `field` of `table`, which
     /// is moved on and saved.
     pub fn next_serial(&mut self, table: &[u8], field: u32) -> Result<String> {
@@ -524,6 +568,9 @@ impl Store {
 
     /// Applies an `UPLOAD_TO_HOST` at `key` and saves.
     pub fn upload(&mut self, key: &Key, op: Upload) -> Result<()> {
+        if key.is_empty() {
+            return Err("an empty key names the whole file".into());
+        }
         let mut entries = self.entries.clone();
         let value_key = key
             .split_last()
@@ -550,6 +597,9 @@ impl Store {
     /// Copies `content` (absolute paths) in: each child node of `dest` it
     /// holds replaces the child of that name (the `QUERY` insert step).
     pub fn insert(&mut self, dest: &Key, content: Vec<Entry>) -> Result<()> {
+        if dest.is_empty() {
+            return Err("an empty key names the whole file".into());
+        }
         let children: BTreeSet<Key> = content
             .iter()
             .filter_map(|e| e.path.get(..=dest.len()).map(<[_]>::to_vec))
@@ -570,75 +620,69 @@ impl Store {
     /// (a long key for long ids). A bare id (a data item) has no count: an
     /// item is then not compared, a node `[P]` the file lacks reads as 0.
     pub fn stale(&self, cached: &[Entry]) -> Vec<u8> {
+        // One pass over the file for all the listed items: their counts, and
+        // the nodes that exist.
+        let mut counts: HashMap<&[Vec<u8>], u64> = HashMap::new();
+        let mut nodes: HashSet<&[Vec<u8>]> = HashSet::new();
+        for e in &self.entries {
+            for n in (0..=e.path.len()).rev() {
+                if !nodes.insert(&e.path[..n]) {
+                    break;
+                }
+            }
+            if let [1..=7, 252, ..] = e.item[..]
+                && let Some(Chunk::Kv { key: 252, data }) = fmp12::chunk::parse(&e.item)
+                    .ok()
+                    .and_then(|c| c.first().copied())
+            {
+                let n = fmp12::save::read_len_int(data).unwrap_or(0);
+                counts.entry(&e.path).or_insert(n);
+            }
+        }
         let mut out = vec![mark(&[])];
+        let mut marked: HashSet<Key> = HashSet::new();
         for e in cached {
-            let Ok(items) = fmp12::chunk::parse(&e.item) else {
+            // Read as key and value: a 3-octet record key (past 16 511) with a
+            // short value is no `Chunk::Kv`.
+            let Some((key, count)) = key_value(&e.item) else {
                 continue;
             };
             let item = e.path.last().is_some_and(|l| *l == [5]);
-            let (key, count) = match items.first() {
-                Some(Chunk::Kv { key, data }) if item || *key == 1 => (
-                    Item::Kv {
-                        key: *key,
-                        data: vec![],
-                    },
-                    fmp12::save::read_len_int(data),
-                ),
-                Some(Chunk::KvLong { key, data }) if item => (
-                    Item::KvLong {
-                        key: key.to_vec(),
-                        data: vec![],
-                    },
-                    fmp12::save::read_len_int(data),
-                ),
-                Some(Chunk::Data([1])) if !item => (
-                    Item::Kv {
-                        key: 1,
-                        data: vec![],
-                    },
-                    None,
-                ),
-                _ => continue,
-            };
-            let elem = match &key {
-                Item::KvLong { key, .. } => key.clone(),
-                Item::Kv { key, .. } => fmp12::save::path_elem(*key),
-                _ => continue,
+            let count = (!count.is_empty()).then(|| fmp12::save::read_len_int(&count));
+            if if item { count.is_none() } else { key != [1] } {
+                continue;
+            }
+            let count = count.flatten();
+            let elem = match key.len() {
+                1 | 2 => fmp12::path_int(&key).map_or(key.clone(), path_elem),
+                _ => key.clone(),
             };
             let full = [&e.path[..], &[elem]].concat();
-            let server = self.len_int(&full, 252);
+            let server = counts.get(&full[..]).copied().unwrap_or(0);
             let changed = match count {
                 Some(n) => n != server,
-                None => !item && !self.entries.iter().any(|x| x.path.starts_with(&e.path)),
+                None => !item && !nodes.contains(&e.path[..]),
             };
             if !changed {
                 continue;
             }
             for n in 1..=e.path.len() {
-                let m = mark(&e.path[..n]);
-                if !out.contains(&m) {
-                    out.push(m);
+                if marked.insert(e.path[..n].to_vec()) {
+                    out.push(mark(&e.path[..n]));
                 }
             }
             // A changed record of a table's record node `[T].[5]` that the
             // host has comes back as 1, not as the host's count, as
             // FileMaker Server answers (client-cache.md §3.2).
             let record = e.path.len() == 2 && fmp12::path_int(&e.path[0]).is_some_and(|t| t >= 128);
-            let data = fmp12::save::len_int(
-                if record && item && self.entries.iter().any(|x| x.path.starts_with(&full)) {
-                    1
-                } else {
-                    server
-                },
-            );
-            let it = match key {
-                Item::KvLong { key, .. } => Item::KvLong { key, data },
-                Item::Kv { key, .. } => Item::Kv { key, data },
-                _ => continue,
-            };
+            let data = fmp12::save::len_int(if record && item && nodes.contains(&full[..]) {
+                1
+            } else {
+                server
+            });
             out.push(Entry {
                 path: e.path.clone(),
-                item: write::encode(&it),
+                item: fmp12::save::kv_raw(&key, &data),
             });
         }
         write::sort(&mut out);
@@ -774,6 +818,36 @@ impl Store {
                 .filter_map(|c| Some((key_int(&c.table)?, c.record))),
         );
         Ok(())
+    }
+
+    /// Whether the file has the record `rec` (`[T].[5].[R]`), and the
+    /// fields whose stored value `uploads` would change in it. `defs`: the
+    /// table's fields.
+    pub fn changed_fields(
+        &self,
+        uploads: &[Entry],
+        rec: &[Vec<u8>],
+        defs: &BTreeMap<u32, fmp12::schema::Field>,
+    ) -> (bool, BTreeSet<u32>) {
+        let old: BTreeMap<_, _> = fmstore::tree::scan_under(self.file.bytes(), rec)
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        let new: BTreeMap<_, _> = uploads
+            .iter()
+            .filter(|e| e.path.starts_with(rec))
+            .filter_map(entry_item)
+            .collect();
+        let fields = old
+            .iter()
+            .filter(|(k, v)| new.get(k) != Some(v))
+            .chain(new.iter().filter(|(k, _)| !old.contains_key(k)))
+            .filter_map(|(k, _)| fmstore::record::parse_field_key(k.full.get(rec.len())?))
+            .map(|(f, _)| u32::from(f))
+            // Not a field: the record's own values, its count among them.
+            .filter(|f| defs.contains_key(f))
+            .collect();
+        (!old.is_empty(), fields)
     }
 
     /// The commit's file, written in place: the changed leaf items only
@@ -924,6 +998,14 @@ impl Store {
     pub(crate) fn rewrite(&mut self, mut entries: Vec<Entry>, tables: &[u32]) -> Result<()> {
         if !self.writable {
             return Err("file not writable: a rewrite would lose unreached data".into());
+        }
+        // The last check before the file is replaced: `[2]` describes the
+        // file itself.
+        if !entries
+            .iter()
+            .any(|e| e.path == [vec![2]] && e.item != [0x80])
+        {
+            return Err("the change removes the file's own node [2]".into());
         }
         write::sort(&mut entries);
         let header = &self.file.bytes()[..fmp12::SECTOR];
@@ -1096,6 +1178,15 @@ fn kv(path: &[Vec<u8>], key: u32, data: Vec<u8>) -> Entry {
     }
 }
 
+/// The key and value of an item, as spelled.
+fn key_value(item: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    use fmstore::stream::Event;
+    match fmstore::stream::decode(item).ok()?.pop()?.event {
+        Event::Value { key, value, .. } => Some((key, value)),
+        _ => None,
+    }
+}
+
 /// The leaf item an entry holds: a marker, or one value.
 fn entry_item(e: &Entry) -> Option<(fmstore::tree::ItemKey, Vec<u8>)> {
     use fmstore::stream::Event;
@@ -1198,8 +1289,63 @@ pub fn push_code(c: &[u8], out: &mut Vec<u8>) {
     out.extend_from_slice(c);
 }
 
+/// What a copied path component takes besides its octets.
+const COMPONENT: usize = 48;
+/// What a decoded instruction takes besides its path and its value.
+const INSTRUCTION: usize = 64;
+/// The memory one client stream may take once decoded.
+const DECODED: usize = 96 << 20;
+
+/// Refuses a client's stream, to be read under `base`, that would take far
+/// more memory than its own size: the path, `base` included, is copied for
+/// each instruction, so long keys and pushes that are never popped are paid
+/// many times over. Damaged streams pass: decoding refuses them.
+pub fn check_stream(base: &[Vec<u8>], b: &[u8]) -> Result<()> {
+    let root: usize = base.iter().map(|c| c.len() + COMPONENT).sum();
+    // The path: whether each component was pushed with a flag, as a value
+    // with a flag pops through those, and the memory a copy down to it takes.
+    let mut path: Vec<(bool, usize)> = Vec::new();
+    let (mut at, mut cost) = (0, 0);
+    let byte = |i: usize| b.get(i).copied().map_or(0, usize::from);
+    while let Some(&op) = b.get(at) {
+        let size = path.last().map_or(root, |p| p.1);
+        cost += INSTRUCTION + size;
+        if cost > DECODED {
+            return Err(format!("a stream of {} octets nests too deep", b.len()));
+        }
+        at += 1;
+        let flags = op & 0xC0 != 0;
+        match op {
+            0x40 => {
+                path.pop();
+            }
+            0x80 => {}
+            _ => {
+                let key = match op >> 3 & 3 {
+                    3 => 1 + byte(at),
+                    n => usize::from(n) + 1,
+                };
+                at += key;
+                if op & 0x20 != 0 {
+                    path.push((flags, size + key + COMPONENT));
+                } else {
+                    at += match op & 7 {
+                        n @ 0..=2 => usize::from(n),
+                        n @ 3..=5 => 2 * usize::from(n) - 2,
+                        6 => 1 + byte(at),
+                        _ => 2 + (byte(at) << 8 | byte(at + 1)),
+                    };
+                    while flags && path.pop().is_some_and(|p| p.0) {}
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// A stream sent by the client, as entries under `base`.
 pub fn parse_stream(base: &[Vec<u8>], b: &[u8]) -> Result<Vec<Entry>> {
+    check_stream(base, b)?;
     // Drop the closing pops that go above the stream's own root.
     let mut depth: i32 = 0;
     let mut end = b.len();
@@ -1271,6 +1417,25 @@ mod tests {
         let s = stream(es.iter(), rec.len());
         assert_eq!(s, up[2..up.len() - 1]);
         assert_eq!(s.last(), Some(&0x40));
+    }
+
+    /// 100 000 pushes in 200 KB: refused at once, not decoded into
+    /// gigabytes of paths.
+    #[test]
+    fn deeply_nested_streams_are_refused() {
+        assert!(parse_stream(&[], &[0x20, 1].repeat(100_000)).is_err());
+        // Values stored deep down cost the same.
+        let deep = [[0x20, 1].repeat(200), [0x01, 1, 1].repeat(50_000)].concat();
+        assert!(parse_stream(&[], &deep).is_err());
+        // Long keys count by their octets.
+        let key = [&[0x38, 255][..], &[7; 255]].concat();
+        let long = [key.repeat(100), [0x01, 1, 1].repeat(5_000)].concat();
+        assert!(parse_stream(&[], &long).is_err());
+        // Many short branches are not deep, whichever way they are popped.
+        for one in [&[0x20, 1, 0x80, 0x40][..], &[0x20, 1, 0x41, 1, 1]] {
+            let b = [&[0x20, 5][..], &one.repeat(100_000)].concat();
+            assert!(check_stream(&[], &b).is_ok());
+        }
     }
 
     #[test]

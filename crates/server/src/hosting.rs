@@ -2,7 +2,7 @@
 
 use std::io;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::store::Store;
 
@@ -94,10 +94,14 @@ pub struct Hosted {
     /// The `OPEN_FILE` reply's u64 (commands.md, `0x4E`).
     pub ident: u64,
     pub state: Mutex<FileState>,
+    /// Times it was closed: a script run that sees another count than at
+    /// its start saves nothing, the file opened again or not.
+    pub(crate) closings: Arc<std::sync::atomic::AtomicU64>,
     /// One writer per file: every read and write goes through this lock.
     pub store: Mutex<Store>,
     /// The file loaded for server scripts and the Data API, kept in step
     /// with the store (`scripts::transact`); `None` until first used.
+    /// Lock order: this one before the store, never while holding it.
     pub db: Mutex<Option<engine::Database>>,
     /// Removed from hosting by an administrator (API-03): moved out of the
     /// database folder, never opened again.
@@ -148,14 +152,7 @@ pub mod keys {
             m.insert(name.to_string(), Value::from(p));
         }
         let text = serde_json::to_string_pretty(&m).map_err(std::io::Error::other)? + "\n";
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, text)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
-        }
-        std::fs::rename(&tmp, path)
+        crate::certs::write_private(path, &text)
     }
 }
 
@@ -512,8 +509,14 @@ impl Host {
     /// watches `file`.
     pub fn notify(&self, file: u32, owner: u64, msg: impl Fn(&crate::notify::Sub) -> Vec<u8>) {
         let Ok(subs) = self.subs.lock() else { return };
-        for s in subs.iter().filter(|s| s.file == file && s.owner != owner) {
-            s.outbox.post(&msg(s));
+        let posts: Vec<_> = subs
+            .iter()
+            .filter(|s| s.file == file && s.owner != owner)
+            .map(|s| (s.outbox.clone(), msg(s)))
+            .collect();
+        drop(subs);
+        for (outbox, m) in posts {
+            outbox.post(&m);
         }
     }
 
@@ -602,6 +605,7 @@ impl Hosted {
             open_value: seed() as u32,
             ident: identity(name, store.file_value),
             state: Mutex::new(state),
+            closings: Default::default(),
             store: Mutex::new(store),
             db: Mutex::new(None),
             removed: Default::default(),
@@ -610,12 +614,41 @@ impl Hosted {
     }
 
     /// The store, locked; the time waited is counted to the call running
-    /// on this thread (`Stats.log`'s wait time).
+    /// on this thread (`Stats.log`'s wait time). After a panic of the thread
+    /// that held it, its entries are read again from the file last saved.
     pub fn lock_store(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, Store>> {
         let t = std::time::Instant::now();
-        let g = self.store.lock();
+        let g = self.store.lock().or_else(|e| {
+            let mut st = e.into_inner();
+            eprintln!("database {:?}: read again after a panic", self.name);
+            if let Err(e) = st.recover() {
+                eprintln!("database {:?}: not read again: {e}", self.name);
+                return Err(std::sync::PoisonError::new(st));
+            }
+            self.store.clear_poison();
+            Ok(st)
+        });
         crate::logs::waited(t.elapsed());
         g
+    }
+
+    /// The store, locked for a change: `None` unless the file is open. The
+    /// state is read under the lock, so nothing is written any more once
+    /// [`Hosted::act`] has paused or closed the file.
+    pub fn lock_for_write(&self) -> Option<std::sync::MutexGuard<'_, Store>> {
+        let st = self.lock_store().ok()?;
+        (self.state() == FileState::Open).then_some(st)
+    }
+
+    /// The shared database, locked; loaded again after a panic of the
+    /// thread that held it.
+    pub fn lock_db(&self) -> std::sync::MutexGuard<'_, Option<engine::Database>> {
+        self.db.lock().unwrap_or_else(|e| {
+            self.db.clear_poison();
+            let mut db = e.into_inner();
+            *db = None;
+            db
+        })
     }
 
     pub fn state(&self) -> FileState {
@@ -637,32 +670,36 @@ impl Hosted {
         let Some(ear) = &self.ear else {
             return Ok(());
         };
+        let mut db = self.lock_db();
         let mut st = self.lock_store().map_err(|_| "store lock poisoned")?;
         let new = Store::open_with(&st.path, Some(password))?;
         if !new.is_encrypted() {
             return Err("the file is no longer encrypted".into());
         }
-        *st = new;
-        if let Ok(mut db) = self.db.lock() {
-            *db = None;
+        // Opened by another administrator while this one waited: the store
+        // in use, with its locks, stays.
+        if self.state() != FileState::Closed && !self.needs_key() {
+            return Ok(());
         }
+        *st = new;
+        *db = None;
         ear.loaded.store(true, Ordering::Relaxed);
         Ok(())
     }
 
     /// Drops the decrypted file of a closed encrypted file (SEC-04): it
-    /// needs its password again to open.
+    /// needs its password again to open. Waits for the script running on
+    /// it, which ends before its next step.
     pub fn forget_key(&self) {
         use std::sync::atomic::Ordering;
         let Some(ear) = &self.ear else { return };
+        let mut db = self.lock_db();
         let Ok(mut st) = self.lock_store() else {
             return;
         };
         if let Ok(locked) = Store::locked(&st.path) {
             *st = locked;
-            if let Ok(mut db) = self.db.lock() {
-                *db = None;
-            }
+            *db = None;
             ear.loaded.store(false, Ordering::Relaxed);
         }
     }
@@ -678,9 +715,15 @@ impl Hosted {
         // replaced while closed. A file that no longer opens stays closed.
         // An encrypted file was read again by [`Hosted::unlock`].
         // (The store is locked before the state elsewhere: not inside it.)
+        let mut opening = None;
         if action == Action::Open && self.ear.is_none() {
             self.state().apply(action)?;
+            // A server script still running has ended before the file it
+            // read is replaced.
+            let mut db = self.lock_db();
             let mut st = self.lock_store().ok()?;
+            // Another administrator may have opened it meanwhile.
+            self.state().apply(action)?;
             match Store::open(&st.path) {
                 Ok(fresh) => *st = fresh,
                 Err(e) => {
@@ -688,10 +731,9 @@ impl Hosted {
                     return None;
                 }
             }
-            drop(st);
-            if let Ok(mut db) = self.db.lock() {
-                *db = None;
-            }
+            *db = None;
+            // Kept until the state says open.
+            opening = Some((db, st));
         }
         let mut s = self.state.lock().ok()?;
         let (new, events) = s.apply(action)?;
@@ -703,6 +745,16 @@ impl Hosted {
             );
         }
         *s = new;
+        if action == Action::Close {
+            self.closings
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        drop(s);
+        drop(opening);
+        // A write under way ends before the action does; none starts after.
+        if matches!(action, Action::Pause | Action::Close) {
+            drop(self.lock_store());
+        }
         Some(new)
     }
 }
@@ -729,6 +781,33 @@ mod tests {
         assert_eq!(identity("BCTest.fmp12", 7), identity("BCTest.fmp12", 7));
         assert_ne!(identity("BCTest.fmp12", 7), identity("BCTest.fmp12", 8));
         assert_ne!(identity("BCTest.fmp12", 7), identity("Other.fmp12", 7));
+    }
+
+    /// An Open that waited while another one opened the file leaves the
+    /// store in use, with its locks, alone.
+    #[test]
+    fn second_open_keeps_the_locks() {
+        let dir = std::env::temp_dir().join(format!("bcs-reopen-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
+        let b = fmp12::schema_edit::new_file("Test").unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(dir.join("Test.fmp12"), b).unwrap_or_else(|e| panic!("{e}"));
+        let host = Host::open_dir(&dir, || 1).unwrap_or_else(|e| panic!("{e}"));
+        let f = &host.files[0];
+        assert!(f.act(Action::Close).is_some());
+        std::thread::scope(|s| {
+            let script = f.lock_db();
+            let second = s.spawn(|| f.act(Action::Open));
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            *f.state.lock().unwrap_or_else(|e| panic!("{e}")) = FileState::Open;
+            if let Ok(mut st) = f.lock_store() {
+                st.locks.insert(vec![vec![8]], (7, 9));
+            }
+            drop(script);
+            assert!(matches!(second.join(), Ok(None)));
+        });
+        let kept = f.lock_store().map(|st| st.locks.len());
+        assert_eq!(kept.unwrap_or_default(), 1);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

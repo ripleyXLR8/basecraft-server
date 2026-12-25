@@ -74,7 +74,7 @@ fn backup_cmd(args: impl Iterator<Item = String>) -> ExitCode {
                 eprintln!(
                     "{f}{}",
                     if bad {
-                        ": consistency check FAILED"
+                        ": consistency check or clone FAILED"
                     } else {
                         ""
                     }
