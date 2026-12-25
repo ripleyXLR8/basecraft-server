@@ -140,10 +140,8 @@ impl Settings {
     /// Writes the settings to `path` (through a temporary file).
     pub fn save(&self, path: &Path) -> Result<(), String> {
         let text = serde_json::to_string_pretty(&self.0).map_err(|e| e.to_string())? + "\n";
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, text)
-            .and_then(|()| std::fs::rename(&tmp, path))
-            .map_err(|e| format!("{}: {e}", path.display()))
+        // It may hold the SMTP password.
+        crate::certs::write_private(path, &text).map_err(|e| format!("{}: {e}", path.display()))
     }
 
     /// Sets one value after checking it.

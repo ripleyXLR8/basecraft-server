@@ -187,15 +187,21 @@ fn secret(path: &Path, create: bool) -> Result<Option<String>, String> {
     }
 }
 
-/// Writes `text` to `path`, readable by its owner only on Unix.
-fn write_private(path: &Path, text: &str) -> io::Result<()> {
+/// Writes `text` to `path` through a temporary file, so that it is never
+/// half written; readable by its owner only on Unix, from the start.
+pub(crate) fn write_private(path: &Path, text: &str) -> io::Result<()> {
+    use std::io::Write;
     let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, text)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+    // One left by an interrupted write would keep its own permissions.
+    match std::fs::remove_file(&tmp) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
     }
+    let mut open = std::fs::OpenOptions::new();
+    open.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+    open.open(&tmp)?.write_all(text.as_bytes())?;
     std::fs::rename(&tmp, path)
 }
 
@@ -630,6 +636,21 @@ pub fn info(der: &[u8]) -> Option<Info> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The files that hold passwords are their owner's alone, whatever
+    /// was there before.
+    #[cfg(unix)]
+    #[test]
+    fn private_files_have_mode_600() {
+        use std::os::unix::fs::PermissionsExt;
+        let p = std::env::temp_dir().join(format!("bcsrv-private-{}.json", std::process::id()));
+        assert!(std::fs::write(&p, "old").is_ok());
+        assert!(std::fs::write(p.with_extension("tmp"), "left").is_ok());
+        assert!(write_private(&p, "new").is_ok());
+        let mode = std::fs::metadata(&p).map(|m| m.permissions().mode() & 0o777);
+        assert_eq!(mode.ok(), Some(0o600));
+        let _ = std::fs::remove_file(&p);
+    }
 
     fn ok<T, E: fmt::Display>(r: Result<T, E>) -> T {
         r.unwrap_or_else(|e| panic!("{e}"))

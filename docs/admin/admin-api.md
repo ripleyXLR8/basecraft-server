@@ -78,7 +78,7 @@ What a role may do:
 | Schedule changes | `sched_pri`; or `sched_backup_pri` for backup schedules, `sched_script_pri` for script schedules (verify, message and system-script schedules need `sched_pri`) |
 | Server status, settings, roles, root administrator, certificates | the root administrator only |
 
-A role whose `homeFolder` is not empty sees only the databases whose folder (as `GET /databases` shows it, `filewin:/…` or `filelinux:…`) starts with it; the others are neither listed nor reachable by id. A refused call gets 403 with code `9`.
+A role whose `homeFolder` is not empty sees only the databases whose folder (as `GET /databases` shows it, `filewin:/…` or `filelinux:…`) is it or a folder in it; the others are neither listed nor reachable by id. A refused call gets 403 with code `9`.
 
 - **Lock-out.** After 5 failed logins in a row with the same name (each within 5 minutes of the one before; `--lockout` and `--lockout-minutes` change both, as for FileMaker Pro clients, [security.md](security.md) §2.7), that name gets 401 with code `214` ("Too many login attempts"), right password or not, until 5 minutes after its last failure. Other names are not affected.
 

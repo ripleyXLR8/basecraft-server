@@ -148,14 +148,7 @@ pub mod keys {
             m.insert(name.to_string(), Value::from(p));
         }
         let text = serde_json::to_string_pretty(&m).map_err(std::io::Error::other)? + "\n";
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, text)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
-        }
-        std::fs::rename(&tmp, path)
+        crate::certs::write_private(path, &text)
     }
 }
 

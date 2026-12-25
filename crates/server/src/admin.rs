@@ -189,6 +189,14 @@ impl Role {
         j
     }
 
+    /// `dir` is the role's home folder or a folder in it.
+    fn holds(&self, dir: &Path) -> bool {
+        let home = self.home.trim_end_matches('/');
+        folder(dir)
+            .strip_prefix(home)
+            .is_some_and(|rest| home.is_empty() || rest.starts_with('/'))
+    }
+
     pub fn has(&self, p: Privilege) -> bool {
         self.privileges.contains(&p)
     }
@@ -205,10 +213,7 @@ impl Admins {
 /// written.
 fn write_atomic(path: &Path, j: &Json) -> Result<String, String> {
     let text = serde_json::to_string_pretty(j).map_err(|e| e.to_string())? + "\n";
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, &text)
-        .and_then(|()| std::fs::rename(&tmp, path))
-        .map_err(|e| format!("{}: {e}", path.display()))?;
+    crate::certs::write_private(path, &text).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(text)
 }
 
@@ -507,7 +512,7 @@ pub fn handle(cfg: &Config, req: &Req, local: bool) -> Reply {
         ("GET", ["databases"]) => databases(cfg, role),
         ("PATCH", ["databases"]) => {
             let mut out = Vec::new();
-            for f in cfg.host.files.iter().filter(|f| visible(cfg, role, f)) {
+            for f in cfg.host.files.iter().filter(|f| visible(role, f)) {
                 match act(cfg, f, &body) {
                     Ok(()) | Err((409, _)) => out.push(short_db(f)),
                     // An encrypted file without its password stays closed.
@@ -732,7 +737,7 @@ fn logout(cfg: &Config, token: &str) -> Reply {
 }
 
 /// The request's bearer token is live: its idle time starts again.
-fn session(cfg: &Config, req: &Req) -> Result<Who, Reply> {
+pub(crate) fn session(cfg: &Config, req: &Req) -> Result<Who, Reply> {
     let token = req
         .header("Authorization")
         .and_then(|v| v.trim().strip_prefix("Bearer "))
@@ -810,13 +815,12 @@ pub fn stop_server(cfg: &Config) {
 
 fn file<'a>(cfg: &'a Config, role: Option<&Role>, id: &str) -> Option<&'a Hosted> {
     let f = cfg.host.by_id(id.parse().ok()?)?;
-    visible(cfg, role, f).then_some(f)
+    visible(role, f).then_some(f)
 }
 
 /// Not removed, and inside the role's home folder (SEC-05).
-fn visible(cfg: &Config, role: Option<&Role>, f: &Hosted) -> bool {
-    !removed(f)
-        && role.is_none_or(|r| r.home.is_empty() || folder(&cfg.host.dir).starts_with(&r.home))
+fn visible(role: Option<&Role>, f: &Hosted) -> bool {
+    !removed(f) && role.is_none_or(|r| r.holds(&f.dir))
 }
 
 /// What a role may call (SEC-05): reads, except the role list; database
@@ -831,9 +835,7 @@ fn allowed(cfg: &Config, r: &Role, method: &str, rest: &[&str]) -> bool {
         (_, ["server", "certificate", ..]) => false,
         // Uploads land in the database folder: only a role whose home
         // folder holds it.
-        ("POST", ["databases", "upload"]) => {
-            r.has(Database) && (r.home.is_empty() || folder(&cfg.host.dir).starts_with(&r.home))
-        }
+        ("POST", ["databases", "upload"]) => r.has(Database) && r.holds(&cfg.host.dir),
         // A download hands over the whole file.
         ("GET", ["databases", _]) => r.has(Database),
         ("GET", _) => true,
@@ -1056,12 +1058,7 @@ fn folder(dir: &Path) -> String {
 }
 
 fn databases(cfg: &Config, role: Option<&Role>) -> Reply {
-    let files: Vec<&Hosted> = cfg
-        .host
-        .files
-        .iter()
-        .filter(|f| visible(cfg, role, f))
-        .collect();
+    let files: Vec<&Hosted> = cfg.host.files.iter().filter(|f| visible(role, f)).collect();
     let list: Vec<Json> = files
         .iter()
         .map(|f| {
@@ -1999,11 +1996,8 @@ fn edit_schedules(cfg: &Config, id: Option<&str>, kind: &str, b: &Json) -> Reply
     if let Err(e) = crate::schedule::parse(&text) {
         return bad(&e);
     }
-    let tmp = path.with_extension("tmp");
-    if std::fs::write(&tmp, &text)
-        .and_then(|()| std::fs::rename(&tmp, path))
-        .is_err()
-    {
+    // It may hold passwords of script accounts.
+    if crate::certs::write_private(path, &text).is_err() {
         return reply(500, UNAVAILABLE, json!({}));
     }
     let Some(sched) = cfg.scheduler.as_ref() else {
@@ -2107,6 +2101,51 @@ fn certificate(cfg: &Config, method: &str, op: &str, b: &Json) -> Reply {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[allow(clippy::duplicate_mod)]
+    #[path = "../../../tests/common/mod.rs"]
+    mod common;
+
+    /// A role's home folder is compared with the folder of each file, name
+    /// by name.
+    #[test]
+    fn home_folder_is_the_files_own() {
+        let (a, _) = common::build("adm-home-a");
+        let (b, _) = common::build("adm-home-b");
+        let _ = std::fs::rename(b.join("Test.fmp12"), b.join("Other.fmp12"));
+        let mut host =
+            crate::hosting::Host::open_dir(&a, crate::random_u64).unwrap_or_else(|e| panic!("{e}"));
+        assert!(host.add_dir(&b, crate::random_u64).is_ok());
+        let cfg = Config::new("t".into(), std::sync::Arc::new(host));
+        let seen = |home: String| {
+            let r = Role {
+                id: 1,
+                name: "r".into(),
+                hash: String::new(),
+                home,
+                privileges: vec![Privilege::Database],
+                group: String::new(),
+            };
+            let files: Vec<&str> = cfg
+                .host
+                .files
+                .iter()
+                .filter(|f| visible(Some(&r), f))
+                .map(|f| f.name.as_str())
+                .collect();
+            (files, allowed(&cfg, &r, "POST", &["databases", "upload"]))
+        };
+        assert_eq!(seen(folder(&a)), (vec!["Test.fmp12"], true));
+        assert_eq!(seen(folder(&b)), (vec!["Other.fmp12"], false));
+        assert_eq!(seen(String::new()).0.len(), 2);
+        // The start of a folder's name is another folder.
+        let short = folder(&a).replace("adm-home-a", "adm-home");
+        let short = short.trim_end_matches('/').to_string();
+        assert_eq!(seen(short[..short.len() - 1].to_string()), (vec![], false));
+        for d in [a, b] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
 
     #[test]
     fn password_hash_round_trip() {
