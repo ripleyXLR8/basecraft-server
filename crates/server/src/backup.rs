@@ -33,7 +33,8 @@ pub struct Report {
     pub dir: PathBuf,
     /// The files copied.
     pub files: Vec<String>,
-    /// Files whose copy did not pass the check (with `verify`).
+    /// Files whose copy did not pass the check (with `verify`) or could not
+    /// be cloned (with `clone`).
     pub failed: Vec<String>,
     /// Older runs removed by rotation.
     pub removed: Vec<PathBuf>,
@@ -65,6 +66,7 @@ pub fn hosted(
     let _one = host.backup_lock.lock().unwrap_or_else(|e| e.into_inner());
     host.backing_up.store(true, SeqCst);
     let r = run(root, &host.dir, label, opts, |dir, prev| {
+        clear_unfinished(dir, label);
         let mut names = Vec::new();
         for f in &host.files {
             if host.cancel.load(SeqCst) {
@@ -174,6 +176,26 @@ fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Removes the `_InProgress` folders of `label` beside `current`: runs cut
+/// short by a crash or a power cut. Only for hosted files, whose backups
+/// run one at a time.
+fn clear_unfinished(current: &Path, label: &str) {
+    let Some(root) = current.parent() else { return };
+    for e in std::fs::read_dir(root).into_iter().flatten().flatten() {
+        let unfinished = e
+            .file_name()
+            .to_str()
+            .and_then(|n| n.strip_suffix("_InProgress"))
+            .is_some_and(|n| is_run_of(n, label));
+        if unfinished
+            && e.path() != current
+            && let Err(e) = remove_run(root, &e.path())
+        {
+            eprintln!("backup: unfinished run not removed: {e}");
+        }
+    }
+}
+
 /// Local date and time now as `YYYY-MM-DD_HHMM`.
 pub fn stamp() -> String {
     let t = crate::schedule::LocalTime::now();
@@ -206,21 +228,24 @@ fn is_run_of(name: &str, label: &str) -> bool {
         && (b.len() == 15 || (b[15] == b'_' && b.len() > 16 && digits(16..b.len())))
 }
 
-/// The runs of `label` in `root`, oldest first.
+/// The runs of `label` in `root`, oldest first: by the time the folder was
+/// last written, then by name. Names alone hold local time, which goes back
+/// when daylight saving ends.
 fn runs(root: &Path, label: &str) -> Vec<PathBuf> {
-    let mut v: Vec<(String, PathBuf)> = std::fs::read_dir(root)
+    let mut v: Vec<(std::time::SystemTime, String, PathBuf)> = std::fs::read_dir(root)
         .into_iter()
         .flatten()
         .flatten()
         .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
         .filter_map(|e| {
             let n = e.file_name().into_string().ok()?;
-            is_run_of(&n, label).then(|| (n, e.path()))
+            let at = e.metadata().and_then(|m| m.modified()).ok()?;
+            is_run_of(&n, label).then(|| (at, n, e.path()))
         })
         .collect();
     // `_n` runs sort after the first run of the same minute.
-    v.sort_by_key(|(n, _)| (n[..label.len() + 16].to_string(), n.len(), n.clone()));
-    v.into_iter().map(|(_, p)| p).collect()
+    v.sort_by_key(|(at, n, _)| (*at, n[..label.len() + 16].to_string(), n.len(), n.clone()));
+    v.into_iter().map(|(_, _, p)| p).collect()
 }
 
 /// Removes `dir` only if it is a real folder (not a link) directly in
@@ -287,14 +312,31 @@ fn run(
             return Err(format!("backup {name}: {e}"));
         }
     };
+    if files.is_empty() {
+        let _ = remove_run(&root, &tmp);
+        return Err(format!("backup {name}: no open databases to back up"));
+    }
     let mut report = Report {
         files: files.iter().map(|(f, _)| f.clone()).collect(),
         ..Report::default()
     };
+    // Every copy can be read back, and with `verify` passes the check.
+    let mut good = true;
     for (f, enc) in &files {
-        let Ok(bytes) = std::fs::read(tmp.join(f)) else {
-            report.failed.push(f.clone());
-            continue;
+        let to = tmp.join(f);
+        // On the disk before an older run is removed.
+        let synced = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&to)
+            .and_then(|h| h.sync_all());
+        let bytes = match synced.and_then(|()| std::fs::read(&to)) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("backup: {f}: {e}");
+                good = false;
+                report.failed.push(f.clone());
+                continue;
+            }
         };
         // An encrypted copy is checked and cloned decrypted (SEC-04).
         let plain = match (enc, fmp12::ear::is_encrypted(&bytes)) {
@@ -303,31 +345,30 @@ fn run(
             _ => Some(bytes),
         };
         if opts.verify && !plain.as_deref().is_some_and(verify) {
+            good = false;
             report.failed.push(f.clone());
         }
-        if opts.clone {
-            let Some(plain) = &plain else {
-                eprintln!("backup: {f} is encrypted and not open: no clone");
+        if opts.clone
+            && let Err(e) = clone_into(&tmp.join("Clones"), f, plain.as_deref(), enc.as_ref())
+        {
+            // The copy itself stays.
+            eprintln!("backup: no clone of {f}: {e}");
+            if !report.failed.contains(f) {
                 report.failed.push(f.clone());
-                continue;
-            };
-            let c = fmstore::copies::save_copy(plain, fmstore::copies::CopyKind::Clone)
-                .map_err(|e| format!("clone of {f}: {e}"))?;
-            let c = match enc {
-                Some(e) => fmp12::ear::encrypt(&c, e).map_err(|x| format!("clone of {f}: {x}"))?,
-                None => c,
-            };
-            let clones = tmp.join("Clones");
-            std::fs::create_dir_all(&clones)
-                .and_then(|()| std::fs::write(clones.join(f), c))
-                .map_err(|e| format!("clone of {f}: {e}"))?;
+            }
         }
     }
-    std::fs::rename(&tmp, &dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    if let Err(e) = std::fs::rename(&tmp, &dir) {
+        let _ = remove_run(&root, &tmp);
+        return Err(format!("{}: {e}", dir.display()));
+    }
     report.dir = given.join(&name);
-    if opts.keep > 0 {
-        let all = runs(&root, label);
-        for old in &all[..all.len().saturating_sub(opts.keep)] {
+    // A run with a bad copy never pushes out an older one, which may be the
+    // last good one.
+    if opts.keep > 0 && good {
+        let mut all = runs(&root, label);
+        all.retain(|d| *d != dir);
+        for old in &all[..all.len().saturating_sub(opts.keep - 1)] {
             match remove_run(&root, old) {
                 Ok(()) => report
                     .removed
@@ -337,6 +378,29 @@ fn run(
         }
     }
     Ok(report)
+}
+
+/// Writes a clone (no records) of the copy `plain` as `dir/name`, encrypted
+/// again when the file is; nothing is left when it fails.
+fn clone_into(
+    dir: &Path,
+    name: &str,
+    plain: Option<&[u8]>,
+    enc: Option<&Encryption>,
+) -> Result<(), String> {
+    let plain = plain.ok_or("encrypted and not open")?;
+    let c = fmstore::copies::save_copy(plain, fmstore::copies::CopyKind::Clone)
+        .map_err(|e| e.to_string())?;
+    let c = match enc {
+        Some(e) => fmp12::ear::encrypt(&c, e).map_err(|x| x.to_string())?,
+        None => c,
+    };
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let to = dir.join(name);
+    std::fs::write(&to, c).map_err(|e| {
+        let _ = std::fs::remove_file(&to);
+        e.to_string()
+    })
 }
 
 /// The copy opens with BaseCraft's reader and passes the consistency

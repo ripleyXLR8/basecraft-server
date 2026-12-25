@@ -316,3 +316,62 @@ fn script_sequence_schedule() {
     let _ = std::fs::remove_dir_all(&scripts);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A run that has nothing to copy, or whose copy is damaged, never removes
+/// an older one.
+#[test]
+fn last_good_backup_stays() {
+    let (dir, host, _) = fixture("bk-good");
+    let root = dir.with_extension("good");
+    let _ = std::fs::remove_dir_all(&root);
+    let opts = Options {
+        keep: 1,
+        verify: true,
+        clone: true,
+    };
+    let good = ok(backup::offline(&dir, &root, "N", opts));
+    assert!(good.failed.is_empty());
+    // No open file: an error, and no folder.
+    let folders = || ok(std::fs::read_dir(&root)).count();
+    let r = backup::hosted(&host, &root, "N", &["Nope".into()], opts);
+    assert!(r.is_err_and(|e| e.contains("no open databases")));
+    assert_eq!(folders(), 1);
+    // A damaged file: its copy fails the check.
+    let whole = ok(std::fs::read(dir.join("Test.fmp12")));
+    ok(std::fs::write(
+        dir.join("Test.fmp12"),
+        &whole[..whole.len() / 2],
+    ));
+    let bad = ok(backup::offline(&dir, &root, "N", opts));
+    assert_eq!(bad.failed, ["Test.fmp12"]);
+    assert!(bad.removed.is_empty() && good.dir.exists() && bad.dir.exists());
+    // Whole again: this run is good and the older ones go. A folder left
+    // by a run cut short goes too; another schedule's stays.
+    let (left, other) = (
+        root.join("N_2026-01-01_0000_InProgress"),
+        root.join("Other_2026-01-01_0000_InProgress"),
+    );
+    ok(std::fs::create_dir_all(&left));
+    ok(std::fs::create_dir_all(&other));
+    let r = ok(backup::hosted(&host, &root, "N", &[], opts));
+    assert!(r.failed.is_empty(), "{:?}", r.failed);
+    assert_eq!(r.removed.len(), 2);
+    assert!(r.dir.exists() && !left.exists() && other.exists());
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The run just made stays, even when an older one has a later date in its
+/// name: the hour repeated when daylight saving ends, a clock set back.
+#[test]
+fn rotation_keeps_the_newest_run() {
+    let (dir, host, _) = fixture("bk-dst");
+    let root = dir.with_extension("dst");
+    let _ = std::fs::remove_dir_all(&root);
+    let later = root.join("Progressive_2099-10-25_0255");
+    ok(std::fs::create_dir_all(&later));
+    let r = ok(backup::progressive(&host, &root));
+    assert!(r.dir.exists() && !later.exists());
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&dir);
+}
