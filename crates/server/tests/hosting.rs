@@ -1198,6 +1198,35 @@ fn silent_connection_replaced() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A client that used an extra TCP connection, closed since, then crashed:
+/// its locks go at once. While the extra one is open they stay, and go
+/// with it.
+#[test]
+fn crash_after_an_extra_connection() {
+    let (dir, fx, _, addr) = serving("extra", |_| {});
+    let rec = vec![fmp12::save::path_elem(fx.table), vec![5], vec![1]];
+    let mut b = Client::connect(addr);
+    let file = open_login(&mut b, "bob");
+    for extra_first in [true, false] {
+        let mut a = Client::connect(addr);
+        open_login(&mut a, "alice");
+        assert_eq!(lock(&mut a, file, &rec)[..2], [1, 0]);
+        let mut extra = resumed(&a, addr);
+        extra.perform(0x52, file, &[]);
+        let (one, two) = if extra_first { (extra, a) } else { (a, extra) };
+        for c in [one, two] {
+            assert_eq!(error(&lock(&mut b, file, &rec)), 8003);
+            drop(c);
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        assert_eq!(lock(&mut b, file, &rec)[..2], [1, 0]);
+        let mut st = Push::default();
+        st.u64(1).key(&rec).u32(file).u32(1).u16(9);
+        b.perform(0x3E, file, &st.done());
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// A client that crashed leaves its place once the idle time-out has
 /// passed, with no other client needed to go.
 #[test]

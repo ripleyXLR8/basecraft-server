@@ -33,12 +33,22 @@ const ALLOCATE: u8 = 0x2B;
 /// The key of the records whose value is empty.
 const EMPTY: [u8; 1] = [0x01];
 
-/// The file nodes that `program`'s insert steps write to.
-pub fn changes(program: &[Entry]) -> Vec<Key> {
+/// What `program`'s insert steps write: the file node, and the names of the
+/// children they add or replace there.
+pub fn changes(program: &[Entry]) -> Vec<(Key, BTreeSet<Vec<u8>>)> {
     steps(program)
         .into_values()
         .filter(|s| s.get(&0).and_then(|v| v.first()) == Some(&INSERT))
-        .map(|s| s.get(&2).map(|v| store::components(v)).unwrap_or_default())
+        .map(|s| {
+            let path = |k: u32| s.get(&k).map(|v| store::components(v)).unwrap_or_default();
+            let src = path(1);
+            let children = program
+                .iter()
+                .filter(|e| e.path.starts_with(&src))
+                .filter_map(|e| e.path.get(src.len()).cloned())
+                .collect();
+            (path(2), children)
+        })
         .collect()
 }
 
@@ -889,7 +899,8 @@ enum Unit {
     One,
     Digit,
     Any,
-    Optional,
+    /// At most this many characters.
+    Optional(usize),
 }
 
 fn compile(pattern: &[Atom], lang: Lang) -> Vec<Unit> {
@@ -900,14 +911,15 @@ fn compile(pattern: &[Atom], lang: Lang) -> Vec<Unit> {
             Atom::One => Unit::One,
             Atom::Digit => Unit::Digit,
             Atom::Any => Unit::Any,
-            Atom::Optional => Unit::Optional,
+            Atom::Optional => Unit::Optional(1),
         };
-        // After `*`, another or an optional character adds nothing.
-        if !matches!(
-            (out.last(), &next),
-            (Some(Unit::Any), Unit::Any | Unit::Optional)
-        ) {
-            out.push(next);
+        // Elements that a text of any length passes are merged, so that a
+        // pattern longer than the text soon fails.
+        match (out.last_mut(), &next) {
+            (Some(Unit::Any), Unit::Any | Unit::Optional(_)) => {}
+            (Some(Unit::Optional(n)), Unit::Optional(_)) => *n += 1,
+            (_, Unit::Text(t)) if t.is_empty() => {}
+            _ => out.push(next),
         }
     }
     out
@@ -937,9 +949,16 @@ fn matches(pattern: &[Unit], u: &[(char, Vec<u8>)]) -> bool {
                 .collect(),
             Unit::One => step(&at, &|_| true),
             Unit::Digit => step(&at, &|c| c.is_ascii_digit()),
-            Unit::Optional => {
-                let moved = step(&at, &|_| true);
-                at.iter().zip(moved).map(|(a, b)| *a || b).collect()
+            Unit::Optional(most) => {
+                let mut last = None;
+                (0..=n)
+                    .map(|i| {
+                        if at[i] {
+                            last = Some(i);
+                        }
+                        last.is_some_and(|l| i - l <= *most)
+                    })
+                    .collect()
             }
             Unit::Any => {
                 let first = at.iter().position(|x| *x).unwrap_or(n + 1);
@@ -1055,6 +1074,20 @@ mod tests {
         let hit = |p: &[Atom], t: &str| matches(&compile(p, l), &units(t, l));
         let t = std::time::Instant::now();
         assert!(hit(&vec![Atom::Optional; 65_535], ""));
+        // Optional characters over many records, apart or with texts that
+        // weigh nothing between them.
+        let empty = [Atom::Optional, Atom::Text(String::new())].into_iter();
+        for p in [
+            vec![Atom::Optional; 65_535],
+            empty.cycle().take(60_000).collect(),
+        ] {
+            let p = compile(&p, l);
+            let u = units("twenty characters ab", l);
+            assert!((0..5_000).all(|_| matches(&p, &u)));
+        }
+        let two = [Atom::Any, Atom::Text("a".into()), Atom::Optional];
+        let two = [&two[..], &[Atom::Optional]].concat();
+        assert!(hit(&two, "a") && hit(&two, "abc") && !hit(&two, "abcd"));
         let mut p = Vec::new();
         for _ in 0..4 {
             p.extend([Atom::Any, Atom::Text("a".into())]);

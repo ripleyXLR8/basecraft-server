@@ -465,6 +465,13 @@ impl Store {
             .unwrap_or(0)
     }
 
+    /// The modification count of the node `path`, `None` when it does not
+    /// exist.
+    pub fn mod_count(&self, path: &[Vec<u8>]) -> Option<u64> {
+        let found = self.entries.iter().any(|e| e.path.starts_with(path));
+        found.then(|| self.len_int(path, 252))
+    }
+
     /// The next value of the serial-number field `field` of `table`, which
     /// is moved on and saved.
     pub fn next_serial(&mut self, table: &[u8], field: u32) -> Result<String> {
@@ -1223,20 +1230,28 @@ pub fn push_code(c: &[u8], out: &mut Vec<u8>) {
     out.extend_from_slice(c);
 }
 
-/// Refuses a client's stream whose paths would take far more memory than
-/// the stream itself: decoding copies the current path for each
-/// instruction, so pushes that are never popped cost the square of their
-/// number. Damaged streams pass: decoding refuses them.
-pub fn check_stream(b: &[u8]) -> Result<()> {
-    let room = (16 * b.len()).min(8 << 20) + 100_000;
+/// What a copied path component takes besides its octets.
+const COMPONENT: usize = 48;
+/// What a decoded instruction takes besides its path and its value.
+const INSTRUCTION: usize = 64;
+/// The memory one client stream may take once decoded.
+const DECODED: usize = 96 << 20;
+
+/// Refuses a client's stream, to be read under `base`, that would take far
+/// more memory than its own size: the path, `base` included, is copied for
+/// each instruction, so long keys and pushes that are never popped are paid
+/// many times over. Damaged streams pass: decoding refuses them.
+pub fn check_stream(base: &[Vec<u8>], b: &[u8]) -> Result<()> {
+    let root: usize = base.iter().map(|c| c.len() + COMPONENT).sum();
     // The path: whether each component was pushed with a flag, as a value
-    // with a flag pops through those.
-    let mut path: Vec<bool> = Vec::new();
+    // with a flag pops through those, and the memory a copy down to it takes.
+    let mut path: Vec<(bool, usize)> = Vec::new();
     let (mut at, mut cost) = (0, 0);
     let byte = |i: usize| b.get(i).copied().map_or(0, usize::from);
     while let Some(&op) = b.get(at) {
-        cost += path.len();
-        if cost > room {
+        let size = path.last().map_or(root, |p| p.1);
+        cost += INSTRUCTION + size;
+        if cost > DECODED {
             return Err(format!("a stream of {} octets nests too deep", b.len()));
         }
         at += 1;
@@ -1247,12 +1262,13 @@ pub fn check_stream(b: &[u8]) -> Result<()> {
             }
             0x80 => {}
             _ => {
-                at += match op >> 3 & 3 {
+                let key = match op >> 3 & 3 {
                     3 => 1 + byte(at),
                     n => usize::from(n) + 1,
                 };
+                at += key;
                 if op & 0x20 != 0 {
-                    path.push(flags);
+                    path.push((flags, size + key + COMPONENT));
                 } else {
                     at += match op & 7 {
                         n @ 0..=2 => usize::from(n),
@@ -1260,7 +1276,7 @@ pub fn check_stream(b: &[u8]) -> Result<()> {
                         6 => 1 + byte(at),
                         _ => 2 + (byte(at) << 8 | byte(at + 1)),
                     };
-                    while flags && path.pop() == Some(true) {}
+                    while flags && path.pop().is_some_and(|p| p.0) {}
                 }
             }
         }
@@ -1270,7 +1286,7 @@ pub fn check_stream(b: &[u8]) -> Result<()> {
 
 /// A stream sent by the client, as entries under `base`.
 pub fn parse_stream(base: &[Vec<u8>], b: &[u8]) -> Result<Vec<Entry>> {
-    check_stream(b)?;
+    check_stream(base, b)?;
     // Drop the closing pops that go above the stream's own root.
     let mut depth: i32 = 0;
     let mut end = b.len();
@@ -1352,10 +1368,14 @@ mod tests {
         // Values stored deep down cost the same.
         let deep = [[0x20, 1].repeat(200), [0x01, 1, 1].repeat(50_000)].concat();
         assert!(parse_stream(&[], &deep).is_err());
+        // Long keys count by their octets.
+        let key = [&[0x38, 255][..], &[7; 255]].concat();
+        let long = [key.repeat(100), [0x01, 1, 1].repeat(5_000)].concat();
+        assert!(parse_stream(&[], &long).is_err());
         // Many short branches are not deep, whichever way they are popped.
         for one in [&[0x20, 1, 0x80, 0x40][..], &[0x20, 1, 0x41, 1, 1]] {
             let b = [&[0x20, 5][..], &one.repeat(100_000)].concat();
-            assert!(check_stream(&b).is_ok());
+            assert!(check_stream(&[], &b).is_ok());
         }
     }
 

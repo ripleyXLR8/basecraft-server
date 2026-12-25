@@ -679,6 +679,11 @@ impl Hosted {
         if !new.is_encrypted() {
             return Err("the file is no longer encrypted".into());
         }
+        // Opened by another administrator while this one waited: the store
+        // in use, with its locks, stays.
+        if self.state() != FileState::Closed && !self.needs_key() {
+            return Ok(());
+        }
         *st = new;
         *db = None;
         ear.loaded.store(true, Ordering::Relaxed);
@@ -712,12 +717,15 @@ impl Hosted {
         // replaced while closed. A file that no longer opens stays closed.
         // An encrypted file was read again by [`Hosted::unlock`].
         // (The store is locked before the state elsewhere: not inside it.)
+        let mut opening = None;
         if action == Action::Open && self.ear.is_none() {
             self.state().apply(action)?;
             // A server script still running has ended before the file it
             // read is replaced.
             let mut db = self.lock_db();
             let mut st = self.lock_store().ok()?;
+            // Another administrator may have opened it meanwhile.
+            self.state().apply(action)?;
             match Store::open(&st.path) {
                 Ok(fresh) => *st = fresh,
                 Err(e) => {
@@ -726,6 +734,8 @@ impl Hosted {
                 }
             }
             *db = None;
+            // Kept until the state says open.
+            opening = Some((db, st));
         }
         let mut s = self.state.lock().ok()?;
         let (new, events) = s.apply(action)?;
@@ -738,6 +748,7 @@ impl Hosted {
         }
         *s = new;
         drop(s);
+        drop(opening);
         // A write under way ends before the action does.
         if matches!(action, Action::Pause | Action::Close) {
             drop(self.lock_store());
@@ -768,6 +779,33 @@ mod tests {
         assert_eq!(identity("BCTest.fmp12", 7), identity("BCTest.fmp12", 7));
         assert_ne!(identity("BCTest.fmp12", 7), identity("BCTest.fmp12", 8));
         assert_ne!(identity("BCTest.fmp12", 7), identity("Other.fmp12", 7));
+    }
+
+    /// An Open that waited while another one opened the file leaves the
+    /// store in use, with its locks, alone.
+    #[test]
+    fn second_open_keeps_the_locks() {
+        let dir = std::env::temp_dir().join(format!("bcs-reopen-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
+        let b = fmp12::schema_edit::new_file("Test").unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(dir.join("Test.fmp12"), b).unwrap_or_else(|e| panic!("{e}"));
+        let host = Host::open_dir(&dir, || 1).unwrap_or_else(|e| panic!("{e}"));
+        let f = &host.files[0];
+        assert!(f.act(Action::Close).is_some());
+        std::thread::scope(|s| {
+            let script = f.lock_db();
+            let second = s.spawn(|| f.act(Action::Open));
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            *f.state.lock().unwrap_or_else(|e| panic!("{e}")) = FileState::Open;
+            if let Ok(mut st) = f.lock_store() {
+                st.locks.insert(vec![vec![8]], (7, 9));
+            }
+            drop(script);
+            assert!(matches!(second.join(), Ok(None)));
+        });
+        let kept = f.lock_store().map(|st| st.locks.len());
+        assert_eq!(kept.unwrap_or_default(), 1);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

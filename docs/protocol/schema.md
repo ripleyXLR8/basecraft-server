@@ -111,7 +111,7 @@ The `0x56` program ([find.md](find.md) §2) has four more step opcodes (confirme
 | `2b` | allocate an id in a catalogue | 10: the catalogue C (`01 04` = layouts, `01 11` = scripts), 13 and 14: two destinations | 13: the new id = key 0 of `[C].[1]` + 1; 14: the catalogue's count (key 252 of `[C].[1]`) + 1 |
 | `28` | insert | 1: a node of the program (`[2].[1]`), 2: a node of the file (`[25].[5]`) | the children of the program node are copied into the file node, which is created if needed |
 
-basecraft-server carries out `28` for accounts with full access only, except into the font list `[25]`, which any account may extend (to verify); `UPDATE_TABLE` also needs full access. Otherwise the reply is error 9.
+basecraft-server carries out `28` for accounts with full access only, except for new fonts in `[25].[5]`, which any account may add, without replacing one the file has (to verify); `UPDATE_TABLE` also needs full access. Otherwise the reply is error 9. Uploads, `UPDATE_TABLE` and `28` are also refused after a lost lock ([notifications.md](notifications.md) §6).
 
 The client opens every structure dialog with a `2a` + `29` pair on the catalogue it edits, and re-checks before writing. (confirmed)
 

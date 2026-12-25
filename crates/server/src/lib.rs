@@ -268,6 +268,17 @@ impl Config {
         }
     }
 
+    /// Drops the downloads in pieces not continued for `age`: the next
+    /// piece, if it comes, is read from the file again.
+    pub fn purge_pieces(&self, age: Duration) {
+        for (_, s) in self.sessions() {
+            // One that is busy is looked at next time.
+            if let Ok(mut s) = s.try_lock() {
+                s.drop_pieces(age);
+            }
+        }
+    }
+
     /// The connected FileMaker Pro sessions, by connection id.
     pub fn sessions(&self) -> Vec<(u32, Shared)> {
         let mut v: Vec<(u32, Shared)> = self
@@ -314,6 +325,7 @@ pub fn serve(listener: TcpListener, config: Arc<Config>) -> io::Result<()> {
         loop {
             std::thread::sleep(c.idle_timeout.min(Duration::from_secs(10)));
             c.purge_parked();
+            c.purge_pieces(c.idle_timeout / 5);
         }
     });
     for stream in listener.incoming() {
@@ -378,6 +390,7 @@ pub fn session(link: Link, peer: SocketAddr, config: Arc<Config>) {
         active: None,
         connected_at: Instant::now(),
         session: shared(session),
+        lent: None,
     };
     // A panic ends this connection only: its session is parked or closed
     // as when the client goes.
@@ -409,6 +422,8 @@ struct Connection {
     active: Option<u32>,
     connected_at: Instant,
     session: Shared,
+    /// The session of another TCP connection last used from this one.
+    lent: Option<Shared>,
 }
 
 type Reply = (u32, Vec<u8>);
@@ -426,6 +441,16 @@ impl Connection {
     /// resumption, sessions parked too long are closed.
     fn end(&mut self) {
         self.config.purge_parked();
+        // The last connection its client had: the locks go now.
+        if let Some(s) = self.lent.take() {
+            let mut g = lock(&s);
+            if g.elsewhere == Some(self.tcp) {
+                g.elsewhere = None;
+                if g.tcp == 0 {
+                    g.park(&self.config.host);
+                }
+            }
+        }
         let s = std::mem::replace(&mut self.session, shared(blank(self.tcp)));
         let mut g = lock(&s);
         // Not a session that another TCP connection has taken over.
@@ -460,7 +485,7 @@ impl Connection {
         let mut s = lock(&self.session);
         if s.tcp == self.tcp {
             s.heard = Instant::now();
-            s.elsewhere = false;
+            s.elsewhere = None;
         }
     }
 
@@ -834,14 +859,15 @@ impl Connection {
         };
         // Half the idle time-out: 75 s, for a keep-alive every 60 s.
         if g.tcp != 0 && g.heard.elapsed() < self.config.idle_timeout / 2 {
-            g.elsewhere = true;
+            g.elsewhere = Some(self.tcp);
             drop(g);
+            self.lent.clone_from(&found);
             return found;
         }
         eprintln!("{} resumes connection id {id:08x}", self.peer);
         g.tcp = self.tcp;
         g.heard = Instant::now();
-        g.elsewhere = false;
+        g.elsewhere = None;
         g.outbox.attach(self.stream.clone(), id);
         if let Ok(mut l) = self.config.live.lock() {
             l.insert(id, s.clone());
