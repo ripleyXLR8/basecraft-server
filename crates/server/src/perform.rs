@@ -244,6 +244,11 @@ impl Session {
             .collect()
     }
 
+    /// Whether this session has `file` open.
+    pub fn has_open(&self, file: u32) -> bool {
+        self.open.contains_key(&file)
+    }
+
     fn login(&self, file: u32) -> Option<&Login> {
         self.open.get(&file)?.login.as_ref()
     }

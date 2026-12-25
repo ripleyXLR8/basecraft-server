@@ -886,15 +886,15 @@ fn grace(b: &Json) -> Result<Duration, Reply> {
     }
 }
 
-/// Waits until no client has one of `files` open, at most until `until`.
+/// Waits until no client has one of `files` open, at most until `until`:
+/// never on a session that is busy, since a script it runs ends only when
+/// the file is closed, after this.
 fn drain(cfg: &Config, files: &[&Hosted], until: Instant) {
-    while files
-        .iter()
-        .any(|f| f.state() != FileState::Closed && clients_of(cfg, f.id) > 0)
-    {
+    loop {
         let left = until.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            break;
+        let open = |f: &&Hosted| f.state() != FileState::Closed && clients_of(cfg, f.id) > 0;
+        if left.is_zero() || !files.iter().any(open) {
+            return;
         }
         std::thread::sleep(left.min(Duration::from_millis(100)));
     }
@@ -1202,11 +1202,14 @@ fn short_db(f: &Hosted) -> Json {
     json!({"filename": f.name, "id": f.id.to_string(), "status": status_name(f)})
 }
 
-/// Clients with file `id` open.
+/// Clients with file `id` open. A session that is busy (it may run a
+/// script for long) is counted without waiting for it.
+// ponytail: counted for every file, those it does not have open included;
+// keep each session's files outside its lock if the count must be exact.
 fn clients_of(cfg: &Config, id: u32) -> usize {
     cfg.sessions()
         .iter()
-        .filter(|(_, s)| lock(s).files().iter().any(|(f, _)| *f == id))
+        .filter(|(_, s)| crate::try_lock(s).is_none_or(|s| s.has_open(id)))
         .count()
 }
 

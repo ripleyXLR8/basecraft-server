@@ -1046,6 +1046,161 @@ fn roles_keep_to_their_folder_and_close_has_a_grace_time() {
     let _ = std::fs::remove_dir_all(&second);
 }
 
+/// Closing a file, or stopping the server, through the Admin API ends the
+/// endless script a client waits for (Perform Script on Server) once the
+/// grace time is over, nothing saved. Meanwhile the databases are listed,
+/// and another file closes without waiting for the script.
+#[test]
+fn close_and_stop_end_a_script_a_client_waits_for() {
+    use fmp12::scripts::{Script, Step, id};
+    let (dir, fx) = common::build("host04-close");
+    let path = dir.join("Test.fmp12");
+    let endless = Script {
+        id: 1,
+        name: "Endless".into(),
+        options: 8,
+        steps: [id::NEW_RECORD, id::LOOP, id::END_LOOP]
+            .into_iter()
+            .map(Step::new)
+            .collect(),
+    };
+    let file = ok(fmp12::File::open(&path));
+    let bytes = ok(fmp12::scripts_save::save_scripts(&file, &[endless]));
+    ok(std::fs::write(&path, bytes));
+    // Closed before Test.fmp12 when the server stops.
+    ok(std::fs::copy(&path, dir.join("Other.fmp12")));
+    let host = Arc::new(ok(Host::open_dir(&dir, basecraft_server::random_u64)));
+    let names: Vec<&str> = host.files.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, ["Other.fmp12", "Test.fmp12"]);
+    let (other, test) = (&host.files[0], &host.files[1]);
+    let acct = dir.with_extension("admin.json");
+    ok(basecraft_server::admin::Account::save(
+        &acct,
+        "admin",
+        "correct horse",
+        1000,
+    ));
+    let mut config = Config::new("test-host".into(), host.clone());
+    config.admin = Some(ok(basecraft_server::admin::Account::load(&acct)));
+    let config = Arc::new(config);
+    let l = ok(TcpListener::bind("127.0.0.1:0"));
+    let web = ok(TcpListener::bind("127.0.0.1:0"));
+    let (addr, http) = (ok(l.local_addr()), ok(web.local_addr()));
+    let (cert, _) = ok(basecraft_server::tls::self_signed(vec!["localhost".into()]));
+    let c2 = config.clone();
+    std::thread::spawn(move || serve(l, c2));
+    std::thread::spawn(move || basecraft_server::http::serve(web, Arc::new(cert), config));
+    let basic = common::basic("admin", "correct horse");
+    let (_, j) = admin_call(http, "POST", "/user/auth", &basic, "");
+    let token = j["response"]["token"].as_str().unwrap_or_default();
+    let tok = format!("Bearer {token}");
+    // A call that must answer although the script never ends by itself.
+    let call = |method: &'static str, path: &str, body: &'static str| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (path, tok) = (path.to_string(), tok.clone());
+        let began = std::time::Instant::now();
+        std::thread::spawn(move || tx.send(admin_call(http, method, &path, &tok, body)));
+        let (st, j) = rx
+            .recv_timeout(Duration::from_secs(30))
+            .unwrap_or_else(|_| panic!("{method} {body}: waits for the script"));
+        assert_eq!(st, 200, "{method} {body}: {j}");
+        (j, began.elapsed())
+    };
+    let until = |what: &str, done: &dyn Fn() -> bool| {
+        let t = std::time::Instant::now();
+        while !done() {
+            assert!(t.elapsed() < Duration::from_secs(60), "{what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let running = || test.db.try_lock().is_err();
+    let run = || {
+        let mut c = Client::connect(addr);
+        let file = open_login(&mut c, "carol");
+        assert_eq!(file, test.id);
+        let mut st = Push::default();
+        st.raw(&[0; 8])
+            .text("")
+            .key(&[fmp12::save::path_elem(1)])
+            .u16(0);
+        let mut cmd = vec![0x1E, 0, 0, 0, 0, 0, 0, 1];
+        cmd.extend(1u32.to_be_bytes());
+        cmd.extend(file.to_be_bytes());
+        cmd.extend(0u32.to_be_bytes());
+        cmd.extend(st.done());
+        let mut e = Encoder::new(true);
+        e.ulong(c.conn);
+        e.string("");
+        e.ulong(1 << 20);
+        e.octets(&cmd);
+        let h = RequestHeader {
+            request_id: c.id,
+            response_expected: true,
+            object_key: fm::OBJECT_KEY.to_vec(),
+            operation: "Perform".into(),
+            service_contexts: vec![],
+        };
+        let b = giop::encode_request(2, true, &h, &e.into_bytes());
+        ok(c.s.write_all(&b));
+        until("the script starts", &running);
+        // Into its loop: closed sooner, it would not have run at all.
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(running(), "the script runs");
+        c
+    };
+    let ended = |c: Client| {
+        until("the script ends", &|| !running());
+        let f = ok(fmp12::File::open(&path));
+        let db =
+            engine::Database::load_as(&f, "Admin", "test123").unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!(db.table(fx.table).map(|t| t.records.len()), Some(3));
+        // The client is disconnected: its stream ends.
+        let mut s = c.s;
+        let mut rest = Vec::new();
+        match std::io::Read::read_to_end(&mut s, &mut rest) {
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => panic!("still connected"),
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => panic!("still connected"),
+            _ => {}
+        }
+    };
+    let opened = r#"{"status": "OPENED"}"#;
+    let (test_url, other_url) = (
+        format!("/databases/{}", test.id),
+        format!("/databases/{}", other.id),
+    );
+
+    let c = run();
+    let (j, _) = call("GET", "/databases", "");
+    assert_eq!(j["response"]["databases"][1]["clients"], 1);
+    call("PATCH", &other_url, r#"{"status": "CLOSED"}"#);
+    assert!(running(), "only the other file is closed");
+    let (_, took) = call(
+        "PATCH",
+        &test_url,
+        r#"{"status": "CLOSED", "graceTime": 1}"#,
+    );
+    assert!(took >= Duration::from_secs(1), "{took:?}");
+    ended(c);
+    for url in [&test_url, &other_url] {
+        call("PATCH", url, opened);
+    }
+
+    let c = run();
+    call(
+        "PATCH",
+        &test_url,
+        r#"{"status": "CLOSED", "graceTime": 0}"#,
+    );
+    ended(c);
+    call("PATCH", &test_url, opened);
+
+    let c = run();
+    call("PATCH", "/server/status", r#"{"status": "STOPPED"}"#);
+    ended(c);
+    let _ = std::fs::remove_file(&acct);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// ADM-02: `fmsadmin restart server` starts the server again after a
 /// grace time longer than the token's idle time and than `-w`, with a
 /// client that stays connected.

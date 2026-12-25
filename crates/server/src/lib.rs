@@ -226,14 +226,7 @@ impl Config {
         };
         let Some(s) = s else { return false };
         let host = self.host.clone();
-        let hang_up = move || {
-            let mut g = lock(&s);
-            g.kicked = true;
-            g.outbox.hang_up();
-            // Ended now (its locks go, Access.log has its close), not when
-            // its TCP connection's thread notices.
-            g.close(&host);
-        };
+        let hang_up = move || kick(lock(&s), &host);
         if grace.is_zero() {
             hang_up();
         } else {
@@ -247,28 +240,54 @@ impl Config {
 
     /// Ends every session that has file `file` open: connected ones are
     /// disconnected, parked ones closed (a database closed by an
-    /// administrator).
+    /// administrator). Returns how many. One that is busy, with a script on
+    /// another file for instance, is waited for half a second at most: past
+    /// it, it ends as soon as it is free.
     pub fn disconnect_file(&self, file: u32) -> usize {
-        // A session may be busy for long: none is locked while a list is.
-        let has = |s: &Shared| lock(s).files().iter().any(|(id, _)| *id == file);
-        let mut live = self.sessions();
-        live.retain(|(_, s)| has(s));
-        for (c, _) in &live {
-            self.disconnect(*c, Duration::ZERO);
+        let mut all = self.sessions();
+        if let Ok(p) = self.parked.lock() {
+            all.extend(p.iter().map(|(k, (_, s))| (*k, s.clone())));
         }
-        let mut parked: Vec<(u32, Shared)> = self
-            .parked
-            .lock()
-            .map(|p| p.iter().map(|(k, (_, s))| (*k, s.clone())).collect())
-            .unwrap_or_default();
-        parked.retain(|(_, s)| has(s));
-        for (c, s) in &parked {
-            if let Ok(mut p) = self.parked.lock() {
-                p.remove(c);
+        let mut ended = 0;
+        let (tx, rx) = std::sync::mpsc::channel();
+        for (c, s) in all {
+            let Some(g) = try_lock(&s) else {
+                let (tx, host) = (tx.clone(), self.host.clone());
+                std::thread::spawn(move || {
+                    let g = lock(&s);
+                    let has = g.has_open(file);
+                    if has {
+                        kick(g, &host);
+                    }
+                    let _ = tx.send((c, has));
+                });
+                continue;
+            };
+            if g.has_open(file) {
+                kick(g, &self.host);
+                self.forget(c);
+                ended += 1;
             }
-            lock(s).close(&self.host);
         }
-        live.len() + parked.len()
+        drop(tx);
+        let until = Instant::now() + Duration::from_millis(500);
+        while let Ok((c, has)) = rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            if has {
+                self.forget(c);
+                ended += 1;
+            }
+        }
+        ended
+    }
+
+    /// Session `conn`, which ended, is listed no more.
+    fn forget(&self, conn: u32) {
+        if let Ok(mut l) = self.live.lock() {
+            l.remove(&conn);
+        }
+        if let Ok(mut p) = self.parked.lock() {
+            p.remove(&conn);
+        }
     }
 
     /// Ends the sessions parked for longer than `idle_timeout`, and forgets
@@ -305,7 +324,7 @@ impl Config {
     pub fn purge_pieces(&self, age: Duration) {
         for (_, s) in self.sessions() {
             // One that is busy is looked at next time.
-            if let Ok(mut s) = s.try_lock() {
+            if let Some(mut s) = try_lock(&s) {
                 s.drop_pieces(age);
             }
         }
@@ -335,6 +354,24 @@ fn shared(s: perform::Session) -> Shared {
 /// still usable: each command leaves the session consistent.
 pub fn lock(s: &Shared) -> std::sync::MutexGuard<'_, perform::Session> {
     s.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// [`lock`], or `None` while the session is busy: it stays locked for the
+/// whole of a script it waits for.
+pub fn try_lock(s: &Shared) -> Option<std::sync::MutexGuard<'_, perform::Session>> {
+    match s.try_lock() {
+        Ok(g) => Some(g),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
+/// Disconnects a session: it ends now (its locks go, Access.log has its
+/// close), not when its TCP connection's thread notices.
+fn kick(mut g: std::sync::MutexGuard<'_, perform::Session>, host: &hosting::Host) {
+    g.kicked = true;
+    g.outbox.hang_up();
+    g.close(host);
 }
 
 /// From the system's secure generator: a connection id is all a request
