@@ -68,7 +68,7 @@ fn ok_json(status: u16, j: Json) -> Reply {
 fn error(code: u32) -> Reply {
     let status = match code {
         BAD_LOGIN => 401,
-        NO_PRIVILEGE | RECORD_DENIED | 201 => 403,
+        NO_PRIVILEGE | RECORD_DENIED | 201 | dataapi::FIELD_DENIED => 403,
         UNSUPPORTED | RECORD_MISSING | SCRIPT_MISSING | TABLE_MISSING | NO_FILE => 404,
         FIELD_MISSING | BAD_PARAMETER | 500..=511 => 400,
         301 => 409,
@@ -201,16 +201,15 @@ fn databases(cfg: &Config, req: &Req, base: &str) -> Reply {
     let Some((a, p)) = dataapi::basic(req) else {
         return error(BAD_LOGIN);
     };
-    let value: Vec<Json> = cfg
-        .host
-        .files
-        .iter()
-        .filter(|f| f.state() == FileState::Open)
-        .filter(|f| {
-            cfg.host.list_all_files || dataapi::login_with(cfg, &f.name, &a, &p, "fmodata").is_ok()
-        })
-        .map(|f| {
-            let n = dataapi::stem(&f.name);
+    let names = if cfg.host.list_all_files {
+        dataapi::open_files(cfg)
+    } else {
+        dataapi::listed(cfg, &a, &p, "fmodata")
+    };
+    let value: Vec<Json> = names
+        .into_iter()
+        .map(|n| {
+            let n = dataapi::stem(n);
             json!({"name": n, "kind": "EntityContainer", "url": n})
         })
         .collect();
@@ -721,6 +720,10 @@ fn prop(db: &Database, table: u32, r: usize, f: u32) -> Json {
             json!(if f == ROWID { x.id } else { x.modifications })
         });
     }
+    // ponytail: null for what the account may not see (to verify).
+    if !db.can_see(table, r, f) {
+        return Json::Null;
+    }
     let dt = data_type(db, table, f);
     match db.value_rep(table, r, f, 1) {
         Value::Container(c) if c.name.is_empty() && c.path.is_empty() && c.data.is_empty() => {
@@ -735,10 +738,7 @@ fn prop(db: &Database, table: u32, r: usize, f: u32) -> Json {
             if t.is_empty() {
                 Json::Null
             } else if dt == DataType::Number {
-                match serde_json::from_str::<Json>(t.trim()) {
-                    Ok(n @ Json::Number(_)) => n,
-                    _ => Json::String(t),
-                }
+                dataapi::number_json(t)
             } else {
                 Json::String(t)
             }
@@ -883,6 +883,7 @@ impl Row for Rec<'_> {
         self.db
             .related(self.to, self.r, to)
             .into_iter()
+            .filter(|&r| dataapi::viewable(self.db, t, r))
             .map(|r| {
                 Box::new(Rec {
                     db: self.db,
@@ -1740,6 +1741,7 @@ fn find_key(db: &Database, set: &Set, key: &str) -> R<usize> {
     let (f, want) = parse_key(db, set, key)?;
     let n = db.table(set.table).map_or(0, |t| t.records.len());
     (0..n)
+        .filter(|&r| dataapi::viewable(db, set.table, r))
         .find(|&r| compare(&Lit::of(&prop(db, set.table, r, f)), &want) == Some(Ordering::Equal))
         .ok_or(RECORD_MISSING)
 }
@@ -1833,6 +1835,11 @@ fn write(db: &mut Database, set: &Set, r: usize, body: &Json) -> R<()> {
         if f == ROWID || f == ROWMODID || rep == 0 {
             return Err(BAD_PARAMETER);
         }
+        let field = db.table(set.table).and_then(|t| t.field(f));
+        if field.is_some_and(|x| rep > engine::repetitions(x)) {
+            return Err(BAD_PARAMETER);
+        }
+        dataapi::prohibited(db, set.table, f, false)?;
         if dt == DataType::Container {
             if rep != 1 {
                 return Err(BAD_PARAMETER);
@@ -1936,6 +1943,7 @@ impl Call<'_> {
         mut rows: Vec<usize>,
         o: &Opts,
     ) -> R<(Vec<Json>, usize)> {
+        rows.retain(|&r| dataapi::viewable(db, set.table, r));
         if let Some(f) = &o.filter {
             filter(db, set, &mut rows, f)?;
         }
@@ -2226,6 +2234,9 @@ fn search(db: &Database, set: &Set, rows: &mut Vec<usize>, s: &str) -> R<()> {
 
 fn keep(db: &Database, set: &Set, rows: &mut Vec<usize>, e: &Expr) {
     rows.retain(|&r| {
+        if !dataapi::viewable(db, set.table, r) {
+            return false;
+        }
         let row = Rec {
             db,
             table: set.table,
@@ -2254,6 +2265,7 @@ fn sort(db: &Database, set: &Set, rows: &mut [usize], keys: &[(String, bool)]) -
             });
             return Ok(());
         }
+        dataapi::searchable(db, set.table, f)?;
         let o = if *desc {
             Order::Descending
         } else {
@@ -2275,6 +2287,9 @@ fn container(
     r: usize,
     f: u32,
 ) -> R<Reply> {
+    if !db.can_see(set.table, r, f) {
+        return Err(RECORD_MISSING);
+    }
     if let Some(dir) = dir {
         db.read_external_containers(dir);
     }
@@ -2312,7 +2327,7 @@ fn run_script(cfg: &Config, s: &Session, name: &str, req_body: &[u8]) -> R<Reply
     };
     dataapi::run(cfg, s, |db, file| {
         let mut eng = scripts::engine(file)?;
-        let id = eng.script_named(name).ok_or(SCRIPT_MISSING)?;
+        let id = dataapi::script_id(db, &eng, name)?;
         // The script starts on the file's first layout, with every record.
         let l = db
             .layouts

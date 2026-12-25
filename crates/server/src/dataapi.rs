@@ -29,7 +29,9 @@ const SCRIPT_MISSING: u32 = 104;
 const LAYOUT_MISSING: u32 = 105;
 const RECORD_DENIED: u32 = 200;
 const FIELD_LOCKED: u32 = 201;
+pub(crate) const FIELD_DENIED: u32 = 202;
 const MOD_ID: u32 = 306;
+const BAD_CRITERIA: u32 = 400;
 const NO_MATCH: u32 = 401;
 const BAD_LOGIN: u32 = 212;
 const NO_FILE: u32 = 802;
@@ -50,13 +52,14 @@ pub fn message(code: u32) -> &'static str {
         LAYOUT_MISSING => "Layout is missing",
         106 => "Table is missing",
         RECORD_DENIED => "Record access is denied",
-        201 => "Field cannot be modified",
+        FIELD_LOCKED => "Field cannot be modified",
+        FIELD_DENIED => "Field access is denied",
         BAD_LOGIN => "Invalid user account and/or password; please try again",
         214 => "Too many login attempts",
         300 => "File is locked or in use",
         301 => "Record is in use by another user",
         MOD_ID => "Record modification ID does not match",
-        400 => "Find criteria are empty",
+        BAD_CRITERIA => "Find criteria are empty",
         NO_MATCH => "No records match the request",
         500 => "Date value does not meet validation entry options",
         501 => "Time value does not meet validation entry options",
@@ -411,6 +414,53 @@ pub(crate) fn login_with(
     password: &str,
     kw: &str,
 ) -> R<String> {
+    try_login(cfg, db, account, password, kw, true)
+}
+
+/// The names of the files open to calls (not paused).
+pub(crate) fn open_files(cfg: &Config) -> Vec<&str> {
+    let files = cfg.host.files.iter();
+    files
+        .filter(|f| f.state() == FileState::Open)
+        .map(|f| f.name.as_str())
+        .collect()
+}
+
+/// The open files `account` can log in to with extended privilege `kw`.
+/// The credentials are tried on every file, so a file they are not meant
+/// for counts no failed login; credentials no file takes count one, for
+/// the listing alone.
+pub(crate) fn listed<'a>(cfg: &'a Config, account: &str, password: &str, kw: &str) -> Vec<&'a str> {
+    const LOCKED: u32 = crate::lockout::LOCKED as u32;
+    let lk = crate::lockout::Lockout::key("", account);
+    if cfg.host.lockout.locked(&lk) {
+        return Vec::new();
+    }
+    let files = open_files(cfg);
+    let mut wrong = !files.is_empty();
+    let names = files
+        .into_iter()
+        .filter(|f| {
+            let r = try_login(cfg, f, account, password, kw, false);
+            wrong &= matches!(r, Err(BAD_LOGIN | LOCKED));
+            r.is_ok()
+        })
+        .collect();
+    if wrong {
+        cfg.host.lockout.failed(&lk);
+    }
+    names
+}
+
+/// [`login_with`]; the outcome counts for the lock-out when `count`.
+fn try_login(
+    cfg: &Config,
+    db: &str,
+    account: &str,
+    password: &str,
+    kw: &str,
+    count: bool,
+) -> R<String> {
     let f = cfg.host.by_name(db).ok_or(NO_FILE)?;
     if f.state() != FileState::Open {
         return Err(NO_FILE);
@@ -423,11 +473,13 @@ pub(crate) fn login_with(
     }
     let sess = match st.security.login(account, password) {
         Ok(s) => {
-            cfg.host.lockout.succeeded(&lk);
+            if count {
+                cfg.host.lockout.succeeded(&lk);
+            }
             s
         }
         Err(e) => {
-            if e == fmp12::security::LoginError::Invalid {
+            if count && e == fmp12::security::LoginError::Invalid {
                 cfg.host.lockout.failed(&lk);
             }
             return Err(BAD_LOGIN);
@@ -452,20 +504,16 @@ fn databases(cfg: &Config, req: &Req) -> Reply {
         .host
         .deny_guest
         .load(std::sync::atomic::Ordering::Relaxed);
-    let names: Vec<Json> = cfg
-        .host
-        .files
-        .iter()
-        .filter(|f| f.state() == FileState::Open)
-        .filter(|f| {
-            // "Filter databases" off (SEC-01): every file.
-            cfg.host.list_all_files
-                || match &creds {
-                    Some((a, p)) => check_login(cfg, &f.name, a, p).is_ok(),
-                    None => !deny,
-                }
-        })
-        .map(|f| json!({"name": stem(&f.name)}))
+    let names = match &creds {
+        // "Filter databases" off (SEC-01): every file.
+        _ if cfg.host.list_all_files => open_files(cfg),
+        Some((a, p)) => listed(cfg, a, p, "fmrest"),
+        None if !deny => open_files(cfg),
+        None => Vec::new(),
+    };
+    let names: Vec<Json> = names
+        .into_iter()
+        .map(|n| json!({"name": stem(n)}))
         .collect();
     reply(200, 0, json!({ "databases": names }))
 }
@@ -632,12 +680,37 @@ struct Portal {
     name: String,
     /// The portal's object name, empty if none.
     object: String,
+    /// Its table occurrence's name.
+    table: String,
     to: u32,
     fields: Vec<Named>,
+    /// Without "Allow vertical scrolling": the related records before the
+    /// initial row, and the rows shown.
+    window: Option<(usize, usize)>,
     /// Portal Setup's sort (empty: the relationship's order).
     sort: Vec<fmp12::graph::SortKey>,
     /// Portal Setup's filter calculation, when it is on.
     filter: Option<Vec<u8>>,
+}
+
+impl Portal {
+    /// Whether a request's portal name is this one: the object name, or
+    /// the related table's (public Claris documentation).
+    fn called(&self, name: &str) -> bool {
+        self.name == name || self.table.eq_ignore_ascii_case(name)
+    }
+
+    /// The portal's `offset` or `limit` parameter (`what`), under either
+    /// of its names.
+    fn number(&self, p: &Json, what: &str, default: usize) -> R<usize> {
+        let mut keys = p.as_object().into_iter().flat_map(Map::keys);
+        let key = keys.find(|k| {
+            k.strip_prefix(what)
+                .and_then(|k| k.strip_prefix('.'))
+                .is_some_and(|n| self.called(n))
+        });
+        key.map_or(Ok(default), |k| number(p, k, default))
+    }
 }
 
 /// A layout: its table occurrence, table, fields and portals.
@@ -650,6 +723,55 @@ struct Shape {
     portals: Vec<Portal>,
 }
 
+impl Shape {
+    /// Whether field `f` of occurrence `to` is on the layout.
+    fn shows(&self, to: u32, f: u32) -> bool {
+        self.fields
+            .iter()
+            .chain(self.portals.iter().flat_map(|p| &p.fields))
+            .any(|n| (n.to, n.field) == (to, f))
+    }
+}
+
+/// Record `r` of `table` may be viewed by the session's account.
+pub(crate) fn viewable(db: &Database, table: u32, r: usize) -> bool {
+    db.can(engine::Action::View, table, Some(r))
+}
+
+/// "Field access is denied" (202) for a find or sort on a field the
+/// account may not read: its result would tell the values.
+// ponytail: related records hidden one by one (view limited by a
+// calculation) still count in criteria and sorts on their fields; the
+// engine's find has no per-record check to pass them through.
+pub(crate) fn searchable(db: &Database, table: u32, field: u32) -> R<()> {
+    use fmp12::security::{Level, NO_ACCESS};
+    let hidden = db
+        .session()
+        .is_some_and(|s| s.privileges().table(table).view == Level::No);
+    if hidden || db.field_access(table, field) == NO_ACCESS {
+        return Err(FIELD_DENIED);
+    }
+    Ok(())
+}
+
+/// The script of a request, which the account must have access to.
+pub(crate) fn script_id(db: &Database, eng: &script::Engine, name: &str) -> R<u32> {
+    let id = eng.script_named(name).ok_or(SCRIPT_MISSING)?;
+    if db.script_access(id) == fmp12::security::NO_ACCESS {
+        return Err(NO_PRIVILEGE);
+    }
+    Ok(id)
+}
+
+/// Record access is denied (200) for a change through a layout whose
+/// records are not modifiable.
+fn writable(db: &Database, sh: &Shape) -> R<()> {
+    if db.layout_records(sh.id) != fmp12::security::MODIFIABLE {
+        return Err(RECORD_DENIED);
+    }
+    Ok(())
+}
+
 fn to_name(db: &Database, to: u32) -> String {
     db.occurrences
         .iter()
@@ -659,7 +781,9 @@ fn to_name(db: &Database, to: u32) -> String {
 }
 
 fn shape(db: &Database, name: &str) -> R<Shape> {
-    let usable = |l: &&fmp12::layouts::Layout| l.table_occurrence != 0;
+    let usable = |l: &&fmp12::layouts::Layout| {
+        l.table_occurrence != 0 && db.layout_access(l.id) != fmp12::security::NO_ACCESS
+    };
     let l = db
         .layouts
         .iter()
@@ -715,7 +839,9 @@ fn shape(db: &Database, name: &str) -> R<Shape> {
     }
     let mut portals = Vec::new();
     for p in l.objects.iter().filter(|o| o.portal.is_some()) {
-        let Some((to, ..)) = p.portal else { continue };
+        let Some((to, rows, first)) = p.portal else {
+            continue;
+        };
         let to = (to & 0xFFF) as u32;
         let mut pf: Vec<Named> = Vec::new();
         for o in l.objects.iter().filter(|o| o.parent == Some(p.id)) {
@@ -732,8 +858,11 @@ fn shape(db: &Database, name: &str) -> R<Shape> {
                 p.name.clone()
             },
             object: p.name.clone(),
+            table: to_name(db, to),
             to,
             fields: pf,
+            window: (p.portal_flags & fmp12::layouts::portal_flags::SCROLL_BAR == 0)
+                .then(|| (first.max(1) as usize - 1, rows.max(1) as usize)),
             sort: p.portal_sort.clone(),
             filter: p
                 .portal_filter
@@ -942,6 +1071,11 @@ fn dates_as(order: DateOrder, to: (DateOrder, char), s: &str) -> String {
 /// A value as the Data API writes it: numbers as JSON numbers, dates and
 /// times in US formats, containers as URLs, the rest as text.
 fn value_json(cx: &Cx, db: &Database, table: u32, r: usize, field: u32, rep: u32) -> Json {
+    // ponytail: a value the account may not see is empty; the form
+    // FileMaker Server gives it to verify.
+    if !db.can_see(table, r, field) {
+        return Json::String(String::new());
+    }
     let dt = db
         .table(table)
         .and_then(|t| t.field(field))
@@ -974,14 +1108,22 @@ fn value_json(cx: &Cx, db: &Database, table: u32, r: usize, field: u32, rep: u32
                 time_text(db, cx.dates, secs)
             ))
         }
-        _ if dt == Some(DataType::Number) => {
-            let t = v.to_text();
-            match serde_json::from_str::<Json>(&t) {
-                Ok(n @ Json::Number(_)) => n,
-                _ => Json::String(t),
-            }
-        }
+        _ if dt == Some(DataType::Number) => number_json(v.to_text()),
         _ => Json::String(v.to_text()),
+    }
+}
+
+/// A number field's text as a JSON number, every digit kept, when it is
+/// one; else as text.
+pub(crate) fn number_json(t: String) -> Json {
+    // FileMaker writes .5 and -.5.
+    let full = match t.strip_prefix('-').unwrap_or(&t) {
+        d if d.starts_with('.') => t.replacen('.', "0.", 1),
+        _ => t.clone(),
+    };
+    match serde_json::from_str::<Json>(&full) {
+        Ok(n @ Json::Number(_)) => n,
+        _ => Json::String(t),
     }
 }
 
@@ -996,6 +1138,7 @@ fn record_id(db: &Database, table: u32, r: usize) -> (u32, u32) {
 fn portal_rows(db: &Database, portal: &Portal, pt: u32, home: u32, r: usize) -> Vec<usize> {
     use engine::fmfind::sort::Order;
     let mut v = db.related(home, r, portal.to);
+    v.retain(|&x| viewable(db, pt, x));
     if let Some(f) = &portal.filter {
         v.retain(|&x| db.eval_tokens(f, pt, portal.to, Some(x)).truth());
     }
@@ -1022,18 +1165,20 @@ fn portal_rows(db: &Database, portal: &Portal, pt: u32, home: u32, r: usize) -> 
     v
 }
 
+/// Where a field of occurrence `to` is read for record `r` of `table`
+/// seen through `from`: the record itself, or the first related one.
+fn seen_through(db: &Database, from: u32, table: u32, r: usize, to: u32) -> Option<(u32, usize)> {
+    if to == from {
+        return Some((table, r));
+    }
+    Some((db.table_of(to)?.id, *db.related(from, r, to).first()?))
+}
+
 /// One record as `data` lists it, with the portals `p` asks for.
 fn record_json(cx: &Cx, db: &Database, sh: &Shape, r: usize, p: &Json) -> R<Json> {
     let mut fd = Map::new();
     for n in &sh.fields {
-        let at = if n.to == sh.home {
-            Some((sh.table, r))
-        } else {
-            match (db.table_of(n.to), db.related(sh.home, r, n.to).first()) {
-                (Some(t), Some(&x)) => Some((t.id, x)),
-                _ => None,
-            }
-        };
+        let at = seen_through(db, sh.home, sh.table, r, n.to);
         for (key, rep) in n.keys() {
             let v = match at {
                 Some((t, x)) => value_json(cx, db, t, x, n.field, rep),
@@ -1050,24 +1195,36 @@ fn record_json(cx: &Cx, db: &Database, sh: &Shape, r: usize, p: &Json) -> R<Json
     let mut pd = Map::new();
     let mut info = Vec::new();
     for portal in &sh.portals {
-        if wanted.as_ref().is_some_and(|w| !w.contains(&portal.name)) {
+        if wanted
+            .as_ref()
+            .is_some_and(|w| !w.iter().any(|n| portal.called(n)))
+        {
             continue;
         }
         let Some(pt) = db.table_of(portal.to).map(|t| t.id) else {
             continue;
         };
-        let offset = number(p, &format!("offset.{}", portal.name), 1)?.max(1);
-        let limit = number(p, &format!("limit.{}", portal.name), 50)?;
+        let offset = portal.number(p, "offset", 1)?.max(1);
+        let limit = portal.number(p, "limit", 50)?;
+        // `foundCount` keeps counting the rows out of view (to verify).
+        let (before, shown) = portal.window.unwrap_or((0, usize::MAX));
         let related = portal_rows(db, portal, pt, sh.home, r);
         let rows: Vec<Json> = related
             .iter()
+            .skip(before)
+            .take(shown)
             .skip(offset - 1)
             .take(limit)
             .map(|&x| {
                 let mut row = Map::new();
                 for n in &portal.fields {
+                    let at = seen_through(db, portal.to, pt, x, n.to);
                     for (key, rep) in n.keys() {
-                        row.insert(key, value_json(cx, db, pt, x, n.field, rep));
+                        let v = match at {
+                            Some((t, x)) => value_json(cx, db, t, x, n.field, rep),
+                            None => Json::String(String::new()),
+                        };
+                        row.insert(key, v);
                     }
                 }
                 let (id, m) = record_id(db, pt, x);
@@ -1152,12 +1309,13 @@ impl<'p> Scripts<'p> {
         let Some(eng) = self.eng.as_mut() else {
             return Err(UNSUPPORTED);
         };
-        let Some(id) = eng.script_named(&name) else {
-            self.out.insert(
-                format!("scriptError{suffix}"),
-                json!(SCRIPT_MISSING.to_string()),
-            );
-            return Ok(None);
+        let id = match script_id(db, eng, &name) {
+            Ok(id) => id,
+            Err(c) => {
+                self.out
+                    .insert(format!("scriptError{suffix}"), json!(c.to_string()));
+                return Ok(None);
+            }
         };
         let mut w = Window::new(db, sh.id);
         w.found = found.to_vec();
@@ -1173,6 +1331,36 @@ impl<'p> Scripts<'p> {
             json!(o.last_error.to_string()),
         );
         Ok(Some(w))
+    }
+
+    /// [`Self::run`] on a found set, which becomes the script's when it
+    /// ends on the layout; else the same records, less those it deleted.
+    fn run_on(
+        &mut self,
+        db: &mut Database,
+        file: &fmp12::File,
+        slot: &str,
+        sh: &Shape,
+        found: &mut Vec<usize>,
+    ) -> R<()> {
+        let ids: Vec<u32> = found
+            .iter()
+            .map(|&r| record_id(db, sh.table, r).0)
+            .collect();
+        match self.run(db, file, slot, sh, found)? {
+            Some(w) if w.layout == sh.id => *found = w.found,
+            Some(_) => {
+                let at: HashMap<u32, usize> = db
+                    .table(sh.table)
+                    .into_iter()
+                    .flat_map(|t| t.records.iter().enumerate())
+                    .map(|(i, r)| (r.id, i))
+                    .collect();
+                *found = ids.iter().filter_map(|id| at.get(id).copied()).collect();
+            }
+            None => {}
+        }
+        Ok(())
     }
 
     fn into(self, mut response: Json) -> Json {
@@ -1223,6 +1411,23 @@ fn record_index(db: &Database, table: u32, id: &str) -> R<usize> {
         .ok_or(RECORD_MISSING)
 }
 
+/// [`record_index`] of a record the account may view, else 200.
+fn open_record(db: &Database, table: u32, id: &str) -> R<usize> {
+    let r = record_index(db, table, id)?;
+    if !viewable(db, table, r) {
+        return Err(RECORD_DENIED);
+    }
+    Ok(r)
+}
+
+/// 306 when the request has a `modId` that is not record `r`'s.
+fn check_mod_id(db: &Database, table: u32, r: usize, p: &Json) -> R<()> {
+    match p.get("modId").map(text).filter(|m| !m.is_empty()) {
+        Some(m) if m.trim().parse().ok() != Some(record_id(db, table, r).1) => Err(MOD_ID),
+        _ => Ok(()),
+    }
+}
+
 /// The engine's refusal of the last change, if any.
 fn denied(db: &mut Database) -> R<()> {
     match db.last_denied() {
@@ -1231,11 +1436,15 @@ fn denied(db: &mut Database) -> R<()> {
     }
 }
 
+/// The field keys of a sort, and when `recordId` ends them, whether it is
+/// descending.
+type SortKeys = (Vec<(u32, engine::fmfind::sort::Order)>, Option<bool>);
+
 /// Sort keys of a `sort` parameter.
-fn sort_keys(db: &Database, sh: &Shape, p: &Json) -> R<Vec<(u32, engine::fmfind::sort::Order)>> {
+fn sort_keys(db: &Database, sh: &Shape, p: &Json) -> R<SortKeys> {
     use engine::fmfind::sort::Order;
     let Some(sort) = json_param(p, "sort")? else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), None));
     };
     let Json::Array(sort) = sort else {
         return Err(BAD_PARAMETER);
@@ -1243,20 +1452,43 @@ fn sort_keys(db: &Database, sh: &Shape, p: &Json) -> R<Vec<(u32, engine::fmfind:
     let mut keys = Vec::new();
     for k in &sort {
         let name = k.get("fieldName").map(text).ok_or(BAD_PARAMETER)?;
-        let (to, f, _) = field_ref(db, sh.home, &name)?;
+        let order = match k.get("sortOrder").map(text).as_deref() {
+            None | Some("" | "ascend" | "ascending") => Order::Ascending,
+            Some("descend" | "descending") => Order::Descending,
+            // A value list's name (public Claris documentation); the code
+            // of an unknown one to verify.
+            Some(n) => {
+                let vl = db
+                    .value_lists
+                    .iter()
+                    .find(|v| v.name.eq_ignore_ascii_case(n) && list_access(db, v.id))
+                    .ok_or(BAD_PARAMETER)?;
+                Order::ValueList(db.value_list_values(vl.id))
+            }
+        };
+        let (to, f, _) = match field_ref(db, sh.home, &name) {
+            // No field of that name: the record's id, which leaves nothing
+            // for later keys to sort.
+            Err(_) if name == "recordId" => {
+                let descending = matches!(order, Order::Descending);
+                // ponytail: the engine leaves ties in the order of the
+                // ids, so descending ids after other keys are refused.
+                if descending && !keys.is_empty() {
+                    return Err(BAD_PARAMETER);
+                }
+                return Ok((keys, Some(descending)));
+            }
+            r => r?,
+        };
+        searchable(db, db.table_of(to).map_or(0, |t| t.id), f)?;
         let key = if to == sh.home {
             f
         } else {
             engine::related_key(to, f)
         };
-        let order = match k.get("sortOrder").map(text).as_deref() {
-            Some("descend" | "descending") => Order::Descending,
-            // A value list name sorts by it in FileMaker; ascending here.
-            _ => Order::Ascending,
-        };
         keys.push((key, order));
     }
-    Ok(keys)
+    Ok((keys, None))
 }
 
 /// The `data` and `dataInfo` of a found set, after the sort and the
@@ -1276,26 +1508,33 @@ fn page(
         Err(NO_MATCH) => (NO_MATCH, Vec::new()),
         Err(c) => return Err(c),
     };
-    if let Some(w) = scripts.run(db, file, "presort", sh, &found)?
-        && w.layout == sh.id
-    {
-        found = w.found;
+    scripts.run_on(db, file, "presort", sh, &mut found)?;
+    let (keys, by_id) = sort_keys(db, sh, p)?;
+    if let Some(descending) = by_id {
+        // Records are kept in the order of their ids.
+        found.sort_unstable();
+        if descending {
+            found.reverse();
+        }
     }
-    let keys = sort_keys(db, sh, p)?;
     if !keys.is_empty() {
         engine::sort_from(db, sh.home, &mut found, &keys);
     }
-    if let Some(w) = scripts.run(db, file, "", sh, &found)?
-        && w.layout == sh.id
-    {
-        found = w.found;
-    }
+    scripts.run_on(db, file, "", sh, &mut found)?;
+    found.retain(|&r| viewable(db, sh.table, r));
     let offset = number(p, "offset", 1)?.max(1);
     let limit = number(p, "limit", 100)?;
     let out_shape = match p.get("layout.response").map(text) {
         Some(n) if !n.is_empty() => shape(db, &n)?,
         _ => shape(db, &sh.name)?,
     };
+    // The found set means nothing in another table (code to verify).
+    if out_shape.table != sh.table {
+        return Err(LAYOUT_MISSING);
+    }
+    if db.layout_records(out_shape.id) == fmp12::security::NO_ACCESS {
+        return Err(RECORD_DENIED);
+    }
     let data: Vec<Json> = found
         .iter()
         .skip(offset - 1)
@@ -1342,6 +1581,16 @@ fn requests(db: &Database, sh: &Shape, p: &Json, dates: u8) -> R<Vec<engine::Req
                 engine::related_key(to, f)
             };
             let t = db.table_of(to).map_or(0, |t| t.id);
+            searchable(db, t, f)?;
+            // Refused, not left out of the find (public Claris
+            // documentation; the code to verify).
+            if db
+                .table(t)
+                .and_then(|t| t.field(f))
+                .is_some_and(|f| f.def.global())
+            {
+                return Err(BAD_CRITERIA);
+            }
             r.criteria
                 .push((key, find_dated(db, data_type(db, t, f), dates, &text(v))));
         }
@@ -1447,15 +1696,18 @@ fn new_related(
     Err(RECORD_MISSING)
 }
 
-/// "Field cannot be modified" (201) for a field with "Prohibit
-/// modification of value during data entry", unless `prohibitmode` is
-/// `script`.
-fn prohibited(db: &Database, table: u32, field: u32, user_mode: bool) -> R<()> {
+/// "Field cannot be modified" (201) for a calculation or summary field,
+/// and for one with "Prohibit modification of value during data entry"
+/// unless `prohibitmode` is `script`.
+pub(crate) fn prohibited(db: &Database, table: u32, field: u32, user_mode: bool) -> R<()> {
     let locked = db
         .table(table)
         .and_then(|t| t.field(field))
-        .is_some_and(|f| f.def.prohibit_modification());
-    if user_mode && locked {
+        .is_some_and(|f| {
+            matches!(f.kind, FieldKind::Calculated | FieldKind::Summary)
+                || user_mode && f.def.prohibit_modification()
+        });
+    if locked {
         return Err(FIELD_LOCKED);
     }
     Ok(())
@@ -1482,8 +1734,17 @@ fn edit_of(edits: &mut Vec<Edit>, t: u32, x: usize, new: bool) -> &mut Vec<(u32,
 /// or a list of them), and `portalData` rows (with `recordId`, and
 /// `modId` checked when given: that related record; without: a new
 /// related record). Validation unless `options.entrymode` is `script`.
-/// Returns the record's index after the deletions.
-fn write_record(db: &mut Database, sh: &Shape, r: usize, p: &Json, dates: u8) -> R<usize> {
+/// Fields must be on the layout. `created`: the record is this request's.
+/// Returns the record's index after the deletions, and whether its own
+/// fields were written.
+fn write_record(
+    db: &mut Database,
+    sh: &Shape,
+    r: usize,
+    p: &Json,
+    dates: u8,
+    created: bool,
+) -> R<(usize, bool)> {
     let main = record_id(db, sh.table, r).0;
     let fields = match p.get("fieldData") {
         Some(Json::Object(m)) => m.clone(),
@@ -1498,7 +1759,7 @@ fn write_record(db: &mut Database, sh: &Shape, r: usize, p: &Json, dates: u8) ->
         .pointer("/options/prohibitmode")
         .map(text)
         .is_some_and(|m| m.eq_ignore_ascii_case("script"));
-    let mut edits: Vec<Edit> = vec![(sh.table, r, true, Vec::new())];
+    let mut edits: Vec<Edit> = vec![(sh.table, r, created, Vec::new())];
     let mut delete: Vec<String> = Vec::new();
     let mut refs = Vec::new();
     for (k, v) in &fields {
@@ -1521,6 +1782,9 @@ fn write_record(db: &mut Database, sh: &Shape, r: usize, p: &Json, dates: u8) ->
                 (to, f, rep, Some(id))
             }
         };
+        if !sh.shows(to, f) {
+            return Err(FIELD_MISSING);
+        }
         if to == sh.home && id.is_none() {
             prohibited(db, sh.table, f, user_mode)?;
             let s = stored(db, sh.table, f, v, dates);
@@ -1531,7 +1795,8 @@ fn write_record(db: &mut Database, sh: &Shape, r: usize, p: &Json, dates: u8) ->
     }
     // The record's own fields first: related records are found, or made,
     // through its keys as this request sets them.
-    if !edits[0].3.is_empty() {
+    let mut written = !edits[0].3.is_empty();
+    if written {
         db.set_values(sh.table, r, &std::mem::take(&mut edits[0].3));
         denied(db)?;
     }
@@ -1559,11 +1824,7 @@ fn write_record(db: &mut Database, sh: &Shape, r: usize, p: &Json, dates: u8) ->
                 let portal = sh
                     .portals
                     .iter()
-                    .find(|x| {
-                        x.name == *name
-                            || x.object == *name
-                            || to_name(db, x.to).eq_ignore_ascii_case(name)
-                    })
+                    .find(|x| x.called(name))
                     .ok_or(FIELD_MISSING)?;
                 let Json::Array(rows) = rows else {
                     return Err(BAD_PARAMETER);
@@ -1603,7 +1864,7 @@ fn write_record(db: &mut Database, sh: &Shape, r: usize, p: &Json, dates: u8) ->
                         // Unqualified names are fields of the portal's table.
                         let home = if k.contains("::") { sh.home } else { portal.to };
                         let (to, f, rep) = field_ref(db, home, k)?;
-                        if db.table_of(to).map(|x| x.id) != Some(t) {
+                        if to != portal.to || !sh.shows(to, f) {
                             return Err(FIELD_MISSING);
                         }
                         prohibited(db, t, f, user_mode)?;
@@ -1619,10 +1880,12 @@ fn write_record(db: &mut Database, sh: &Shape, r: usize, p: &Json, dates: u8) ->
         .pointer("/options/entrymode")
         .map(text)
         .is_some_and(|m| m.eq_ignore_ascii_case("script"));
+    // The record itself again, through another occurrence of its table.
+    written |= !edits[0].3.is_empty();
     for (i, (t, x, new, values)) in edits.iter().enumerate() {
-        // The layout's record is written even with no values (stamps);
-        // its commit is the caller's.
-        if i > 0 && values.is_empty() && !new {
+        // An empty `fieldData` leaves the layout's record alone (public
+        // Claris documentation); its commit is the caller's.
+        if values.is_empty() && !new && !(i == 0 && written) {
             continue;
         }
         db.set_values(*t, *x, values);
@@ -1640,7 +1903,7 @@ fn write_record(db: &mut Database, sh: &Shape, r: usize, p: &Json, dates: u8) ->
         let to = sh
             .portals
             .iter()
-            .find(|x| x.object == name || x.name == name)
+            .find(|x| x.name == name)
             .map(|x| x.to)
             .or_else(|| {
                 db.occurrences
@@ -1656,7 +1919,7 @@ fn write_record(db: &mut Database, sh: &Shape, r: usize, p: &Json, dates: u8) ->
             return Err(RECORD_DENIED);
         }
     }
-    record_index(db, sh.table, &main.to_string())
+    Ok((record_index(db, sh.table, &main.to_string())?, written))
 }
 
 /// An entry of the layout or script list, in list order.
@@ -1706,6 +1969,8 @@ fn layouts_list(db: &Database) -> Json {
                 Some(Entry::Folder(l.name.clone()))
             } else if l.flags & setup::FOLDER_END != 0 {
                 Some(Entry::End)
+            } else if db.layout_access(l.id) == fmp12::security::NO_ACCESS {
+                None
             } else if l.is_layout() {
                 Some(Entry::Item(json!({
                     "name": l.name,
@@ -1719,8 +1984,12 @@ fn layouts_list(db: &Database) -> Json {
     json!({ "layouts": nest(entries, "folderLayoutNames") })
 }
 
-fn scripts_list(file: &fmp12::File) -> R<Json> {
-    let list = fmp12::scripts::scripts(file).map_err(|_| UNSUPPORTED)?;
+fn scripts_list(db: &Database, file: &fmp12::File) -> R<Json> {
+    let mut list = fmp12::scripts::scripts(file).map_err(|_| UNSUPPORTED)?;
+    // Folders and their ends stay: they hold the tree together.
+    list.retain(|s| {
+        s.is_folder() || s.options & 2 != 0 || db.script_access(s.id) != fmp12::security::NO_ACCESS
+    });
     Ok(scripts_json(&list))
 }
 
@@ -1877,6 +2146,12 @@ fn value_list_entries(db: &Database, vl: &fmp12::valuelists::ValueList) -> Vec<(
     out
 }
 
+/// The account may use value list `id`.
+fn list_access(db: &Database, id: u32) -> bool {
+    db.session()
+        .is_none_or(|s| s.privileges().value_list(id) != fmp12::security::NO_ACCESS)
+}
+
 fn metadata(db: &Database, sh: &Shape) -> Json {
     let fields: Vec<Json> = sh.fields.iter().map(|n| field_meta(db, n)).collect();
     let portals: Map<String, Json> = sh
@@ -1895,6 +2170,7 @@ fn metadata(db: &Database, sh: &Shape) -> Json {
     {
         if let Some(id) = n.value_list
             && !ids.contains(&id)
+            && list_access(db, id)
         {
             ids.push(id);
         }
@@ -1943,7 +2219,8 @@ pub(crate) fn form_part<'b>(
     while let Some(at) = find(rest, &delim) {
         rest = &rest[at + delim.len()..];
         let part = rest.strip_prefix(b"\r\n")?;
-        let end = find(part, &delim).unwrap_or(part.len());
+        // No closing boundary: the body was cut short.
+        let end = find(part, &delim)?;
         let part = &part[..end];
         let head_end = find(part, b"\r\n\r\n")?;
         let head = String::from_utf8_lossy(&part[..head_end]);
@@ -1993,6 +2270,19 @@ pub(crate) fn base_url(req: &Req) -> String {
     format!("{}://{host}", if req.tls { "https" } else { "http" })
 }
 
+/// The scripts of a write, after it: `script.presort`, then `script`
+/// (public Claris documentation).
+fn after(
+    sc: &mut Scripts,
+    db: &mut Database,
+    file: &fmp12::File,
+    sh: &Shape,
+    mut found: Vec<usize>,
+) -> R<()> {
+    sc.run_on(db, file, "presort", sh, &mut found)?;
+    sc.run(db, file, "", sh, &found).map(|_| ())
+}
+
 /// The calls of a logged-in session under `/databases/{db}/`.
 fn call(cfg: &Config, req: &Req, token: &str, s: &Session, rest: &[&str], p: &Json) -> Reply {
     let cx = Cx {
@@ -2012,7 +2302,7 @@ fn call(cfg: &Config, req: &Req, token: &str, s: &Session, rest: &[&str], p: &Js
     let ok = |r: R<Json>| done(r.map(|j| (0, j)));
     match (req.method, rest) {
         ("GET", ["layouts"]) => ok(run(cfg, s, |db, _| Ok(layouts_list(db)))),
-        ("GET", ["scripts"]) => ok(run(cfg, s, |_, file| scripts_list(file))),
+        ("GET", ["scripts"]) => ok(run(cfg, s, |db, file| scripts_list(db, file))),
         ("GET", ["layouts", l] | ["layouts", l, "metadata"]) => {
             ok(run(cfg, s, |db, _| Ok(metadata(db, &shape(db, l)?))))
         }
@@ -2030,7 +2320,7 @@ fn call(cfg: &Config, req: &Req, token: &str, s: &Session, rest: &[&str], p: &Js
         ("GET", ["layouts", l, "records", id]) => done(run(cfg, s, |db, file| {
             let sh = shape(db, l)?;
             let mut sc = Scripts::new(p);
-            let r = record_index(db, sh.table, id)?;
+            let r = open_record(db, sh.table, id)?;
             sc.run(db, file, "prerequest", &sh, &[r])?;
             let r = record_index(db, sh.table, id)?;
             let (code, j) = page(&cx, db, file, &sh, Ok(vec![r]), p, &mut sc)?;
@@ -2047,50 +2337,52 @@ fn call(cfg: &Config, req: &Req, token: &str, s: &Session, rest: &[&str], p: &Js
         })),
         ("POST", ["layouts", l, "records"]) => ok(run(cfg, s, |db, file| {
             let sh = shape(db, l)?;
+            writable(db, &sh)?;
             let mut sc = Scripts::new(p);
             sc.run(db, file, "prerequest", &sh, &[])?;
             let r = db.new_record(sh.table);
             denied(db)?;
             let r = r.ok_or(RECORD_DENIED)?;
-            let r = write_record(db, &sh, r, p, cx.dates)?;
+            let (r, _) = write_record(db, &sh, r, p, cx.dates, true)?;
             let (id, m) = record_id(db, sh.table, r);
-            sc.run(db, file, "", &sh, &[r])?;
+            after(&mut sc, db, file, &sh, vec![r])?;
             Ok(sc.into(json!({"recordId": id.to_string(), "modId": m.to_string()})))
         })),
         ("PATCH", ["layouts", l, "records", id]) => ok(run(cfg, s, |db, file| {
             let sh = shape(db, l)?;
+            writable(db, &sh)?;
             let mut sc = Scripts::new(p);
-            let r = record_index(db, sh.table, id)?;
+            let r = open_record(db, sh.table, id)?;
             sc.run(db, file, "prerequest", &sh, &[r])?;
             let r = record_index(db, sh.table, id)?;
-            if let Some(want) = p.get("modId").map(text).filter(|m| !m.is_empty())
-                && want.trim().parse::<u32>().ok() != Some(record_id(db, sh.table, r).1)
-            {
-                return Err(MOD_ID);
+            check_mod_id(db, sh.table, r, p)?;
+            let (r, written) = write_record(db, &sh, r, p, cx.dates, false)?;
+            if written {
+                db.commit_record(sh.table, r);
             }
-            let r = write_record(db, &sh, r, p, cx.dates)?;
-            db.commit_record(sh.table, r);
             let m = record_id(db, sh.table, r).1;
-            sc.run(db, file, "", &sh, &[r])?;
+            after(&mut sc, db, file, &sh, vec![r])?;
             Ok(sc.into(json!({"modId": m.to_string()})))
         })),
         ("POST", ["layouts", l, "records", id]) => ok(run(cfg, s, |db, file| {
             let sh = shape(db, l)?;
+            writable(db, &sh)?;
             let mut sc = Scripts::new(p);
-            let r = record_index(db, sh.table, id)?;
+            let r = open_record(db, sh.table, id)?;
             sc.run(db, file, "prerequest", &sh, &[r])?;
             let r = record_index(db, sh.table, id)?;
             let n = db.duplicate_record(sh.table, r);
             denied(db)?;
             let n = n.ok_or(RECORD_DENIED)?;
             let (nid, m) = record_id(db, sh.table, n);
-            sc.run(db, file, "", &sh, &[n])?;
+            after(&mut sc, db, file, &sh, vec![n])?;
             Ok(sc.into(json!({"recordId": nid.to_string(), "modId": m.to_string()})))
         })),
         ("DELETE", ["layouts", l, "records", id]) => ok(run(cfg, s, |db, file| {
             let sh = shape(db, l)?;
+            writable(db, &sh)?;
             let mut sc = Scripts::new(p);
-            let r = record_index(db, sh.table, id)?;
+            let r = open_record(db, sh.table, id)?;
             sc.run(db, file, "prerequest", &sh, &[r])?;
             let r = record_index(db, sh.table, id)?;
             let gone = db.delete_record(sh.table, r);
@@ -2098,15 +2390,15 @@ fn call(cfg: &Config, req: &Req, token: &str, s: &Session, rest: &[&str], p: &Js
             if gone.is_empty() {
                 return Err(RECORD_DENIED);
             }
-            sc.run(db, file, "", &sh, &[])?;
+            after(&mut sc, db, file, &sh, Vec::new())?;
             Ok(sc.into(json!({})))
         })),
         ("POST", ["layouts", l, "records", id, "containers", field, rep @ ..])
             if rep.len() <= 1 =>
         {
             let rep = match rep.first().map(|r| r.parse::<u32>()) {
-                None => 1,
-                Some(Ok(r)) if r >= 1 => r,
+                None => None,
+                Some(Ok(r)) if r >= 1 => Some(r),
                 _ => return fail(BAD_PARAMETER),
             };
             let Some((name, data)) =
@@ -2122,15 +2414,21 @@ fn call(cfg: &Config, req: &Req, token: &str, s: &Session, rest: &[&str], p: &Js
             });
             ok(run(cfg, s, |db, _| {
                 let sh = shape(db, l)?;
-                let r = record_index(db, sh.table, id)?;
-                let (to, f, _) = field_ref(db, sh.home, field)?;
-                let is_container = db
+                writable(db, &sh)?;
+                let r = open_record(db, sh.table, id)?;
+                check_mod_id(db, sh.table, r, p)?;
+                let (to, f, named) = field_ref(db, sh.home, field)?;
+                let rep = rep.unwrap_or(named);
+                let fits = db
                     .table(sh.table)
                     .and_then(|t| t.field(f))
-                    .is_some_and(|x| x.data_type == DataType::Container);
-                if to != sh.home || !is_container {
+                    .is_some_and(|x| {
+                        x.data_type == DataType::Container && rep <= engine::repetitions(x)
+                    });
+                if to != sh.home || !sh.shows(to, f) || !fits {
                     return Err(FIELD_MISSING);
                 }
+                prohibited(db, sh.table, f, true)?;
                 db.insert_file(sh.table, r, f, rep, &name, data.to_vec());
                 denied(db)?;
                 db.commit_record(sh.table, r);
@@ -2146,7 +2444,7 @@ fn call(cfg: &Config, req: &Req, token: &str, s: &Session, rest: &[&str], p: &Js
         ("GET", ["layouts", l, "script", name]) => ok(run(cfg, s, |db, file| {
             let sh = shape(db, l)?;
             let mut eng = scripts::engine(file)?;
-            let id = eng.script_named(name).ok_or(SCRIPT_MISSING)?;
+            let id = script_id(db, &eng, name)?;
             let param = p.get("script.param").map(text).unwrap_or_default();
             let mut w = Window::new(db, sh.id);
             w.found = (0..db.table(sh.table).map_or(0, |t| t.records.len())).collect();
@@ -2179,9 +2477,13 @@ fn call(cfg: &Config, req: &Req, token: &str, s: &Session, rest: &[&str], p: &Js
                         .ok_or(FIELD_MISSING)?;
                     let t = db.table_of(to).ok_or(FIELD_MISSING)?;
                     let (tid, f) = match t.field_by_name(fname) {
-                        Some(f) if f.def.global() => (t.id, f.id),
+                        Some(f) if f.def.global() && rep <= engine::repetitions(f) => (t.id, f.id),
                         _ => return Err(FIELD_MISSING),
                     };
+                    prohibited(db, tid, f, false)?;
+                    if db.field_access(tid, f) != fmp12::security::MODIFIABLE {
+                        return Err(FIELD_LOCKED);
+                    }
                     let st = stored(db, tid, f, v, date_formats(p)?);
                     out.push((tid, engine::rep_key(f, rep), st));
                 }
@@ -2270,6 +2572,7 @@ pub fn stream(cfg: &Config, target: &str) -> Reply {
         let r = db
             .table(table)
             .and_then(|t| t.records.iter().position(|x| x.id == record))
+            .filter(|&r| db.can_see(table, r, f))
             .ok_or(RECORD_MISSING)?;
         // ponytail: every external file is read, as a fresh load did;
         // read the one asked for if container folders grow large.

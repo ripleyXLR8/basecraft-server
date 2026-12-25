@@ -204,7 +204,14 @@ fn connection(link: &Link, config: &Arc<Config>) -> io::Result<()> {
                 w.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
             }
             let mut body = Vec::new();
-            (&mut r).take(len).read_to_end(&mut body)?;
+            let n = (&mut r).take(len).read_to_end(&mut body)?;
+            // A body cut short is not acted on.
+            if n as u64 != len {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "request body cut short",
+                ));
+            }
             eprintln!("https {} {}", req.method, dataapi::loggable(&req.path));
             let dreq = dataapi::Req {
                 method: &req.method,

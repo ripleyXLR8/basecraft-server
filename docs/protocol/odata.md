@@ -10,7 +10,7 @@ Sources: the public Claris documentation (Claris FileMaker OData API Guide) and 
 - The account's privilege set must have the extended privilege `fmodata` ("Access via OData").
 - No credentials, a wrong password or an unknown file: 401 with `WWW-Authenticate: Basic`, error 212.
 - A valid account whose set lacks `fmodata`: 403, error 9.
-- The request then runs as that account, with its record and field privileges, on the file's shared database; changes are saved and announced to FileMaker Pro clients, as Data API changes are.
+- The request then runs as that account, with its record and field privileges (reads included: fields it may not see are `null`, records it may not view are left out, `$orderby` on such a field gets 202, a script without access 9; the exact forms to verify), on the file's shared database; changes are saved and announced to FileMaker Pro clients, as Data API changes are.
 - OAuth and Claris ID tokens are not supported.
 
 ## 2. URLs
