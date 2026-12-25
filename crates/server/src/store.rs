@@ -61,6 +61,10 @@ pub struct Store {
     pub(crate) file: std::sync::Arc<fmp12::File>,
     pub entries: Vec<Entry>,
     pub security: Security,
+    /// The keys of the base tables, as `[3].[16].[5]` spells them.
+    pub table_keys: BTreeSet<Vec<u8>>,
+    /// The scripts set to run with full access privileges.
+    pub elevated: Vec<u32>,
     /// `[2]` key 254, which the LOGIN key mixes in (authentication.md §3.2).
     pub file_value: u32,
     /// False when a rewrite could lose data (leaves the index does not reach).
@@ -200,6 +204,8 @@ impl Store {
             file: std::sync::Arc::new(file),
             entries: Vec::new(),
             security: Security::default(),
+            table_keys: BTreeSet::new(),
+            elevated: Vec::new(),
             file_value: 0,
             writable: false,
             allocated: BTreeMap::new(),
@@ -223,6 +229,8 @@ impl Store {
             file: std::sync::Arc::new(blank),
             entries: Vec::new(),
             security: Security::default(),
+            table_keys: BTreeSet::new(),
+            elevated: Vec::new(),
             file_value: 0,
             writable: false,
             allocated: BTreeMap::new(),
@@ -243,6 +251,27 @@ impl Store {
         self.writable = self.file.unreached_leaves() == 0;
         self.indexes.clear();
         self.security = Security::load(&self.file).map_err(|e| e.to_string())?;
+        self.table_keys.clear();
+        self.elevated.clear();
+        for e in &self.entries {
+            let path: Vec<&[u8]> = e.path.iter().map(Vec::as_slice).collect();
+            match path[..] {
+                [[3], [16], [5], t] => {
+                    self.table_keys.insert(t.to_vec());
+                }
+                // Key F1: the script's flags.
+                [[17], [5], id] => {
+                    if let Ok([Chunk::Kv { key: 0xF1, data }]) =
+                        fmp12::chunk::parse(&e.item).as_deref()
+                        && let Ok(f) = <[u8; 8]>::try_from(*data)
+                        && u64::from_be_bytes(f) & fmstore::scripts::F1_FULL_ACCESS != 0
+                    {
+                        self.elevated.extend(key_int(id));
+                    }
+                }
+                _ => {}
+            }
+        }
         self.file_value = self
             .value(&[vec![2]], 254)
             .and_then(|v| v.try_into().ok())
@@ -777,8 +806,14 @@ impl Store {
     }
 
     /// Whether the file has the record `rec` (`[T].[5].[R]`), and the
-    /// fields whose stored value `uploads` would change in it.
-    pub fn changed_fields(&self, uploads: &[Entry], rec: &[Vec<u8>]) -> (bool, BTreeSet<u32>) {
+    /// fields whose stored value `uploads` would change in it. `defs`: the
+    /// table's fields.
+    pub fn changed_fields(
+        &self,
+        uploads: &[Entry],
+        rec: &[Vec<u8>],
+        defs: &BTreeMap<u32, fmp12::schema::Field>,
+    ) -> (bool, BTreeSet<u32>) {
         let old: BTreeMap<_, _> = fmstore::tree::scan_under(self.file.bytes(), rec)
             .unwrap_or_default()
             .into_iter()
@@ -795,7 +830,7 @@ impl Store {
             .filter_map(|(k, _)| fmstore::record::parse_field_key(k.full.get(rec.len())?))
             .map(|(f, _)| u32::from(f))
             // Not a field: the record's own values, its count among them.
-            .filter(|&f| key_int(&rec[0]).is_some_and(|t| self.field(t, f).is_some()))
+            .filter(|f| defs.contains_key(f))
             .collect();
         (!old.is_empty(), fields)
     }

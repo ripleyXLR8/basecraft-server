@@ -129,12 +129,16 @@ impl Outbox {
     }
 
     /// Writes to `link`. After a failure (the write timeout included) part
-    /// of the message may be out: the connection ends there.
+    /// of the message may be out: the connection ends there. The session
+    /// may have moved to another connection meanwhile, which stays.
     fn write(&self, link: &Link, b: &[u8]) -> io::Result<()> {
         let mut w = link;
         w.write_all(b).inspect_err(|_| {
             let _ = link.socket().shutdown(std::net::Shutdown::Both);
-            self.detach();
+            if let Ok(mut s) = self.state.lock() {
+                s.stream
+                    .take_if(|l| std::ptr::eq(l.socket(), link.socket()));
+            }
         })
     }
 
@@ -257,6 +261,25 @@ mod tests {
         let e = outbox.send(&[0]).map_err(|e| e.kind());
         assert_eq!(e, Err(io::ErrorKind::NotConnected));
         drop(stuck);
+    }
+
+    /// A write that fails on the old connection leaves the one the session
+    /// was resumed on.
+    #[test]
+    fn failed_write_keeps_the_new_connection() {
+        use std::net::{TcpListener, TcpStream};
+        let ok = |r: io::Result<TcpStream>| r.unwrap_or_else(|e| panic!("{e}"));
+        let l = TcpListener::bind("127.0.0.1:0").unwrap_or_else(|e| panic!("{e}"));
+        let link = || {
+            let client = ok(l.local_addr().and_then(TcpStream::connect));
+            (client, Link::Plain(Arc::new(ok(l.accept().map(|x| x.0)))))
+        };
+        let ((_a, old), (_b, new)) = (link(), link());
+        let outbox = Outbox::default();
+        outbox.attach(new, 1);
+        let _ = old.socket().shutdown(std::net::Shutdown::Both);
+        assert!(outbox.write(&old, &[0]).is_err());
+        assert!(outbox.send(&[0]).is_ok());
     }
 
     #[test]

@@ -1277,6 +1277,34 @@ fn layout_and_script_access() {
     assert_eq!(code(&get("layouts/Contacts/records")), "105");
     let _ = std::fs::remove_dir_all(dir);
 
+    // Every record right, on a layout whose records have no access: the
+    // layout is there, its records are not.
+    let (dir, host) = view_fixture("dataapi-norecords", |set| {
+        set.records = Some(security::RecordAccess::ALL);
+        set.set_item(
+            security::LAYOUTS,
+            None,
+            security::MODIFIABLE,
+            security::NO_ACCESS,
+        );
+    });
+    let h = Http {
+        addr: serve(host, 1 << 20).0,
+    };
+    let auth = login(&h);
+    let lay = format!("{DB}/layouts/Contacts");
+    let find = json!({"query": [{"Name": "Ada"}]});
+    for (m, p, b, want) in [
+        ("GET", lay.clone(), None, "0"),
+        ("GET", format!("{lay}/records"), None, "9"),
+        ("GET", format!("{lay}/records/1"), None, "9"),
+        ("POST", format!("{lay}/_find"), Some(find), "9"),
+    ] {
+        let (_, j) = h.json(m, &p, &auth, b);
+        assert_eq!(code(&j), want, "{m} {p}: {j}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+
     // Every record right, on a layout whose records are view only.
     let (dir, host) = view_fixture("dataapi-viewonly", |set| {
         set.records = Some(security::RecordAccess::ALL);

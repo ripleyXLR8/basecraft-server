@@ -674,6 +674,16 @@ fn editable(db: &Database, name: &str) -> R<Shape> {
     }
 }
 
+/// The layout for a request that reads records through it: refused when
+/// the account has no access to them there (the code is to verify).
+fn readable(db: &Database, name: &str) -> R<Shape> {
+    let sh = shape(db, name)?;
+    match db.layout_records(sh.id) {
+        fmp12::security::NO_ACCESS => Err(NO_PRIVILEGE),
+        _ => Ok(sh),
+    }
+}
+
 /// A layout the account has no access to is missing.
 fn shape(db: &Database, name: &str) -> R<Shape> {
     let usable = |l: &&fmp12::layouts::Layout| {
@@ -1312,8 +1322,8 @@ fn page(
     let offset = number(p, "offset", 1)?.max(1);
     let limit = number(p, "limit", 100)?;
     let out_shape = match p.get("layout.response").map(text) {
-        Some(n) if !n.is_empty() => shape(db, &n)?,
-        _ => shape(db, &sh.name)?,
+        Some(n) if !n.is_empty() => readable(db, &n)?,
+        _ => readable(db, &sh.name)?,
     };
     let data: Vec<Json> = found
         .iter()
@@ -2039,7 +2049,7 @@ fn call(cfg: &Config, req: &Req, token: &str, s: &Session, rest: &[&str], p: &Js
             ok(run(cfg, s, |db, _| Ok(metadata(db, &shape(db, l)?))))
         }
         ("GET", ["layouts", l, "records"]) => done(run(cfg, s, |db, file| {
-            let sh = shape(db, l)?;
+            let sh = readable(db, l)?;
             let mut sc = Scripts::new(p);
             let all = |db: &Database| -> Vec<usize> {
                 (0..db.table(sh.table).map_or(0, |t| t.records.len())).collect()
@@ -2050,7 +2060,7 @@ fn call(cfg: &Config, req: &Req, token: &str, s: &Session, rest: &[&str], p: &Js
             Ok((code, sc.into(j)))
         })),
         ("GET", ["layouts", l, "records", id]) => done(run(cfg, s, |db, file| {
-            let sh = shape(db, l)?;
+            let sh = readable(db, l)?;
             let mut sc = Scripts::new(p);
             let r = record_index(db, sh.table, id)?;
             sc.run(db, file, "prerequest", &sh, &[r])?;
@@ -2059,7 +2069,7 @@ fn call(cfg: &Config, req: &Req, token: &str, s: &Session, rest: &[&str], p: &Js
             Ok((code, sc.into(j)))
         })),
         ("POST", ["layouts", l, "_find"]) => done(run(cfg, s, |db, file| {
-            let sh = shape(db, l)?;
+            let sh = readable(db, l)?;
             let mut sc = Scripts::new(p);
             sc.run(db, file, "prerequest", &sh, &[])?;
             let reqs = requests(db, &sh, p, cx.dates)?;

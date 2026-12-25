@@ -232,6 +232,9 @@ fn unsigned(config: &Config, req: &dataapi::Req) -> Option<dataapi::Reply> {
 fn connection(link: &Link, config: &Arc<Config>) -> io::Result<()> {
     let mut r = BufReader::new(link);
     let mut w = link;
+    let from = link.socket().peer_addr()?.ip();
+    // Requests refused for their session key.
+    let mut unknown = 0;
     while let Some(req) = read_head(&mut r, HEAD_TIME)? {
         let refuse = |status: u16| dataapi::Reply {
             status,
@@ -263,10 +266,7 @@ fn connection(link: &Link, config: &Arc<Config>) -> io::Result<()> {
             );
             return send(&mut w, &refuse(413), true);
         }
-        let local = link
-            .socket()
-            .peer_addr()
-            .is_ok_and(|a| a.ip().is_loopback());
+        let local = from.is_loopback();
         if req.path == crate::tunnel::PATH {
             return tunnel(link, r, &req, config);
         }
@@ -334,11 +334,13 @@ fn connection(link: &Link, config: &Arc<Config>) -> io::Result<()> {
         let key = req.header("X-FMS-Session-Key").unwrap_or_default();
         // The session key is the connection id (high 32 bits) and the
         // header session id: only a live session logged in to a file may
-        // use this port.
+        // use this port, from the address it was opened from.
         let files: Vec<u32> = key
             .parse::<u64>()
             .ok()
-            .and_then(|k| config.live.lock().ok()?.get(&((k >> 32) as u32)).cloned())
+            .map(|k| (k >> 32) as u32)
+            .filter(|&id| config.issued_to(id, from))
+            .and_then(|id| config.live.lock().ok()?.get(&id).cloned())
             .map(|s| crate::lock(&s).files())
             .unwrap_or_default()
             .into_iter()
@@ -351,10 +353,13 @@ fn connection(link: &Link, config: &Arc<Config>) -> io::Result<()> {
             dataapi::loggable(&req.path)
         );
         if files.is_empty() {
-            if len > UNSIGNED_BODY {
+            unknown += 1;
+            if len <= UNSIGNED_BODY {
+                discard(&mut r, len)?;
+            }
+            if len > UNSIGNED_BODY || unknown >= crate::MAX_UNKNOWN {
                 return send(&mut w, &refuse(403), true);
             }
-            discard(&mut r, len)?;
             respond(&mut w, "403 Forbidden", 1, "")?;
             continue;
         }
@@ -531,9 +536,10 @@ fn json(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-/// The database folder and the hosted files, as FileMaker Server lists
-/// them: the session's own `files`, or every file when "Filter databases"
-/// is off (docs/admin/security.md §2.4).
+/// The database folder and the hosted files, in FileMaker Server's format.
+/// It lists one entry per hosted file (containers.md §6); here only the
+/// session's own `files`, unless "Filter databases" is off
+/// (docs/admin/security.md §2.4): this server's own choice.
 fn file_list(config: &Config, files: &[u32]) -> String {
     let entry = |path: &str, sub: bool| {
         format!(

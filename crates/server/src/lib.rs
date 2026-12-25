@@ -121,6 +121,14 @@ pub struct Config {
 }
 
 impl Config {
+    /// Whether the session of connection id `id` was opened from address
+    /// `from`: on both ports, a request from elsewhere may not quote it.
+    fn issued_to(&self, id: u32, from: IpAddr) -> bool {
+        self.addresses
+            .lock()
+            .is_ok_and(|a| a.get(&id) == Some(&from.to_canonical()))
+    }
+
     pub fn new(server_name: String, host: Arc<hosting::Host>) -> Self {
         // ponytail: a new id per run; persist it once the server has a data folder.
         let server_id = format!("{:016X}{:016X}", random_u64(), random_u64());
@@ -800,13 +808,7 @@ impl Connection {
         if self.active == Some(id) {
             return Some(self.session.clone());
         }
-        let from = self
-            .config
-            .addresses
-            .lock()
-            .ok()
-            .and_then(|a| a.get(&id).copied());
-        if from != Some(self.peer.ip().to_canonical()) {
+        if !self.config.issued_to(id, self.peer.ip()) {
             eprintln!(
                 "{} warning: connection id {id:08x} is unknown from this address: refused",
                 self.peer

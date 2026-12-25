@@ -199,10 +199,9 @@ const EDIT: fn(&RecordAccess) -> Level = |a| a.edit;
 const DELETE: fn(&RecordAccess) -> Level = |a| a.delete;
 
 /// Whether the account may do one of `actions` on records of `table`, and
-/// change `fields` there. FileMaker Pro makes these checks itself; the
-/// host does not rely on it. An action limited by a calculation passes.
-/// Values the file enters by itself may go into a field the account
-/// cannot modify. What FileMaker Server checks here is (to verify).
+/// change `fields` there. The host does not rely on the client for this
+/// (what FileMaker Pro and FileMaker Server check is to verify). An action
+/// limited by a calculation passes.
 // ponytail: limiting calculations are not evaluated, and reads are not
 // filtered; both need the record's values at each command.
 fn may(
@@ -217,35 +216,37 @@ fn may(
         return true;
     }
     // Only a base table holds records: no other node of the file.
-    let node = [vec![3], vec![16], vec![5], table.to_vec()];
-    let Some(t) = fmp12::save::key_int(table).filter(|_| st.entries.iter().any(|e| e.path == node))
-    else {
+    let Some(t) = fmp12::save::key_int(table).filter(|_| st.table_keys.contains(table)) else {
         return false;
     };
     let set = l.privileges();
     let access = set.table(t);
     let allowed = actions.iter().any(|a| a(&access) != Level::No)
-        && fields.iter().all(|&f| {
-            set.field(t, f) == MODIFIABLE || st.field(t, f).is_some_and(|d| enters_itself(&d))
-        });
-    // A script set to run with full access privileges runs in FileMaker
-    // Pro, which then sends its changes as the account's own.
-    allowed
-        || fmstore::scripts::read_scripts(st.file.bytes()).is_ok_and(|m| {
-            m.iter()
-                .any(|(id, s)| s.full_access() && set.script(*id) != NO_ACCESS)
-        })
+        && fields.iter().all(|&f| set.field(t, f) == MODIFIABLE);
+    // A client running a script set to run with full access privileges is
+    // taken to send the script's changes as the account's own (to verify).
+    allowed || st.elevated.iter().any(|&id| set.script(id) != NO_ACCESS)
 }
 
-/// A field whose value can change without the user typing it.
-fn enters_itself(f: &fmp12::schema::Field) -> bool {
+/// A field whose value can change without the user typing it, in a new
+/// record or in one the file has: the account needs no right on it. The
+/// value itself is not checked.
+fn enters_itself(f: &fmp12::schema::Field, new: bool) -> bool {
+    use fmp12::schema::AutoStamp::*;
     f.kind() != fmp12::schema::FieldKind::Normal
-        || f.auto_stamp().is_some()
-        || f.auto_serial()
         || f.auto_lookup()
-        || f.auto_constant()
         || f.auto_calculation()
         || f.auto_last_visited()
+        || match f.auto_stamp() {
+            Some(
+                ModificationDate
+                | ModificationTime
+                | ModificationTimestamp
+                | ModificationName
+                | ModificationAccountName,
+            ) => true,
+            stamp => new && (stamp.is_some() || f.auto_serial() || f.auto_constant()),
+        }
 }
 
 /// The error-information block left in upload and commit replies
@@ -747,7 +748,12 @@ fn upload_binary(f: &Hosted, s: &Session, p: &mut Pop) -> Option<Vec<u8>> {
     p.u8()?;
     let item = store::parse_stream(&[], p.block()?).ok()?;
     let mut st = f.lock_store().ok()?;
-    if !may(&st, s.login(f.id), &table, &[CREATE, EDIT], &[field].into()) {
+    // Whether the record is new is not known here: the commit judges.
+    let own = fmp12::save::key_int(&table)
+        .and_then(|t| st.field(t, field))
+        .is_some_and(|d| enters_itself(&d, true));
+    let fields = if own { [].into() } else { [field].into() };
+    if !may(&st, s.login(f.id), &table, &[CREATE, EDIT], &fields) {
         eprintln!("  container of field {field} refused: privileges");
         return Some(code(err::NO_PRIVILEGE));
     }
@@ -1043,14 +1049,25 @@ fn commit(host: &Host, f: &Hosted, s: &mut Session, h: &Header, p: &mut Pop) -> 
     let open = s.open.get_mut(&h.file)?;
     let mut st = f.lock_store().ok()?;
     let t = std::time::Instant::now();
+    let l = open.login.as_ref();
+    let full = l.is_some_and(Login::full_access);
+    let tables = if full {
+        Vec::new()
+    } else {
+        fmp12::schema::tables(&st.file).ok()?
+    };
     // Judged by what the file holds, not by what the list says.
     let allowed = |c: &Change| {
-        let rec = [c.table.clone(), vec![5], fmp12::save::path_elem(c.record)];
-        let l = open.login.as_ref();
-        if c.delete || l.is_some_and(Login::full_access) {
+        if c.delete || full {
             return may(&st, l, &c.table, &[DELETE], &[].into());
         }
-        let (exists, fields) = st.changed_fields(&open.uploads, &rec);
+        let t = fmp12::save::key_int(&c.table);
+        let Some(t) = tables.iter().find(|x| Some(x.id) == t) else {
+            return false;
+        };
+        let rec = [c.table.clone(), vec![5], fmp12::save::path_elem(c.record)];
+        let (exists, mut fields) = st.changed_fields(&open.uploads, &rec, &t.fields);
+        fields.retain(|f| !enters_itself(&t.fields[f], !exists));
         let act = if exists { EDIT } else { CREATE };
         may(&st, l, &c.table, &[act], &fields)
     };
@@ -2200,9 +2217,60 @@ mod tests {
         assert!(before == t.on_disk());
     }
 
-    /// A script that runs with full access privileges makes FileMaker Pro
-    /// send changes beyond the account's own rights: an account that may
-    /// run one is not refused.
+    /// A field that enters its own value on creation only: free in a new
+    /// record, held to the field's rights in one the file has.
+    #[test]
+    fn creation_values_are_protected_on_edits() {
+        let t = setup("sec-serial");
+        let (fx, before) = (&t.fx, t.on_disk());
+        if let Ok(mut st) = t.host.files[0].lock_store() {
+            for s in st.security.sets.iter_mut().filter(|s| s.name == "No city") {
+                for a in s.tables.values_mut() {
+                    a.fields.insert(fx.id, fmp12::security::VIEW_ONLY);
+                }
+            }
+        }
+        let mut n = t.session("nocity");
+        let row = |id| [(fx.id, id), (fx.name, "Ada"), (fx.city, "London")];
+        t.upload_record(&mut n, 1, &row("9"));
+        assert_eq!(t.commit(&mut n, &edited(1, fx.id)), code(err::NO_PRIVILEGE));
+        assert!(before == t.on_disk());
+        t.upload_record(&mut n, 4, &[(fx.id, "4"), (fx.name, "New")]);
+        assert_eq!(t.commit(&mut n, &[0x01, 0x04, 0x01]), DONE);
+    }
+
+    /// The rights of a long commit list are judged without reading the
+    /// file again for each record.
+    #[test]
+    fn long_commit_lists_are_judged_at_once() {
+        const N: u32 = 3_000;
+        let t = with_scripts("sec-long");
+        let key = vec![vec![17], vec![5], vec![1], vec![0xf1]];
+        let mut scan = std::time::Duration::MAX;
+        if let Ok(mut st) = t.host.files[0].lock_store() {
+            st.upload(&key, Upload::Put(1u64.to_be_bytes().to_vec()))
+                .unwrap_or_else(|e| panic!("{e}"));
+            // "View" has no right to delete, but may run the script.
+            for s in st.security.sets.iter_mut().filter(|s| s.name == "View") {
+                s.set_item_access(fmp12::security::SCRIPTS, None, fmp12::security::EXECUTABLE);
+            }
+            for _ in 0..3 {
+                let at = Instant::now();
+                assert!(fmstore::scripts::read_scripts(st.file.bytes()).is_ok());
+                scan = scan.min(at.elapsed());
+            }
+        }
+        let mut v = t.session("view");
+        let list = [0x01, 0x03, 0x03].repeat(N as usize);
+        let at = Instant::now();
+        assert_eq!(t.commit(&mut v, &list), DONE);
+        let took = at.elapsed();
+        assert!(took < scan * (N / 4), "{took:?}, one scan {scan:?}");
+    }
+
+    /// An account that may run a script with full access privileges is not
+    /// refused: the client is taken to send the script's changes as the
+    /// account's own (to verify).
     #[test]
     fn full_access_scripts_may_commit() {
         for (flags, want) in [(0u64, code(err::NO_PRIVILEGE)), (1, DONE.to_vec())] {

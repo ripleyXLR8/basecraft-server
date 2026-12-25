@@ -138,17 +138,21 @@ The rights below are those of the account's privilege set. How FileMaker Server 
 
 | Door | Check |
 |---|---|
-| Port 5003, record commands (create, next serial number, commit, delete, container data) | the set's create, edit and delete rights on the table, and its rights on the fields changed. Rights limited by a calculation are let through: the calculation is not evaluated here |
+| Port 5003, record commands (create, next serial number, commit, delete, container data) | the set's create, edit and delete rights on the table, and its rights on the fields changed (see below for fields that enter their own value). Rights limited by a calculation are let through: the calculation is not evaluated here |
 | Port 5003, structure commands, and `QUERY` steps that write | [Full Access] |
 | Scripts, at every door | a script the set has no access to does not run; the Data API and OData do not list it |
-| Data API | a layout the set has no access to is missing (105); one whose records are view only refuses changes |
+| Data API | a layout the set has no access to is missing (105); one whose records are view only refuses changes, and one whose records have no access refuses record reads and finds too, also as `layout.response` |
 
-A file that holds a script set to run with full access privileges is an exception: its commits cannot be told from the script's, so an account that may run such a script is not held to the record rights at port 5003.
+Exceptions and open points at port 5003:
+
+- **Fields that enter their own value.** An account without the right to modify such a field may still send a value for it, and the value is not compared with what the field would enter. In a new record: every calculation and summary field, and every field with an auto-enter option. In a record the file already has: calculations and summaries, modification stamps, "last visited" values, lookups and auto-enter calculations only; creation stamps, serial numbers and constants are held to the field's rights.
+- **Scripts with full access privileges.** An account that may run a script set to run with full access privileges is not held to the record rights: the script's commits are taken to arrive as the account's own (to verify), and cannot be told from others.
+- **Fonts.** The one `QUERY` insertion seen in the protocol captures adds a font record to `[25]` (schema.md §1). It needs [Full Access] like the others. Whether FileMaker Pro sends it for a data entry account, when text is styled with a font new to the file, is (to verify); that account would get error 9.
 
 ### 2.11 Limits before a login
 
 - At most 4,000 TCP connections are open at once, on both ports together; the next is closed at once and logged. No option sets it yet. A read or a write that waits longer than the idle time-out (150 s) ends its connection.
-- A connection id is served only to the address its session was opened from; from another it is unknown, and FileMaker Pro makes a new `Connect`. After 5 requests with an unknown id the TCP connection is closed.
+- A connection id is served only to the address its session was opened from; from another it is unknown, and FileMaker Pro makes a new `Connect`. The HTTPS port applies the same rule to the connection id in the session key of `/fmws`. After 5 requests with an unknown id the TCP connection is closed.
 - HTTPS port: a request head holds at most 64 KB and takes at most 60 s; a request whose length can be read in two ways gets 400. A body over 64 KB is read only for a request that is logged in; otherwise the refusal comes at once.
 - The Data API, OData and container URLs answer clear HTTP to the same machine only (403 otherwise), as the Admin API does.
 - FileMaker Pro's container uploads (`/fmws`) need a session logged in to a file; it lists that session's files only (all with `--list-all-files`), and a session can insert only what it uploaded itself.
