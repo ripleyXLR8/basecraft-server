@@ -1224,3 +1224,86 @@ fn edits_keep_styled_text() {
     }
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// Scripts Endless (a new record, then a loop without end) and Leave (Close
+/// Window); Mark, which adds a record, is the file's OnFirstWindowOpen and
+/// OnLastWindowClose.
+fn with_window_scripts(file: fmp12::File) -> fmp12::File {
+    let mut list = ok(fmp12::scripts::scripts(&file));
+    let first = list.iter().map(|s| s.id).max().unwrap_or(0) + 1;
+    let steps = [
+        ("Mark", vec![id::NEW_RECORD, id::COMMIT]),
+        ("Endless", vec![id::NEW_RECORD, id::LOOP, id::END_LOOP]),
+        ("Leave", vec![id::CLOSE_WINDOW]),
+    ];
+    for (i, (name, steps)) in (first..).zip(steps) {
+        list.push(Script {
+            id: i,
+            name: name.into(),
+            options: 8,
+            steps: steps.into_iter().map(Step::new).collect(),
+        });
+    }
+    let mut bytes = ok(fmp12::scripts_save::save_scripts(&file, &list));
+    let mut o = ok(fmp12::triggers::file_options(&bytes)).unwrap_or_default();
+    o.on_first_window_open = Some(first);
+    o.on_last_window_close = Some(first);
+    ok(fmstore::file_options::write_file_options(
+        &mut bytes,
+        &o,
+        Default::default(),
+    ));
+    ok(fmp12::File::from_bytes(bytes))
+}
+
+/// Closing the file ends a Data API script; one that closes its last window
+/// runs the file's OnLastWindowClose, never its OnFirstWindowOpen.
+#[test]
+fn scripts_and_closing() {
+    use basecraft_server::hosting::{Action, FileState};
+    let (dir, host) = fixture_with("api01-close", with_window_scripts);
+    let (addr, _) = serve(host.clone(), 1 << 20);
+    let h = Http { addr };
+    let (_, j) = h.json(
+        "POST",
+        &format!("{DB}/sessions"),
+        BASIC_API,
+        Some(json!({})),
+    );
+    let auth = format!(
+        "Bearer {}",
+        j["response"]["token"].as_str().unwrap_or_default()
+    );
+    let f = &host.files[0];
+    let run = |name: &str| {
+        let url = format!("{DB}/layouts/Contacts/script/{name}");
+        let (_, j) = h.json("GET", &url, &auth, None);
+        assert_eq!(code(&j), "0", "{j}");
+        let url = format!("{DB}/layouts/Contacts/records");
+        let (_, j) = h.json("GET", &url, &auth, None);
+        j["response"]["dataInfo"]["totalRecordCount"].as_u64()
+    };
+    // Loads the file for scripts: the next one starts at once.
+    assert_eq!(run("Echo"), Some(3));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let a = auth.clone();
+    std::thread::spawn(move || {
+        let url = format!("{DB}/layouts/Contacts/script/Endless");
+        let _ = tx.send(Http { addr }.json("GET", &url, &a, None));
+    });
+    let t = std::time::Instant::now();
+    while f.db.try_lock().is_ok() {
+        assert!(t.elapsed().as_secs() < 60, "the script starts");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    // Into its loop: closed sooner, it would not have run at all.
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    assert!(f.db.try_lock().is_err(), "the script runs");
+    assert_eq!(f.act(Action::Close), Some(FileState::Closed));
+    let (_, j) = ok(rx.recv_timeout(std::time::Duration::from_secs(60)));
+    assert_eq!(code(&j), "3", "{j}");
+    assert_eq!(f.act(Action::Open), Some(FileState::Open));
+    assert_eq!(run("Echo"), Some(3));
+    assert_eq!(run("Leave"), Some(4));
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -568,7 +568,7 @@ fn session(cfg: &Config, req: &Req, db: Option<&str>) -> Result<(String, Session
 pub(crate) fn run<T>(
     cfg: &Config,
     s: &Session,
-    f: impl FnOnce(&mut Database, &fmp12::File) -> R<T>,
+    f: impl FnOnce(&mut Database, &scripts::Opened) -> R<T>,
 ) -> R<T> {
     let hosted = cfg.host.by_name(&s.file).ok_or(NO_FILE)?;
     if hosted.state() != FileState::Open {
@@ -1105,7 +1105,7 @@ fn record_json(cx: &Cx, db: &Database, sh: &Shape, r: usize, p: &Json) -> R<Json
 /// `script.presort`, each with `.param`) and what they returned.
 struct Scripts<'p> {
     p: &'p Json,
-    eng: Option<script::Engine>,
+    eng: Option<scripts::Engine>,
     out: Map<String, Json>,
 }
 
@@ -1123,7 +1123,7 @@ impl<'p> Scripts<'p> {
     fn run(
         &mut self,
         db: &mut Database,
-        file: &fmp12::File,
+        file: &scripts::Opened,
         slot: &str,
         sh: &Shape,
         found: &[usize],
@@ -1162,7 +1162,7 @@ impl<'p> Scripts<'p> {
         let mut w = Window::new(db, sh.id);
         w.found = found.to_vec();
         w.current = 0;
-        let (o, w) = scripts::perform(db, eng, w, id, &param);
+        let (o, w) = scripts::perform(db, eng, w, id, &param)?;
         let result = o.result.to_text();
         if !result.is_empty() {
             self.out
@@ -1265,7 +1265,7 @@ fn sort_keys(db: &Database, sh: &Shape, p: &Json) -> R<Vec<(u32, engine::fmfind:
 fn page(
     cx: &Cx,
     db: &mut Database,
-    file: &fmp12::File,
+    file: &scripts::Opened,
     sh: &Shape,
     found: R<Vec<usize>>,
     p: &Json,
@@ -2151,7 +2151,7 @@ fn call(cfg: &Config, req: &Req, token: &str, s: &Session, rest: &[&str], p: &Js
             let mut w = Window::new(db, sh.id);
             w.found = (0..db.table(sh.table).map_or(0, |t| t.records.len())).collect();
             w.current = 0;
-            let (o, _) = scripts::perform(db, &mut eng, w, id, &param);
+            let (o, _) = scripts::perform(db, &mut eng, w, id, &param)?;
             let mut out = json!({"scriptError": o.last_error.to_string()});
             let result = o.result.to_text();
             if !result.is_empty() {

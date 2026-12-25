@@ -636,7 +636,7 @@ fn command(api: &Api, o: &Opts, w: &[String], out: &mut String) -> Result<(), St
             }
             row(out, &[format!("Folder: {}", s(&r["folder"]))]);
             if r["failed"].as_array().is_some_and(|f| !f.is_empty()) {
-                return Err(format!("verification failed: {}", r["failed"]));
+                return Err(format!("verification or clone failed: {}", r["failed"]));
             }
         }
         ("cancel", "backup") => {
@@ -782,11 +782,23 @@ fn command(api: &Api, o: &Opts, w: &[String], out: &mut String) -> Result<(), St
             show_certificate(&r["certificate"], out);
         }
         ("run", "schedule") if w.len() == 3 => {
-            let r = api.call(
-                "PATCH",
-                &format!("/schedules/{}", pct(&w[2])),
-                Some(json!({"status": "RUNNING"})),
-            )?;
+            let path = format!("/schedules/{}", pct(&w[2]));
+            let r = api.call("PATCH", &path, Some(json!({"status": "RUNNING"})))?;
+            // The reply does not wait for a long run: its end is watched here.
+            let began = std::time::Instant::now();
+            loop {
+                let r = &api.call("GET", &path, None)?["schedule"];
+                if r["status"] != "RUNNING" {
+                    if r["lastError"] != 0 {
+                        return Err("the schedule ran and failed: see Event.log".into());
+                    }
+                    break;
+                }
+                if began.elapsed() >= api.wait {
+                    return Err("the schedule is still running".into());
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
             row(
                 out,
                 &[format!("Schedule {} run", s(&r["schedule"]["name"]))],

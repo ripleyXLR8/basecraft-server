@@ -1,8 +1,10 @@
 //! Schedules (HOST-03, docs/admin/backups.md): backups and FileMaker
 //! scripts run by the server at set times, read from a JSON file.
 
+use std::collections::HashMap;
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value as Json;
@@ -218,7 +220,9 @@ pub fn epoch_day(text: &str) -> Option<i64> {
     let yoe = y - era * 400;
     let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    Some(era * 146_097 + doe - 719_468)
+    let day = era * 146_097 + doe - 719_468;
+    // No 31 February.
+    (i64::from(LocalTime::from_secs(day * 86_400).day) == d).then_some(day)
 }
 
 /// Hosted file names of a task's `databases` list.
@@ -296,6 +300,21 @@ pub fn parse(text: &str) -> Result<Vec<Schedule>, String> {
                 .filter(|n| (1..=999).contains(n))
                 .ok_or_else(|| err("every_days is not 1 to 999"))? as u32,
         };
+        if every > 0 && until < at {
+            return Err(err(
+                "until is before at: use two schedules to pass midnight",
+            ));
+        }
+        if every_days > 1 && start.is_none() {
+            return Err(err("every_days needs a start date"));
+        }
+        let whole = |o: &Json, k: &str| match &o[k] {
+            Json::Null => Ok(0),
+            v => v
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| err(&format!("{k} is not a whole number"))),
+        };
         let text = |o: &Json, k: &str| o[k].as_str().map(str::to_string);
         let kinds = [
             "backup",
@@ -314,7 +333,7 @@ pub fn parse(text: &str) -> Result<Vec<Schedule>, String> {
                 parameter: text(x, "parameter").unwrap_or_default(),
                 account: text(x, "account").ok_or_else(|| err(&format!("{part}: no account")))?,
                 password: text(x, "password").unwrap_or_default(),
-                time_limit: x["time_limit_minutes"].as_u64().unwrap_or(0) as u32,
+                time_limit: whole(x, "time_limit_minutes")?,
                 abort: x["abort"].as_bool().unwrap_or(false),
             })
         };
@@ -361,19 +380,28 @@ pub fn parse(text: &str) -> Result<Vec<Schedule>, String> {
                 Task::System {
                     script,
                     parameter: text(x, "parameter").unwrap_or_default(),
-                    time_limit: x["time_limit_minutes"].as_u64().unwrap_or(0) as u32,
+                    time_limit: whole(x, "time_limit_minutes")?,
                     abort: x["abort"].as_bool().unwrap_or(false),
                 }
             }
             ([_], b @ Json::Object(_), Json::Null) => {
                 let options = backup::Options {
-                    keep: b["keep"].as_u64().unwrap_or(0) as usize,
+                    keep: whole(b, "keep")? as usize,
                     verify: b["verify"].as_bool().unwrap_or(false),
                     clone: b["clone"].as_bool().unwrap_or(false),
                 };
                 if !backup::valid_label(&name) {
                     return Err(err(
                         "a backup schedule's name is a folder name: letters, digits, space, - _ .",
+                    ));
+                }
+                // Their folders are told apart by this name alone.
+                if ["Backup", backup::PROGRESSIVE]
+                    .iter()
+                    .any(|n| name.eq_ignore_ascii_case(n))
+                {
+                    return Err(err(
+                        "this name is kept for on-demand and progressive backups",
                     ));
                 }
                 Task::Backup {
@@ -420,6 +448,32 @@ pub fn parse(text: &str) -> Result<Vec<Schedule>, String> {
         });
     }
     Ok(out)
+}
+
+/// [`parse`] schedule by schedule: those it takes, and why it refuses the
+/// others. `Err` when the text is not a schedule file at all.
+pub fn parse_each(text: &str) -> Result<(Vec<Schedule>, Vec<String>), String> {
+    let j: Json = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    let list = j["schedules"].as_array().ok_or("no \"schedules\" array")?;
+    let (mut out, mut refused) = (Vec::<Schedule>::new(), Vec::new());
+    for s in list {
+        match parse(&serde_json::json!({ "schedules": [s] }).to_string()) {
+            Ok(one) => {
+                for s in one {
+                    if out.iter().any(|o| o.name == s.name) {
+                        refused.push(format!(
+                            "schedule {:?}: two schedules have this name",
+                            s.name
+                        ));
+                    } else {
+                        out.push(s);
+                    }
+                }
+            }
+            Err(e) => refused.push(e),
+        }
+    }
+    Ok((out, refused))
 }
 
 pub use crate::logs::event;
@@ -567,9 +621,9 @@ pub fn run_script(host: &Host, task: &Task) -> Result<(String, u32), u32> {
     // A session of its own: no client owns its locks.
     let owner = crate::perform::new_owner();
     let limit = (*time_limit > 0).then(|| Duration::from_secs(u64::from(*time_limit) * 60));
-    let start = Instant::now();
-    // ponytail: the engine has no stop hook, so a script past its limit
-    // runs to its end and abort only drops its changes.
+    // From the script's start: waiting for another one does not count.
+    let start = std::cell::Cell::new(Instant::now());
+    let over = || limit.is_some_and(|l| start.get().elapsed() > l);
     let (out, saved) = crate::scripts::transact(f, owner, account, password, |db, file| {
         let id = fmp12::scripts::scripts(file)
             .map_err(|_| UNAVAILABLE)?
@@ -577,12 +631,13 @@ pub fn run_script(host: &Host, task: &Task) -> Result<(String, u32), u32> {
             .find(|s| s.name == *script && !s.is_folder() && !s.is_separator())
             .map(|s| s.id)
             .ok_or(NO_SCRIPT)?;
-        let mut eng = crate::scripts::engine(file)?;
-        let window = script::Window::new(db, crate::scripts::start_layout(db, file));
-        let (out, _) = crate::scripts::perform(db, &mut eng, window, id, parameter);
-        match limit {
-            Some(l) if *abort && start.elapsed() > l => Err(TIME_LIMIT),
-            _ => Ok(out),
+        start.set(Instant::now());
+        // Closing the file (the server stopping closes them all) ends it too.
+        let stop = || *abort && over();
+        match crate::scripts::session(db, file, &f.name, id, parameter, &stop)? {
+            Some((out, _)) if !(*abort && over()) => Ok(out),
+            _ if *abort && over() => Err(TIME_LIMIT),
+            _ => Err(UNAVAILABLE),
         }
     })?;
     for (c, k) in &saved.changes {
@@ -590,7 +645,7 @@ pub fn run_script(host: &Host, task: &Task) -> Result<(String, u32), u32> {
             crate::notify::message(*c, sub.session, sub.id, k)
         });
     }
-    if limit.is_some_and(|l| start.elapsed() > l) {
+    if over() {
         event(
             "Warning",
             0,
@@ -615,6 +670,54 @@ pub struct Runs {
     pub last: Option<(SystemTime, bool)>,
 }
 
+/// The minutes the scheduler has looked at, in local time
+/// ([`LocalTime::serial`]).
+struct Ticks {
+    last: i64,
+    /// The last minute whose once-a-day schedules have run: ahead of `last`
+    /// in the hour repeated when daylight saving ends.
+    daily: i64,
+}
+
+impl Ticks {
+    fn new(now: i64) -> Ticks {
+        Ticks {
+            last: now,
+            daily: now,
+        }
+    }
+
+    /// The minutes since the last tick (a sleep may skip some, up to a
+    /// day), for repeating schedules and for the others: each due schedule
+    /// runs once. Then how far the clock went back, 0 if it did not. Back
+    /// an hour or less, a daily schedule does not run a second time.
+    fn next(&mut self, now: i64) -> (RangeInclusive<i64>, RangeInclusive<i64>, i64) {
+        // A minute or two is the clock being set right.
+        let back = Some(self.last - now).filter(|b| *b > 2).unwrap_or(0);
+        if back > 0 {
+            self.last = now - 1;
+        }
+        if back > 60 {
+            self.daily = now - 1;
+        }
+        let since = |last: i64| (last + 1).max(now - 1440)..=now;
+        let out = (since(self.last), since(self.daily), back);
+        self.last = self.last.max(now);
+        self.daily = self.daily.max(now);
+        out
+    }
+}
+
+/// What [`Scheduler::start_named`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Start {
+    Started,
+    /// Its last run goes on: not started again.
+    StillRunning,
+    /// No schedule has this name.
+    Missing,
+}
+
 /// The server's schedules and where backups go by default.
 pub struct Scheduler {
     pub host: Arc<Host>,
@@ -628,11 +731,10 @@ pub struct Scheduler {
     /// "Use schedules" off (Admin API): nothing runs at its time; Run
     /// Now still runs.
     pub paused: std::sync::atomic::AtomicBool,
-    /// One task at a time.
-    running: Mutex<()>,
-    /// By schedule name; a schedule no longer in the file is forgotten.
+    /// How each schedule's runs go, by name: each on its own thread, never
+    /// twice at once. One no longer in the file is forgotten once it ended.
     // ponytail: in memory only, lost at a restart.
-    runs: Mutex<std::collections::HashMap<String, Runs>>,
+    runs: Mutex<HashMap<String, Runs>>,
     /// The SMTP server for e-mail notifications (settings `email`).
     pub mail: Option<crate::mail::Smtp>,
 }
@@ -646,7 +748,6 @@ impl Scheduler {
             schedules: Mutex::new(Vec::new()),
             scripts_dir: None,
             paused: Default::default(),
-            running: Mutex::new(()),
             runs: Mutex::default(),
             mail: None,
         }
@@ -697,14 +798,18 @@ See Event.log for details.
         }
     }
 
-    /// Reads the schedule file again; on error the old schedules stay.
+    /// Reads the schedule file again, without the schedules that are wrong
+    /// (logged); when it is no schedule file the old schedules stay.
     pub fn reload(&self) {
         let Some(path) = &self.file else { return };
         match std::fs::read_to_string(path)
             .map_err(|e| e.to_string())
-            .and_then(|t| parse(&t))
+            .and_then(|t| parse_each(&t))
         {
-            Ok(list) => {
+            Ok((list, refused)) => {
+                for e in refused {
+                    event("Error", 0, &format!("Schedule not loaded: {e}"));
+                }
                 for s in &list {
                     event(
                         "Information",
@@ -715,20 +820,9 @@ See Event.log for details.
                             if s.enabled { "enabled" } else { "disabled" }
                         ),
                     );
-                    if s.every > 0 && s.until < s.at {
-                        event(
-                            "Warning",
-                            0,
-                            &format!(
-                                "Schedule \"{}\" never runs: it repeats until a time before its start.",
-                                s.name
-                            ),
-                        );
-                    }
                 }
-                if let Ok(mut r) = self.runs.lock() {
-                    r.retain(|n, _| list.iter().any(|s| s.name == *n));
-                }
+                self.all_runs()
+                    .retain(|n, r| r.running || list.iter().any(|s| s.name == *n));
                 if let Ok(mut l) = self.schedules.lock() {
                     *l = list;
                 }
@@ -747,25 +841,72 @@ See Event.log for details.
         l.iter().find(|s| s.name == name).cloned()
     }
 
-    /// Runs schedule `name` now, enabled or not: whether it succeeded,
-    /// `None` when there is none.
-    pub fn run_named(&self, name: &str) -> Option<bool> {
-        self.named(name).map(|s| self.run(&s))
-    }
-
     /// How the runs of schedule `name` go.
     pub fn runs(&self, name: &str) -> Runs {
-        self.runs
-            .lock()
-            .ok()
-            .and_then(|r| r.get(name).copied())
-            .unwrap_or_default()
+        self.all_runs().get(name).copied().unwrap_or_default()
     }
 
-    fn note(&self, name: &str, change: impl FnOnce(&mut Runs)) {
-        if let Ok(mut r) = self.runs.lock() {
-            change(r.entry(name.to_string()).or_default());
+    fn all_runs(&self) -> MutexGuard<'_, HashMap<String, Runs>> {
+        self.runs.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Schedule `name` is running now.
+    pub fn is_running(&self, name: &str) -> bool {
+        self.runs(name).running
+    }
+
+    /// Starts schedule `name` on its own thread, enabled or not: it is
+    /// running ([`Scheduler::is_running`]) when this returns.
+    pub fn start_named(self: &Arc<Self>, name: &str) -> Start {
+        let Some(s) = self.named(name) else {
+            return Start::Missing;
+        };
+        if !self.claim(name) {
+            return Start::StillRunning;
         }
+        let me = self.clone();
+        std::thread::spawn(move || me.run_claimed(&s));
+        Start::Started
+    }
+
+    /// Waits up to `most` for the run of schedule `name` to end: whether
+    /// it succeeded, `None` when it goes on.
+    pub fn wait_named(&self, name: &str, most: Duration) -> Option<bool> {
+        let began = Instant::now();
+        loop {
+            let r = self.runs(name);
+            if !r.running {
+                return r.last.map(|(_, ok)| ok);
+            }
+            if began.elapsed() >= most {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Marks schedule `name` as running; false, with a warning, when it is.
+    fn claim(&self, name: &str) -> bool {
+        let new = {
+            let mut all = self.all_runs();
+            let r = all.entry(name.to_string()).or_default();
+            !std::mem::replace(&mut r.running, true)
+        };
+        if !new {
+            event(
+                "Warning",
+                0,
+                &format!("Schedule \"{name}\" skipped: still running."),
+            );
+        }
+        new
+    }
+
+    /// [`Scheduler::start_named`], back when the run has ended: whether it
+    /// succeeded (false too when it was running already), `None` when there
+    /// is no such schedule.
+    pub fn run_named(&self, name: &str) -> Option<bool> {
+        self.named(name).map(|s| self.run(&s))
     }
 
     /// An on-demand backup of every hosted file, kept (FileMaker Server's
@@ -779,7 +920,6 @@ See Event.log for details.
         let root = to
             .or(self.backups.as_deref())
             .ok_or("no backup folder: start with --backups DIR")?;
-        let _one = self.running.lock();
         let r = backup::hosted(&self.host, root, "Backup", only, opts)?;
         event(
             crate::logs::INFO,
@@ -790,10 +930,35 @@ See Event.log for details.
     }
 
     /// Runs one schedule and logs how it went; true when it succeeded.
+    /// Skipped, with a warning, while its last run goes on.
     pub fn run(&self, s: &Schedule) -> bool {
-        let _one = self.running.lock();
-        let began = SystemTime::now();
-        self.note(&s.name, |r| r.running = true);
+        self.claim(&s.name) && self.run_claimed(s)
+    }
+
+    /// [`Scheduler::run`] of a schedule just marked as running.
+    fn run_claimed(&self, s: &Schedule) -> bool {
+        /// The end of the run is noted when dropped, however it ends.
+        struct Running<'a> {
+            of: &'a Scheduler,
+            name: &'a str,
+            began: SystemTime,
+            ok: bool,
+        }
+        impl Drop for Running<'_> {
+            fn drop(&mut self) {
+                let ended = Runs {
+                    running: false,
+                    last: Some((self.began, self.ok)),
+                };
+                self.of.all_runs().insert(self.name.to_string(), ended);
+            }
+        }
+        let mut one = Running {
+            of: self,
+            name: &s.name,
+            began: SystemTime::now(),
+            ok: false,
+        };
         event(
             "Information",
             148,
@@ -820,7 +985,9 @@ See Event.log for details.
                                 event(
                                     "Error",
                                     0,
-                                    &format!("Backup of \"{f}\" failed the consistency check."),
+                                    &format!(
+                                        "Backup of \"{f}\" failed the consistency check or has no clone."
+                                    ),
                                 );
                             }
                             for d in &r.removed {
@@ -882,7 +1049,7 @@ See Event.log for details.
             }
         };
         event(
-            "Information",
+            if ok { "Information" } else { "Error" },
             if ok { 150 } else { 0 },
             &format!(
                 "Schedule \"{}\" {}.",
@@ -890,13 +1057,8 @@ See Event.log for details.
                 if ok { "completed" } else { "failed" }
             ),
         );
-        self.note(&s.name, |r| {
-            *r = Runs {
-                running: false,
-                last: Some((began, ok)),
-            }
-        });
-        drop(_one);
+        one.ok = ok;
+        drop(one);
         self.notify(s, ok);
         ok
     }
@@ -970,7 +1132,7 @@ See Event.log for details.
         let me = self.clone();
         std::thread::spawn(move || {
             let mut seen: Option<SystemTime> = None;
-            let mut last = LocalTime::now().serial;
+            let mut ticks = Ticks::new(LocalTime::now().serial);
             loop {
                 let m = me
                     .file
@@ -981,15 +1143,21 @@ See Event.log for details.
                     me.reload();
                 }
                 let now = LocalTime::now();
-                // The minutes since the last tick (a long task or a sleep
-                // may skip some, up to a day): each due schedule runs once.
-                let minutes = (last + 1).max(now.serial - 1440)..=now.serial;
+                let (repeating, daily, back) = ticks.next(now.serial);
+                if back > 0 {
+                    event(
+                        "Warning",
+                        0,
+                        &format!("The clock went back {back} minutes: schedules go on from now."),
+                    );
+                }
                 let due: Vec<Schedule> = me
                     .schedules
                     .lock()
                     .map(|l| {
                         l.iter()
                             .filter(|s| {
+                                let minutes = if s.every > 0 { &repeating } else { &daily };
                                 minutes
                                     .clone()
                                     .any(|m| s.due(&LocalTime::from_secs(m * 60)))
@@ -1000,19 +1168,22 @@ See Event.log for details.
                     .unwrap_or_default();
                 if !me.paused.load(std::sync::atomic::Ordering::Relaxed) {
                     for s in due {
-                        me.run(&s);
+                        let me = me.clone();
+                        std::thread::spawn(move || me.run(&s));
                     }
                 }
-                last = last.max(now.serial);
                 std::thread::sleep(Duration::from_secs(5));
             }
         });
     }
 }
 
-/// Reads a schedule file (for `basecraft-server` start-up checks).
+/// Reads a schedule file (for `basecraft-server` start-up checks), without
+/// the schedules that are wrong: they do not keep the databases from being
+/// hosted ([`Scheduler::reload`] logs them).
 pub fn load(path: &Path) -> Result<Vec<Schedule>, String> {
-    parse(&std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?)
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    parse_each(&text).map(|(list, _)| list)
 }
 
 #[cfg(test)]
@@ -1078,9 +1249,36 @@ mod tests {
             r#"{"schedules": [{"name": "x", "at": "25:00", "backup": {}}]}"#,
             r#"{"schedules": [{"name": "x", "days": ["Moon"], "backup": {}}]}"#,
             r#"{"schedules": [{"name": "x", "backup": {}}, {"name": "x", "backup": {}}]}"#,
+            r#"{"schedules": [{"name": "x", "at": "22:00", "until": "06:00", "every_minutes": 30, "backup": {}}]}"#,
+            r#"{"schedules": [{"name": "x", "every_days": 3, "backup": {}}]}"#,
+            r#"{"schedules": [{"name": "x", "start": "2026-02-31", "backup": {}}]}"#,
+            r#"{"schedules": [{"name": "x", "backup": {"keep": "7"}}]}"#,
+            r#"{"schedules": [{"name": "x", "system_script": {"script": "a", "time_limit_minutes": "30"}}]}"#,
+            r#"{"schedules": [{"name": "backup", "backup": {}}]}"#,
+            r#"{"schedules": [{"name": "Progressive", "backup": {}}]}"#,
         ] {
             assert!(parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    #[allow(clippy::reversed_empty_ranges)]
+    fn ticks_when_the_clock_goes_back() {
+        // One minute at a time, then a sleep of ten.
+        let mut t = Ticks::new(10_000);
+        assert_eq!(t.next(10_000), (10_001..=10_000, 10_001..=10_000, 0));
+        assert_eq!(t.next(10_010), (10_001..=10_010, 10_001..=10_010, 0));
+        // Daylight saving ends: 60 minutes back. Repeating schedules go on
+        // at once, daily ones wait for the first minute not seen yet.
+        assert_eq!(t.next(9_950), (9_950..=9_950, 10_011..=9_950, 60));
+        assert_eq!(t.next(9_951), (9_951..=9_951, 10_011..=9_951, 0));
+        assert_eq!(t.next(10_012), (9_952..=10_012, 10_011..=10_012, 0));
+        // A clock set right three days back: everything goes on from now.
+        let now = 10_012 - 3 * 1440;
+        assert_eq!(t.next(now), (now..=now, now..=now, 3 * 1440));
+        assert_eq!(t.next(now + 1).1, now + 1..=now + 1);
+        // Forward an hour: a daily schedule in the missing hour runs once.
+        assert_eq!(t.next(now + 61).1, now + 2..=now + 61);
     }
 
     #[test]

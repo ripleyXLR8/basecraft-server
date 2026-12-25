@@ -16,7 +16,7 @@ From the public Claris documentation of FileMaker Server's `fmsadmin` (`fmsadmin
 | `verify [FILE...]` | `POST /server/verify` (basecraft-server's own call): the consistency check of each open or paused file named (all by default), read under its store lock while it stays open; exit status 1 when one fails |
 | `remove [FILE...]` | `DELETE /databases/{id}` for each closed file: it moves to `Removed_by_admin/` in its database folder; an open file is shown with "close it first" |
 | `send -m MESSAGE [-c ID] [FILE...]` | `POST /clients/{id}/message` for each client (the one of `-c`, those with one of the files open, or all); the message is logged, not shown in FileMaker Pro ([admin-api.md](admin-api.md)) |
-| `run schedule ID` | `PATCH /schedules/{id}` with `RUNNING`; returns when the run ends, with status 1 if it failed |
+| `run schedule ID` | `PATCH /schedules/{id}` with `RUNNING`, then `GET /schedules/{id}` until the run ends; status 1 if it failed, was running already, or goes on after `-w` seconds (it is not stopped) |
 | `enable schedule ID`, `disable schedule ID` | `PATCH /schedules/{id}` with `enabled` |
 | `delete schedule ID` | `DELETE /schedules/{id}` |
 | `list plugins`, `plugin list` | an empty list: basecraft-server runs no server plug-ins (HOST-05) |

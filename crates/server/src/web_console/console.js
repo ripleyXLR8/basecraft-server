@@ -62,7 +62,9 @@ async function act(label, method, path, body, form) {
   say(label + "…");
   try {
     await api(method, path, body);
-    say(label + ": done", "ok");
+    // A long schedule goes on after the reply; its row tells how it ended.
+    const run = path.startsWith("/schedules/") && body && body.status === "RUNNING";
+    say(label + (run ? ": started" : ": done"), "ok");
     if (form) {
       delete form.dataset.dirty;
       if (form.dataset.form.startsWith("edit")) editing = null;

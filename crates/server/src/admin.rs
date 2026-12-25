@@ -17,7 +17,7 @@ use serde_json::{Map, Value as Json, json};
 use crate::dataapi::{self, Reply, Req};
 use crate::hosting::{Action, FileState, Hosted};
 use crate::logs::{INFO, WARNING, event};
-use crate::schedule::LocalTime;
+use crate::schedule::{LocalTime, Start};
 use crate::{Config, lock};
 
 /// PBKDF2 rounds of a new administrator password hash.
@@ -2139,15 +2139,19 @@ fn kind_key(kind: &str) -> Option<&'static str> {
     })
 }
 
+/// How long a schedule started by hand is waited for, to tell its failure
+/// in the reply; it goes on by itself after that.
+const RUN_WAIT: Duration = Duration::from_secs(10);
+
 /// Creates (`id` None, `kind` one of [`kind_key`]'s), duplicates (`kind`
-/// duplicate, `id` the source), edits, runs (`"status": "RUNNING"`) or
+/// duplicate, `id` the source), edits, starts (`"status": "RUNNING"`) or
 /// deletes (`kind` delete) a schedule, through the schedule file.
 fn edit_schedules(cfg: &Config, id: Option<&str>, kind: &str, b: &Json) -> Reply {
     let path = match schedule_file(cfg) {
         Ok(p) => p,
         Err(r) => return r,
     };
-    let _one = cfg.admin_api.schedule_edit.lock();
+    let one = cfg.admin_api.schedule_edit.lock();
     let mut j = match read_file(path) {
         Ok(j) => j,
         Err(r) => return r,
@@ -2207,9 +2211,16 @@ fn edit_schedules(cfg: &Config, id: Option<&str>, kind: &str, b: &Json) -> Reply
         Ok(t) => t + "\n",
         Err(_) => return reply(500, UNAVAILABLE, json!({})),
     };
-    // What the scheduler would refuse is refused here, before writing.
-    if let Err(e) = crate::schedule::parse(&text) {
-        return bad(&e);
+    // What the scheduler would refuse is refused here, before writing: only
+    // the schedule asked for, a wrong one elsewhere in the file is left.
+    let all = j["schedules"].as_array().into_iter().flatten();
+    if let Some(s) = all.clone().find(|s| s["id"] == new_id) {
+        if let Err(e) = crate::schedule::parse(&json!({"schedules": [s]}).to_string()) {
+            return bad(&e);
+        }
+        if all.filter(|o| o["name"] == s["name"]).count() > 1 {
+            return bad(&format!("two schedules are named {}", s["name"]));
+        }
     }
     let tmp = path.with_extension("tmp");
     if std::fs::write(&tmp, &text)
@@ -2222,8 +2233,7 @@ fn edit_schedules(cfg: &Config, id: Option<&str>, kind: &str, b: &Json) -> Reply
         return reply(500, UNAVAILABLE, json!({}));
     };
     sched.reload();
-    // The run may be long: the other schedule calls go on meanwhile.
-    drop(_one);
+    drop(one);
     log(&format!(
         "Schedule {new_id}: {}.",
         match kind {
@@ -2233,25 +2243,32 @@ fn edit_schedules(cfg: &Config, id: Option<&str>, kind: &str, b: &Json) -> Reply
             _ => "created",
         }
     ));
-    let entry = j["schedules"]
+    let mut shown = j["schedules"]
         .as_array()
-        .and_then(|l| l.iter().find(|s| s["id"] == new_id));
+        .and_then(|l| l.iter().find(|s| s["id"] == new_id))
+        .map(|s| api_schedule(cfg, s));
     if run {
-        let name = entry.and_then(|s| s["name"].as_str()).unwrap_or_default();
-        match sched.run_named(name) {
-            Some(true) => {}
-            Some(false) => {
-                return reply_text(
-                    500,
-                    UNAVAILABLE,
-                    "The schedule ran and failed: see Event.log",
-                    json!({}),
-                );
-            }
-            None => return reply(500, UNAVAILABLE, json!({})),
+        let Some(s) = shown.as_mut() else {
+            return reply(500, UNAVAILABLE, json!({}));
+        };
+        let name = s["name"].as_str().unwrap_or_default().to_string();
+        match sched.start_named(&name) {
+            // As it was started, even when the run has ended meanwhile.
+            Start::Started => s["status"] = json!("RUNNING"),
+            Start::StillRunning => return conflict("The schedule is already running"),
+            Start::Missing => return reply(500, UNAVAILABLE, json!({})),
+        }
+        // A run that fails soon is told at once; `lastError` tells the others.
+        if sched.wait_named(&name, RUN_WAIT) == Some(false) {
+            return reply_text(
+                500,
+                UNAVAILABLE,
+                "The schedule ran and failed: see Event.log",
+                json!({}),
+            );
         }
     }
-    match entry.map(|s| api_schedule(cfg, s)) {
+    match shown {
         Some(s) => ok(json!({"schedule": s})),
         None => ok(json!({"schedule": {"id": new_id.to_string()}})),
     }

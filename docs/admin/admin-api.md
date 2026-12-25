@@ -134,7 +134,7 @@ The network access settings of [security.md](security.md) (address lists, idle t
 
 ### 2.6 Schedules
 
-The schedule file of [backups.md](backups.md) §3 (`--schedules FILE`) stays the only store. Each call reads it, each change rewrites it (written to a temporary file, then renamed) and the scheduler reads it again. A change the scheduler would refuse, such as a duplicate name, gets 400 and the file is left unchanged. Each schedule gets an `id` key in the file; schedules written by hand get one the first time the API reads the file. Without a schedule file the calls get 409.
+The schedule file of [backups.md](backups.md) §3 (`--schedules FILE`) stays the only store. Each call reads it, each change rewrites it (written to a temporary file, then renamed) and the scheduler reads it again. A change the scheduler would refuse, such as a duplicate name, gets 400 and the file is left unchanged; a wrong schedule elsewhere in the file does not prevent it. Each schedule gets an `id` key in the file; schedules written by hand get one the first time the API reads the file. Without a schedule file the calls get 409.
 
 How the API fields (§1.3) map onto the file:
 
@@ -157,7 +157,7 @@ How the API fields (§1.3) map onto the file:
 
 - `POST /schedules/backup`, `filemakerscript`, `message`, `scriptsequence`, `systemscript` and `verify` create a schedule; the task object of the kind is required (400), and a script sequence needs `osScript` or `osScript2` (400); another kind 404. `osScript` and `osScriptParam` are the pre-processing script and its parameter, `osScript2` and `osScriptParam2` the post-processing ones, as the API reference names them.
 - `POST /schedules?source={id}` duplicates a schedule under the name `<name> copy` (FileMaker Server's name to verify).
-- `PATCH /schedules/{id}` changes the fields given; a timing object replaces the whole timing. With `"status": "RUNNING"` it then runs the schedule at once and returns when it ends; a failed run gets 500, code `3`. The other schedule calls answer meanwhile. An `endTime` that is not a time, or is before the time of `startTimeStamp`, gets 400.
+- `PATCH /schedules/{id}` changes the fields given; a timing object replaces the whole timing. With `"status": "RUNNING"` it then starts the schedule. A run that fails within 10 seconds gets 500, code `3`; otherwise the reply comes when the run ends, after 10 seconds at most, with `status` `RUNNING` in both cases. A longer run goes on by itself: `GET /schedules/{id}` shows `RUNNING` until it ends, then its `lastError`. When its last run goes on it is not started again: 409 (what FileMaker Server answers in these cases: to verify). The other schedule calls answer meanwhile. An `endTime` that is not a time, or is before the time of `startTimeStamp`, gets 400.
 - `DELETE /schedules/{id}` removes it from the file.
 - Replies give `status` (`RUNNING` or `IDLE`), `lastRun` (the start of the last run), `lastError` (0, or -1 when that run failed: `Event.log` says why) and `nextRun` (absent when the schedule is disabled, will not run again, or schedules are turned off). `lastRun` and `lastError` cover the time since the server started, scheduled runs included. The times are local, `YYYY-MM-DDTHH:MM:SS`; that format and the error codes are (to verify). The script password is written to the file but never returned.
 - `runOSScriptsAsUser` (system scripts and script sequences) gets 400: system scripts run as the server's user ([backups.md](backups.md) §3.4).

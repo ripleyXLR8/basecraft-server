@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::Config;
 use crate::hosting::{Action, FileState, Hosted};
-use crate::schedule::event;
+use crate::schedule::{Start, event};
 
 const HELP: &str = "commands: list | open|close|pause|resume FILE|all | rescan \
                     | backup | cancel | run SCHEDULE | reload | quit";
@@ -90,10 +90,10 @@ pub fn command(cfg: &Arc<Config>, line: &str) -> String {
             }
         },
         ("run", name) if !name.is_empty() => match sched {
-            Some(s) => match s.run_named(name) {
-                Some(true) => String::new(),
-                Some(false) => format!("schedule {name:?} failed: see the log"),
-                None => format!("no schedule {name:?}"),
+            Some(s) => match s.start_named(name) {
+                Start::Started => format!("schedule {name:?} started"),
+                Start::StillRunning => format!("schedule {name:?} is already running"),
+                Start::Missing => format!("no schedule {name:?}"),
             },
             None => format!("no schedule {name:?}"),
         },
