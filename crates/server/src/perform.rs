@@ -1015,8 +1015,8 @@ fn download_file(f: &Hosted, s: &Session, p: &mut Pop) -> Option<Vec<u8>> {
 }
 
 /// `0x56`: a query program (find.md); the reply is its node `[3]`. Steps
-/// that change the file's structure: full access only, as for `upload`,
-/// new fonts in `[25].[5]` included (to verify).
+/// that change the file's structure: full access only, but for fonts new to
+/// the file from an account that writes records.
 fn query(f: &Hosted, s: &Session, p: &mut Pop) -> Option<Vec<u8>> {
     p.u8()?;
     let program = store::parse_stream(&[], p.block()?).ok()?;
@@ -1060,7 +1060,8 @@ fn query(f: &Hosted, s: &Session, p: &mut Pop) -> Option<Vec<u8>> {
                 }
             }
         }
-        st.query(&program)?
+        let view = s.view(&mut st, f.id);
+        st.query_as(&program, &view)?
     };
     eprintln!("  query -> {}", brief(&b));
     Some(Push::default().data(&b).raw(&[0; 19]).done())
@@ -4067,6 +4068,31 @@ mod tests {
         let missing = [&DONE[..22], &[0; 6]].concat();
         assert_ne!(t.download(&mut a, &index), missing);
         assert_eq!(t.download(&mut n, &index), missing);
+    }
+
+    /// A program that adds a font, which a limited account may do, reads
+    /// no more than another one.
+    #[test]
+    fn a_new_font_does_not_open_hidden_fields() {
+        let t = setup("read-font");
+        restrict(&t);
+        let (tp, city) = (t.table(), fmp12::save::path_elem(t.fx.city));
+        let value = comp(&[&tp, &[5], &[1], &city]);
+        let program = query_stack(
+            &[
+                step(&[(0, &[0x28]), (1, &[1, 2, 1, 1]), (2, &[1, 25, 1, 5])]),
+                step(&[(0, &[0x2a]), (1, &value), (2, &[1, 3, 1, 1])]),
+            ],
+            &[
+                0x20, 2, 0x80, 0x20, 1, 0x80, 0x28, 0x80, 0x05, 0x80, 0x04, 0x03, 0x0e, 0x3b, 0x32,
+                0x35, 0x37, 0x3b, 0x40, 0x40, 0x40,
+            ],
+        );
+        let r = t.run(&mut t.session("nocity"), 0x56, &program);
+        assert_ne!(r, err::NO_PRIVILEGE.to_be_bytes());
+        assert!(!holds(&r, "London"));
+        let r = t.run(&mut t.session("Admin"), 0x56, &program);
+        assert!(holds(&r, "London"));
     }
 
     /// An account with full access gets each node octet for octet as the
