@@ -214,6 +214,8 @@ fn console_calls_exist_in_admin_api() {
         ("PATCH", "/schedules/x"),
         ("POST", "/schedules/backup"),
         ("POST", "/schedules/filemakerscript"),
+        ("PATCH", "/server/config/general"),
+        ("PATCH", "/server/config/security"),
     ] {
         assert!(
             calls.iter().any(|(m, p)| (m.as_str(), p.as_str()) == want),
@@ -277,6 +279,21 @@ fn console_page_and_one_action() {
     ] {
         assert!(js.contains(used), "script uses {used}");
     }
+    // What the page needs for the keyboard and a screen reader, the
+    // password of an encrypted file, local dates; no UTC date.
+    for used in [
+        "aria-label",
+        "aria-current",
+        "\"alert\"",
+        "data-row",
+        "saveKey",
+        "decryptHint",
+        "getDate()",
+        "s.lastError",
+    ] {
+        assert!(js.contains(used), "script uses {used}");
+    }
+    assert!(!js.contains("toISOString().slice"));
     // The script's helpers are declared once (a second `function files`
     // once hid the first).
     for f in ["files", "scope", "schedules", "fill"] {

@@ -10,6 +10,8 @@ let tab = "dashboard";
 let timer = null;
 // The schedule whose edit form is shown (its id), or null.
 let editing = null;
+// The encrypted file whose password form is shown (its id), or null.
+let unlocking = null;
 // The hosted files of the last refresh, for the forms' file lists.
 let lastFiles = [];
 
@@ -28,6 +30,7 @@ function el(tag, attrs, ...kids) {
 
 function say(text, kind) {
   const m = $("#msg");
+  m.setAttribute("role", kind === "error" ? "alert" : "status");
   m.textContent = text || "";
   m.className = kind || "";
 }
@@ -52,15 +55,23 @@ async function api(method, path, body) {
   return j.response || {};
 }
 
-// Runs an action, reports it, refreshes the view.
-async function act(label, method, path, body) {
+// Runs an action, reports it, refreshes the view. `form`: the form it
+// comes from, rebuilt empty once the action is done; after an error it
+// keeps what was typed.
+async function act(label, method, path, body, form) {
+  say(label + "…");
   try {
     await api(method, path, body);
     say(label + ": done", "ok");
+    if (form) {
+      delete form.dataset.dirty;
+      if (form.dataset.form.startsWith("edit")) editing = null;
+      if (form.dataset.form.startsWith("open")) unlocking = null;
+    }
   } catch (e) {
     say(label + ": " + e.message, "error");
   }
-  await refresh();
+  await refresh(true);
 }
 
 function sure(text) { return window.confirm(text); }
@@ -109,6 +120,9 @@ function end() {
   sessionStorage.removeItem(KEY);
   clearInterval(timer);
   timer = null;
+  editing = unlocking = null;
+  // Nothing of this session, typed or shown, stays for the next one.
+  for (const s of document.querySelectorAll("main section")) s.replaceChildren();
   show();
 }
 
@@ -119,9 +133,9 @@ function show() {
   $("#refresh").hidden = !inside;
   $("#logout").hidden = !inside;
   if (inside) {
-    refresh();
+    refresh(true);
     // ponytail: polls every 15 s; push updates would need a new API.
-    if (!timer) timer = setInterval(refresh, 15000);
+    if (!timer) timer = setInterval(() => refresh(false), 15000);
   } else {
     $("#who").textContent = "";
   }
@@ -129,7 +143,11 @@ function show() {
 
 function pick(name) {
   tab = name;
-  for (const b of document.querySelectorAll("nav button")) b.classList.toggle("on", b.dataset.tab === name);
+  for (const b of document.querySelectorAll("nav button")) {
+    b.classList.toggle("on", b.dataset.tab === name);
+    if (b.dataset.tab === name) b.setAttribute("aria-current", "page");
+    else b.removeAttribute("aria-current");
+  }
   for (const s of document.querySelectorAll("main section")) s.hidden = s.id !== name;
 }
 
@@ -140,7 +158,7 @@ function pill(text, cls) { return el("span", { class: "pill " + (cls || text) },
 function table(heads, rows, empty) {
   if (!rows.length) return el("p", { class: "empty" }, empty);
   return el("table", {},
-    el("thead", {}, el("tr", {}, heads.map((h) => el("th", {}, h)))),
+    el("thead", {}, el("tr", {}, heads.map((h) => el("th", { scope: "col" }, h)))),
     el("tbody", {}, rows.map((r) => el("tr", {}, r.map((c) =>
       el("td", c instanceof HTMLElement && c.dataset.acts ? { class: "acts" } : {}, c))))));
 }
@@ -151,8 +169,13 @@ function acts(...buttons) {
   return s;
 }
 
-function button(label, onclick, danger) {
-  return el("button", { type: "button", class: danger ? "danger" : null, onclick }, label);
+// `what`: the name of the row the button acts on, read out with its
+// label; `row` tells the row apart from the others (its name by default).
+function button(label, onclick, danger, what, row) {
+  return el("button", {
+    type: "button", class: danger ? "danger" : null, onclick,
+    "aria-label": what ? `${label} ${what}` : null, "data-row": row ?? what ?? "",
+  }, label);
 }
 
 function bytes(n) {
@@ -162,13 +185,32 @@ function bytes(n) {
   return (i ? n.toFixed(1) : n) + " " + u[i];
 }
 
-// A view is left alone while one of its forms is being filled in, so the
-// periodic refresh does not wipe what is typed.
+// Whether the refresh being drawn was asked for (a button), not periodic.
+let asked = false;
+
+// Draws a view again. The periodic refresh leaves it alone while the
+// focus is in one of its forms. A form with something typed in it is kept
+// as it is, and the focus goes back to the same button, or else to the
+// same row, or to the view's title.
 function fill(id, ...kids) {
   const s = $("#" + id);
   const a = document.activeElement;
-  if (a && a.form && s.contains(a)) return;
-  s.replaceChildren(...kids.flat());
+  const inside = a && s.contains(a);
+  if (inside && a.form && !asked) return;
+  const next = document.createDocumentFragment();
+  next.append(...kids.flat());
+  for (const old of s.querySelectorAll("form[data-dirty]")) {
+    const same = [...next.querySelectorAll("form")].find((f) => f.dataset.form === old.dataset.form);
+    if (same) same.replaceWith(old);
+  }
+  s.replaceChildren(next);
+  if (!inside) return;
+  if (a.isConnected) return a.focus();
+  const row = a.dataset.row;
+  const near = row ? [...s.querySelectorAll("button")].filter((b) => b.dataset.row === row) : [];
+  const to = near.find((b) => b.textContent === a.textContent) || near[0] || s.querySelector("h1");
+  if (to.tagName === "H1") to.tabIndex = -1;
+  to.focus();
 }
 
 function failed(id, what, err) {
@@ -194,16 +236,48 @@ function scope(t) {
   return t.resourceType === "SINGLE_DB" ? (t.resource || "").split(/[\\/:]/).pop() : "all files";
 }
 
+// When a schedule last ran (since the server started) and how it went.
+function lastRun(s) {
+  if (s.status === "RUNNING") return pill("running", "on");
+  if (!s.lastRun) return "not yet";
+  return [s.lastRun.replace("T", " ") + " ", s.lastError ? pill("failed", "off") : pill("ok", "on")];
+}
+
+// Today where the administrator is, YYYY-MM-DD (toISOString gives UTC's).
+function today() {
+  const d = new Date();
+  const two = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}`;
+}
+
 // ---- views ----
 
-async function refresh() {
-  if (!token) return;
+// The refreshes started and those not answered yet.
+let started = 0;
+let waiting = 0;
+
+// `now`: asked for, and drawn even if another is under way; the periodic
+// one is skipped then.
+async function refresh(now) {
+  if (!token || (waiting && !now)) return;
+  const mine = ++started;
+  waiting++;
+  try {
+    await draw(mine, now);
+  } finally {
+    waiting--;
+  }
+}
+
+async function draw(mine, now) {
   const get = (p) => api("GET", p);
   const [meta, status, dbs, cls, sch, gen, sec, dapi] = await Promise.allSettled([
     get("/server/metadata"), get("/server/status"), get("/databases"), get("/clients"),
     get("/schedules"), get("/server/config/general"), get("/server/config/security"), get("/fmdapi/config"),
   ]);
-  if (!token) return;
+  // A later refresh has fresher figures.
+  if (!token || mine !== started) return;
+  asked = !!now;
   if (meta.status === "fulfilled") $("#who").textContent = `${meta.value.serverName} · ${meta.value.productName} ${meta.value.version}`;
   dashboard(meta, status, dbs, cls, sch);
   if (dbs.status === "fulfilled") lastFiles = dbs.value.databases || [];
@@ -242,19 +316,54 @@ function dashboard(meta, status, dbs, cls, sch) {
 function files(r) {
   const fileAct = (f, status, label) => () => act(`${label} ${f.filename}`, "PATCH", "/databases/" + encodeURIComponent(f.id), { status });
   const rows = (r.databases || []).map((f) => [
-    f.filename, pill(f.status), f.clients, bytes(f.size), (f.enabledExtPrivileges || []).join(", "),
+    f.filename, [pill(f.status), f.isEncrypted ? " encrypted" : ""], f.clients, bytes(f.size), (f.enabledExtPrivileges || []).join(", "),
     acts(
-      f.status === "CLOSED" && button("Open", fileAct(f, "OPENED", "Open")),
-      f.status === "NORMAL" && button("Pause", fileAct(f, "PAUSED", "Pause")),
-      f.status === "PAUSED" && button("Resume", fileAct(f, "RESUMED", "Resume")),
+      f.status === "CLOSED" && button("Open", f.isEncrypted && !f.hasSavedDecryptKey
+        ? () => { unlocking = f.id; showForm("files"); }
+        : fileAct(f, "OPENED", "Open"), false, f.filename),
+      f.status === "NORMAL" && button("Pause", fileAct(f, "PAUSED", "Pause"), false, f.filename),
+      f.status === "PAUSED" && button("Resume", fileAct(f, "RESUMED", "Resume"), false, f.filename),
       f.status !== "CLOSED" && button("Close", () => sure(`Close ${f.filename}? Its clients are disconnected.`)
-        && fileAct(f, "CLOSED", "Close")(), true),
+        && fileAct(f, "CLOSED", "Close")(), true, f.filename),
       f.status === "CLOSED" && button("Remove", () => sure(`Remove ${f.filename} from hosting? It moves to the Removed_by_admin folder.`)
-        && act(`Remove ${f.filename}`, "DELETE", "/databases/" + encodeURIComponent(f.id)), true)),
+        && act(`Remove ${f.filename}`, "DELETE", "/databases/" + encodeURIComponent(f.id)), true, f.filename)),
   ]);
+  const locked = (r.databases || []).find((f) => f.id === unlocking && f.status === "CLOSED");
   fill("files", el("h1", {}, "Files"),
     el("p", { class: "note" }, `${r.openDBCount} of ${r.totalDBCount} open`),
-    table(["Name", "Status", "Clients", "Size", "Extended privileges", ""], rows, "No hosted files"));
+    table(["Name", "Status", "Clients", "Size", "Extended privileges", "Actions"], rows, "No hosted files"),
+    locked ? [el("h2", {}, `Open ${locked.filename}`), unlockForm(locked)] : "");
+}
+
+// The encryption password of a closed file: sent once, never kept here.
+function unlockForm(f) {
+  const open = (ev) => {
+    ev.preventDefault();
+    const form = ev.target;
+    const body = { status: "OPENED", key: form.key.value };
+    if (form.save.checked) body.saveKey = true;
+    form.key.value = "";
+    act(`Open ${f.filename}`, "PATCH", "/databases/" + encodeURIComponent(f.id), body, form);
+  };
+  return el("form", { class: "inline", "data-form": "open " + f.id, onsubmit: open },
+    el("label", {}, "Encryption password", el("input", { name: "key", type: "password", required: true, autocomplete: "off" })),
+    f.decryptHint ? el("p", { class: "note" }, "Hint: " + f.decryptHint) : "",
+    el("label", { class: "check" }, el("input", { name: "save", type: "checkbox" }), "Save the password on the server"),
+    el("button", { type: "submit" }, "Open"),
+    cancel(() => { unlocking = null; }));
+}
+
+// Shows the form just asked for in view `id`, ready to type in.
+async function showForm(id) {
+  pick(id);
+  await refresh(true);
+  const f = $(`#${id} form[data-form^="edit"], #${id} form[data-form^="open"]`);
+  if (f) f.querySelector("input").focus();
+}
+
+// The Cancel button of a form: `forget` makes the next drawing leave it out.
+function cancel(forget) {
+  return button("Cancel", () => { forget(); refresh(true); });
 }
 
 function clients(r) {
@@ -262,24 +371,25 @@ function clients(r) {
     c.userName, c.computerName, c.ipaddress, c.appVersion, c.connectTime,
     (c.guestFiles || []).map((g) => `${g.filename} (${g.accountName})`).join(", "),
     acts(button("Disconnect", () => sure(`Disconnect ${c.userName}?`)
-      && act(`Disconnect ${c.userName}`, "DELETE", "/clients/" + encodeURIComponent(c.id) + "?graceTime=0"), true)),
+      && act(`Disconnect ${c.userName}`, "DELETE", "/clients/" + encodeURIComponent(c.id) + "?graceTime=0"), true, c.userName, c.id)),
   ]);
   fill("clients", el("h1", {}, "Clients"),
-    table(["User", "Computer", "Address", "Version", "Connected", "Files", ""], rows, "No client connected"));
+    table(["User", "Computer", "Address", "Version", "Connected", "Files", "Actions"], rows, "No client connected"));
 }
 
 function scheduleRow(s, extra) {
   const id = "/schedules/" + encodeURIComponent(s.id);
   return [
     s.name, ...extra, when(s), pill(s.enabled ? "on" : "off"),
+    (s.nextRun || "none").replace("T", " ").slice(0, 16), lastRun(s),
     acts(
-      button("Run now", () => act(`Run ${s.name}`, "PATCH", id, { status: "RUNNING" })),
+      button("Run now", () => act(`Run ${s.name}`, "PATCH", id, { status: "RUNNING" }), false, s.name),
       s.enabled
-        ? button("Disable", () => act(`Disable ${s.name}`, "PATCH", id, { enabled: false }))
-        : button("Enable", () => act(`Enable ${s.name}`, "PATCH", id, { enabled: true })),
-      button("Edit", () => { editing = s.id; pick("schedules"); refresh(); }),
+        ? button("Disable", () => act(`Disable ${s.name}`, "PATCH", id, { enabled: false }), false, s.name)
+        : button("Enable", () => act(`Enable ${s.name}`, "PATCH", id, { enabled: true }), false, s.name),
+      button("Edit", () => { editing = s.id; showForm("schedules"); }, false, s.name),
       button("Delete", () => sure(`Delete the schedule ${s.name}?`)
-        && act(`Delete ${s.name}`, "DELETE", id), true)),
+        && act(`Delete ${s.name}`, "DELETE", id), true, s.name)),
   ];
 }
 
@@ -291,7 +401,7 @@ function timing(f, date) {
   const start = `${date}T${f.time.value}:00`;
   const t = { startTimeStamp: start };
   const every = Number(f.every.value);
-  if (every > 0) t.repeatTask = { repeatFrequency: every, repeatInterval: "MINUTES", endTime: `${f.until.value}:00` };
+  if (every > 0) t.repeatTask = { repeatFrequency: every, repeatInterval: "MINUTES", endTime: `${f.until.value || "23:59"}:00` };
   const days = DAYS.filter((d) => f["d" + d].checked);
   if (days.length && days.length < 7) return { weeklyType: { ...t, daysOfTheWeek: days } };
   return { everyndaysType: { ...t, dailyDays: Math.max(1, Number(f.ndays.value) || 1) } };
@@ -316,20 +426,18 @@ function timeFields(s) {
 
 function editForm(s) {
   const date = ((s.weeklyType || s.everyndaysType || s.onceType || {}).startTimeStamp || "").split("T")[0]
-    || new Date().toISOString().slice(0, 10);
+    || today();
   const save = async (ev) => {
     ev.preventDefault();
     const f = ev.target;
     const body = { name: f.name.value, ...(s.onceType ? { onceType: { startTimeStamp: `${date}T${f.time.value}:00` } } : timing(f, date)) };
-    editing = null;
-    document.activeElement.blur();
-    await act(`Edit ${s.name}`, "PATCH", "/schedules/" + encodeURIComponent(s.id), body);
+    await act(`Edit ${s.name}`, "PATCH", "/schedules/" + encodeURIComponent(s.id), body, f);
   };
-  return el("form", { class: "inline", onsubmit: save },
+  return el("form", { class: "inline", "data-form": "edit " + s.id, onsubmit: save },
     el("label", {}, "Name", el("input", { name: "name", value: s.name, required: true })),
     timeFields(s),
     el("button", { type: "submit" }, "Save"),
-    button("Cancel", () => { editing = null; refresh(); }));
+    cancel(() => { editing = null; }));
 }
 
 function schedules(list) {
@@ -348,7 +456,7 @@ function schedules(list) {
     : what(s));
   const shown = list.find((s) => s.id === editing);
   fill("schedules", el("h1", {}, "Schedules"),
-    table(["Name", "Kind", "Task", "When", "Enabled", ""], list.map((s) => scheduleRow(s, [kind2(s), what2(s)])), "No schedule"),
+    table(["Name", "Kind", "Task", "When", "Enabled", "Next run", "Last run", "Actions"], list.map((s) => scheduleRow(s, [kind2(s), what2(s)])), "No schedule"),
     shown ? [el("h2", {}, `Edit ${shown.name}`), editForm(shown)] : "",
     el("h2", {}, "New script schedule"), scriptForm());
 }
@@ -356,7 +464,7 @@ function schedules(list) {
 // A FileMaker script of a hosted file, run as an account: the password
 // goes to the server once and is never shown again.
 function scriptForm() {
-  return el("form", { class: "inline", onsubmit: newScript },
+  return el("form", { class: "inline", "data-form": "script", onsubmit: newScript },
     el("label", {}, "Name", el("input", { name: "name", required: true })),
     el("label", {}, "File", el("select", { name: "db", required: true },
       lastFiles.map((d) => el("option", { value: d.filename }, d.filename)))),
@@ -373,9 +481,8 @@ function scriptForm() {
 async function newScript(ev) {
   ev.preventDefault();
   const f = ev.target;
-  const today = new Date().toISOString().slice(0, 10);
   const body = {
-    name: f.name.value, enabled: true, ...timing(f, today),
+    name: f.name.value, enabled: true, ...timing(f, today()),
     filemakerScriptType: {
       resource: f.db.value, fmScriptName: f.script.value, fmScriptParam: f.param.value,
       fmScriptAccount: f.account.value, fmScriptPassword: f.password.value,
@@ -383,8 +490,7 @@ async function newScript(ev) {
     },
   };
   f.password.value = "";
-  document.activeElement.blur();
-  await act(`New schedule ${f.name.value}`, "POST", "/schedules/filemakerscript", body);
+  await act(`New schedule ${f.name.value}`, "POST", "/schedules/filemakerscript", body, f);
 }
 
 function backups(list, dbs) {
@@ -394,7 +500,7 @@ function backups(list, dbs) {
     s.backupType.backupTarget || "default folder",
     [s.backupType.verify && "verify", s.backupType.clone && "clone"].filter(Boolean).join(", "),
   ]));
-  const form = el("form", { class: "inline", onsubmit: newBackup },
+  const form = el("form", { class: "inline", "data-form": "backup", onsubmit: newBackup },
     el("label", {}, "Name", el("input", { name: "name", required: true })),
     el("label", {}, "Time", el("input", { name: "time", type: "time", value: "02:00", required: true })),
     el("label", {}, "Keep", el("input", { name: "keep", type: "number", min: "1", value: "7", required: true })),
@@ -405,31 +511,70 @@ function backups(list, dbs) {
     el("button", { type: "submit" }, "Add backup schedule"));
   fill("backups", el("h1", {}, "Backups"),
     el("p", { class: "note" }, "Backups run from backup schedules. Run now starts one at once."),
-    table(["Name", "Files", "Keep", "Folder", "Options", "When", "Enabled", ""], rows, "No backup schedule"),
+    table(["Name", "Files", "Keep", "Folder", "Options", "When", "Enabled", "Next run", "Last run", "Actions"], rows, "No backup schedule"),
     el("h2", {}, "New daily backup"), form);
 }
 
 async function newBackup(ev) {
   ev.preventDefault();
   const f = ev.target;
-  const today = new Date().toISOString().slice(0, 10);
   const backupType = { maxBackups: Number(f.keep.value), verify: f.verify.checked, clone: f.clone.checked };
   if (f.db.value) Object.assign(backupType, { resourceType: "SINGLE_DB", resource: f.db.value });
   else backupType.resourceType = "ALL_DB";
   await act(`New schedule ${f.name.value}`, "POST", "/schedules/backup", {
     name: f.name.value, enabled: true,
-    everyndaysType: { startTimeStamp: `${today}T${f.time.value}:00`, dailyDays: 1 }, backupType,
-  });
+    everyndaysType: { startTimeStamp: `${today()}T${f.time.value}:00`, dailyDays: 1 }, backupType,
+  }, f);
+}
+
+// What the settings are called on the page; another one goes by its name.
+const SETTINGS = {
+  cacheSize: "Database cache (MB)",
+  maxFiles: "Hosted files, at most",
+  maxProConnections: "FileMaker Pro clients, at most (0: no limit)",
+  maxPSOS: "Server scripts at once, at most",
+  openDatabasesOnStart: "Open the files when the server starts",
+  onlyOpenLastOpenedDatabases: "Open only the files last open",
+  useSchedules: "Run schedules at their times",
+  requireSecureDB: "Open password-protected files only",
+  denyGuestAndAutoLogin: "Deny guest and automatic login",
+};
+
+// A form of settings `r`: a number or a box each. `save` gets the changed
+// ones and the form.
+function settingsForm(name, r, save) {
+  if (r.status !== "fulfilled") return el("p", { class: "empty" }, r.reason.message);
+  const read = (i) => (i.type === "checkbox" ? i.checked : i.type === "number" ? Number(i.value) : i.value);
+  const submit = (ev) => {
+    ev.preventDefault();
+    const f = ev.target;
+    const changed = {};
+    for (const i of f.querySelectorAll("input")) {
+      if (read(i) !== r.value[i.name]) changed[i.name] = read(i);
+    }
+    if (Object.keys(changed).length) save(changed, f);
+    else say("Nothing changed");
+  };
+  return el("form", { class: "inline settings", "data-form": name, onsubmit: submit },
+    Object.entries(r.value).map(([k, v]) => {
+      const label = SETTINGS[k] || k;
+      return typeof v === "boolean"
+        ? el("label", { class: "check" }, el("input", { name: k, type: "checkbox", checked: v }), label)
+        : el("label", {}, label, el("input", typeof v === "number"
+          ? { name: k, type: "number", min: "0", required: true, value: v } : { name: k, value: v }));
+    }),
+    el("button", { type: "submit" }, "Save"));
 }
 
 function settings(gen, sec, dapi) {
-  const list = (r) => r.status === "fulfilled"
-    ? el("dl", {}, Object.entries(r.value).flatMap(([k, v]) => [el("dt", {}, k), el("dd", {}, String(v))]))
-    : el("p", { class: "empty" }, r.reason.message);
   const on = dapi.status === "fulfilled" && dapi.value.enabled;
   fill("settings", el("h1", {}, "Settings"),
-    el("h2", {}, "General"), el("p", { class: "note" }, "Read only here: change them with fmsadmin set serverconfig or the Admin API."), list(gen),
-    el("h2", {}, "Security"), el("p", { class: "note" }, "Read only."), list(sec),
+    el("h2", {}, "General"),
+    el("p", { class: "note" }, "The client limit, the server script limit and the schedules switch apply at once, the others when the server process next starts."),
+    settingsForm("general", gen, (body, f) => act("General settings", "PATCH", "/server/config/general", body, f)),
+    el("h2", {}, "Security"),
+    el("p", { class: "note" }, "Files are checked against them when they are opened; guests are denied at once."),
+    settingsForm("security", sec, (body, f) => act("Security settings", "PATCH", "/server/config/security", body, f)),
     el("h2", {}, "Data API ", pill(on ? "on" : "off")),
     dapi.status === "fulfilled"
       ? button(on ? "Turn the Data API off" : "Turn the Data API on",
@@ -441,7 +586,9 @@ function settings(gen, sec, dapi) {
 
 $("#login").addEventListener("submit", login);
 $("#logout").addEventListener("click", logout);
-$("#refresh").addEventListener("click", () => refresh());
+$("#refresh").addEventListener("click", () => refresh(true));
+// A form is marked at the first change typed in it (see fill).
+$("main").addEventListener("input", (ev) => { if (ev.target.form) ev.target.form.dataset.dirty = "1"; });
 for (const b of document.querySelectorAll("nav button")) b.addEventListener("click", () => pick(b.dataset.tab));
 pick(tab);
 show();
