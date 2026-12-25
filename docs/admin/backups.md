@@ -64,9 +64,9 @@ Daily_2026-12-04_0000/
 - Closed files are skipped; paused ones are backed up.
 - **Verify** reads each copy back from the backup folder, opens it with BaseCraft's `fmp12` reader and runs BaseCraft's consistency check (`fmstore::recover::check`). A copy that fails is logged as an error and the run is marked failed; the copy is kept, and no older run is removed.
 - **Clone** is BaseCraft's "Save a Copy As › clone" of the copy. If the clone cannot be made the run is marked failed; the copy stays.
-- **Keep N** (`0` keeps them all): after a run whose copies are all good, only the N newest runs of that label stay (by the time their folder was written). The copies are flushed to the disk first, and the run just made is never removed. A run with a damaged copy removes nothing: as long as a file fails its check, runs add up. Without `verify` a damaged copy is not noticed.
+- **Keep N** (`0` keeps them all): after a run whose copies are all good, only the N newest runs of that label stay (by the time their folder was written). The copies, container files and clones included, are flushed to the disk first, and the run just made is never removed. An older run that holds the newest copy of a file missing from the runs kept (a closed file, one no longer hosted or no longer in the schedule) stays too, beyond N, until that file is backed up again; delete it by hand if the file is gone for good. With `verify`, a damaged copy does not count as that copy. A run with a damaged copy removes nothing: as long as a file fails its check, runs add up. Without `verify` a damaged copy is not noticed.
 - A run that finds no open file to copy fails with "no open databases to back up", makes no folder and removes nothing.
-- `_InProgress` folders of the same label, left by a crash, are removed by the next run of the server (not by the command line).
+- `_InProgress` folders of the same label begun two days ago or more, by the date in their names, were left by a crash: the next run of the server removes them (not the command line). A more recent one is left alone: another process may still be writing it.
 
 **What a run may write or delete.** Everything stays inside the backup folder:
 - a label is a single folder name (letters, digits, space, `-`, `_`, `.`; no separator, not starting with a dot);
@@ -146,7 +146,7 @@ A schedule has exactly one of `backup`, `script`, `verify`, `message`, `system_s
 
 Each schedule runs at most once in a minute. If the scheduler missed minutes (a long task, the computer asleep), each schedule due in them runs once when it wakes; runs missed while the server was stopped are not made up. Each schedule runs on its own thread, so a long script does not hold up a backup; a schedule still running when it is due again is skipped, with a warning. Backups wait for each other, and so do scripts of one file.
 
-A file with a wrong entry (an unknown date, a number written as text…) is refused as a whole: the server does not start with it, and a running server logs an error and keeps the schedules it has.
+A schedule with a wrong entry (an unknown date, a number written as text…) is left out, with an error in the log; the others run. A file that is not JSON, or has no `schedules` list, is refused as a whole: the server does not start with it, and a running server logs an error and keeps the schedules it has.
 
 **Clock changes.** Times are local. When daylight saving starts, a schedule due in the missing hour runs once, right after it. When it ends, repeating schedules run in both passes of the repeated hour, daily ones once. When the clock goes back by more than an hour, every schedule goes on from the new time, with a warning in the log.
 
@@ -228,7 +228,7 @@ Schedule events go to the server's standard error and, with a logs folder, to `E
 From the public Claris documentation (§1.2); not checked against FileMaker Server's own progressive folder.
 
 - `--progressive DIR` turns progressive backup on; without it the server logs event 779 `Progressive backup is disabled.` at start, as FileMaker Server does.
-- Every `--progressive-minutes` (5 by default) the open and paused files are copied into `DIR/Progressive_<date>_<time>/`, exactly like a backup run (§2): under each file's store lock, `_InProgress` while it runs, unchanged files as hard links to the previous copy. Then only the newest copy is kept, so `DIR` holds at most two copies: the last complete one and the one being written.
+- Every `--progressive-minutes` (5 by default) the open and paused files are copied into `DIR/Progressive_<date>_<time>/`, exactly like a backup run (§2): under each file's store lock, `_InProgress` while it runs, unchanged files as hard links to the previous copy. Then only the newest copy is kept, so `DIR` holds at most two copies: the last complete one and the one being written (plus the last one of a file closed since, §2).
 - The interval is a duration, so time zone and daylight saving changes do not move it.
 - **Cancel.** `cancel` at the console (and `Host::cancel_backup`) stops the running backup of hosted files before its next file and after its last copy; the run fails with "cancelled", its `_InProgress` folder is removed and older runs are untouched. With no backup running, nothing happens.
 

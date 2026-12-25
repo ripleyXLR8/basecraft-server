@@ -1162,7 +1162,7 @@ impl<'p> Scripts<'p> {
         let mut w = Window::new(db, sh.id);
         w.found = found.to_vec();
         w.current = 0;
-        let (o, w) = scripts::perform(db, eng, w, id, &param);
+        let (o, w) = scripts::perform(db, eng, w, id, &param)?;
         let result = o.result.to_text();
         if !result.is_empty() {
             self.out
@@ -2151,7 +2151,7 @@ fn call(cfg: &Config, req: &Req, token: &str, s: &Session, rest: &[&str], p: &Js
             let mut w = Window::new(db, sh.id);
             w.found = (0..db.table(sh.table).map_or(0, |t| t.records.len())).collect();
             w.current = 0;
-            let (o, _) = scripts::perform(db, &mut eng, w, id, &param);
+            let (o, _) = scripts::perform(db, &mut eng, w, id, &param)?;
             let mut out = json!({"scriptError": o.last_error.to_string()});
             let result = o.result.to_text();
             if !result.is_empty() {

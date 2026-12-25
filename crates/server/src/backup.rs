@@ -8,7 +8,7 @@
 //!
 //! Every write and delete of a run stays inside `root`: the label cannot
 //! name another folder, and rotation only removes folders of `root` whose
-//! name is `<label>_<date>_<time>[_n]`.
+//! name is `<label>_<date>_<time>[_n]`, and that hold no file's only copy.
 
 use fmp12::ear::Encryption;
 use std::io;
@@ -19,7 +19,8 @@ use crate::hosting::{FileState, Host};
 /// What a run does besides the copy.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Options {
-    /// Runs of this label to keep, this one included; 0 keeps them all.
+    /// Runs of this label to keep, this one included; 0 keeps them all. An
+    /// older run with the last copy of a file stays too.
     pub keep: usize,
     /// Reopen each copy and run the consistency check on it.
     pub verify: bool,
@@ -108,7 +109,7 @@ pub fn hosted(
 /// `interval`, the hosted files go into `<root>/Progressive_<date>_<time>`,
 /// unchanged files as hard links to the previous copy, and only the newest
 /// copy stays; the one being written is `…_InProgress` meanwhile, so there
-/// are at most two.
+/// are at most two, and the last copy of a file closed since.
 // ponytail: whole changed files are copied, not the changed blocks.
 pub fn progressive(host: &Host, root: &Path) -> Result<Report, String> {
     let opts = Options {
@@ -170,23 +171,32 @@ fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
         if t.is_dir() {
             copy_tree(&e.path(), &to.join(e.file_name()))?;
         } else if t.is_file() {
-            std::fs::copy(e.path(), to.join(e.file_name()))?;
+            // Not fs::copy: the copy must be open for writing to be flushed.
+            let mut from = std::fs::File::open(e.path())?;
+            let mut copy = std::fs::File::create(to.join(e.file_name()))?;
+            io::copy(&mut from, &mut copy)?;
+            copy.sync_all()?;
+            copy.set_permissions(from.metadata()?.permissions())?;
         }
     }
     Ok(())
 }
 
-/// Removes the `_InProgress` folders of `label` beside `current`: runs cut
-/// short by a crash or a power cut. Only for hosted files, whose backups
-/// run one at a time.
+/// Removes the `_InProgress` folders of `label` beside `current` begun two
+/// days ago or more, by their names: runs cut short by a crash or a power
+/// cut. A later one may be a run of another process (the command line,
+/// another server) still being written.
 fn clear_unfinished(current: &Path, label: &str) {
     let Some(root) = current.parent() else { return };
+    let today = crate::schedule::LocalTime::now().serial.div_euclid(1440);
     for e in std::fs::read_dir(root).into_iter().flatten().flatten() {
         let unfinished = e
             .file_name()
             .to_str()
             .and_then(|n| n.strip_suffix("_InProgress"))
-            .is_some_and(|n| is_run_of(n, label));
+            .filter(|n| is_run_of(n, label))
+            .and_then(|n| crate::schedule::epoch_day(n.get(label.len() + 1..label.len() + 11)?))
+            .is_some_and(|day| day + 2 <= today);
         if unfinished
             && e.path() != current
             && let Err(e) = remove_run(root, &e.path())
@@ -246,6 +256,12 @@ fn runs(root: &Path, label: &str) -> Vec<PathBuf> {
     // `_n` runs sort after the first run of the same minute.
     v.sort_by_key(|(at, n, _)| (*at, n[..label.len() + 16].to_string(), n.len(), n.clone()));
     v.into_iter().map(|(_, _, p)| p).collect()
+}
+
+/// The `.fmp12` files in the run `dir`.
+fn copies(dir: &Path) -> Vec<String> {
+    let files = crate::hosting::scan(dir).unwrap_or_default();
+    files.into_iter().map(|(n, _)| n).collect()
 }
 
 /// Removes `dir` only if it is a real folder (not a link) directly in
@@ -364,11 +380,27 @@ fn run(
     }
     report.dir = given.join(&name);
     // A run with a bad copy never pushes out an older one, which may be the
-    // last good one.
+    // last good one. Nor does a good run without some file (closed now): the
+    // newest good copy of each file stays.
     if opts.keep > 0 && good {
         let mut all = runs(&root, label);
         all.retain(|d| *d != dir);
-        for old in &all[..all.len().saturating_sub(opts.keep - 1)] {
+        let mut kept: std::collections::BTreeSet<String> = report.files.iter().cloned().collect();
+        for (i, old) in all.iter().rev().enumerate() {
+            let only: Vec<String> = copies(old)
+                .into_iter()
+                .filter(|f| !kept.contains(f))
+                .collect();
+            if i + 1 < opts.keep || !only.is_empty() {
+                // A copy that fails the check does not stand for an older
+                // one; an encrypted one cannot be checked here.
+                kept.extend(only.into_iter().filter(|f| {
+                    !opts.verify
+                        || std::fs::read(old.join(f))
+                            .is_ok_and(|b| fmp12::ear::is_encrypted(&b) || verify(&b))
+                }));
+                continue;
+            }
             match remove_run(&root, old) {
                 Ok(()) => report
                     .removed
@@ -397,7 +429,11 @@ fn clone_into(
     };
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let to = dir.join(name);
-    std::fs::write(&to, c).map_err(|e| {
+    let written = std::fs::File::create(&to).and_then(|mut f| {
+        io::Write::write_all(&mut f, &c)?;
+        f.sync_all()
+    });
+    written.map_err(|e| {
         let _ = std::fs::remove_file(&to);
         e.to_string()
     })

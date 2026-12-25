@@ -882,6 +882,33 @@ fn encrypt(path: &std::path::Path, password: &str) {
     ok(std::fs::write(path, bytes));
 }
 
+/// Closing an encrypted file, or opening it, while a script runs on it
+/// waits for the script without holding the store the script saves to.
+#[test]
+fn encrypted_file_closed_during_a_script() {
+    let (dir, _) = common::build("sec04-lock");
+    encrypt(&dir.join("Test.fmp12"), "Ear pass 1");
+    let host = ok(Host::open_dir(&dir, basecraft_server::random_u64));
+    let f = &host.files[0];
+    ok(f.unlock("Ear pass 1"));
+    let free_while = |act: &(dyn Fn() + Sync)| {
+        std::thread::scope(|s| {
+            let script = ok(f.db.lock());
+            let h = s.spawn(act);
+            std::thread::sleep(Duration::from_millis(500));
+            let free = f.store.try_lock().is_ok();
+            drop(script);
+            ok(h.join().map_err(|_| "panicked"));
+            free
+        })
+    };
+    assert!(free_while(&|| f.forget_key()));
+    assert!(f.needs_key());
+    assert!(free_while(&|| ok(f.unlock("Ear pass 1"))));
+    assert!(!f.needs_key());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// SEC-04: an encrypted file stays closed until an administrator opens
 /// it with its encryption password (wrong ones refused); a saved
 /// password opens it again after a close, and at the next start;

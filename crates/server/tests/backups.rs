@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use basecraft_server::backup::{self, Options};
-use basecraft_server::hosting::Host;
+use basecraft_server::hosting::{Action, Host};
 use basecraft_server::schedule::{self, Scheduler};
 use fmp12::scripts::{Calc, FieldRef, Script, Step, StepParams, id};
 
@@ -351,12 +351,56 @@ fn last_good_backup_stays() {
         root.join("N_2026-01-01_0000_InProgress"),
         root.join("Other_2026-01-01_0000_InProgress"),
     );
+    // One begun today may be another process's, still being written.
+    let live = root.join(format!("N_{}_InProgress", backup::stamp()));
+    ok(std::fs::create_dir_all(&live));
     ok(std::fs::create_dir_all(&left));
     ok(std::fs::create_dir_all(&other));
     let r = ok(backup::hosted(&host, &root, "N", &[], opts));
     assert!(r.failed.is_empty(), "{:?}", r.failed);
     assert_eq!(r.removed.len(), 2);
-    assert!(r.dir.exists() && !left.exists() && other.exists());
+    assert!(r.dir.exists() && !left.exists() && other.exists() && live.exists());
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A file closed during a run keeps its last good copy, whatever the number
+/// of runs to keep; once it is backed up again the older runs go.
+#[test]
+fn closed_file_keeps_its_last_backup() {
+    let (dir, _, _) = fixture("bk-closed");
+    ok(std::fs::copy(
+        dir.join("Test.fmp12"),
+        dir.join("Other.fmp12"),
+    ));
+    let host = ok(Host::open_dir(&dir, || 0x1234_5678));
+    let root = dir.with_extension("closed");
+    let _ = std::fs::remove_dir_all(&root);
+    let opts = Options {
+        keep: 1,
+        verify: true,
+        clone: false,
+    };
+    let run = || ok(backup::hosted(&host, &root, "N", &[], opts));
+    let both = run();
+    assert_eq!(both.files.len(), 2);
+    let other = host.by_name("Other").unwrap_or_else(|| panic!("no file"));
+    assert!(other.act(Action::Close).is_some());
+    let second = run();
+    assert_eq!(second.files, ["Test.fmp12"]);
+    assert!(second.removed.is_empty() && both.dir.exists());
+    // The run without the closed file goes as usual.
+    let third = run();
+    assert_eq!(third.removed, [second.dir]);
+    assert!(both.dir.exists());
+    // A damaged copy in a newer run does not stand for the good one.
+    ok(std::fs::write(third.dir.join("Other.fmp12"), b"damaged"));
+    let fourth = run();
+    assert!(fourth.removed.is_empty() && both.dir.exists());
+    assert!(other.act(Action::Open).is_some());
+    let last = run();
+    assert_eq!((last.files.len(), last.removed.len()), (2, 3));
+    assert_eq!(ok(std::fs::read_dir(&root)).count(), 1);
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&dir);
 }

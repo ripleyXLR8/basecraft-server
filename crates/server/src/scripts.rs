@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::time::Instant;
 
 use calc::Value;
@@ -102,8 +103,9 @@ struct ServerHost<'a> {
     /// (table, field) of every field a Perform Find searched.
     found_on: BTreeSet<(u32, u32)>,
     triggers: Triggers,
-    /// The run opens and closes the file: OnFirstWindowOpen and
-    /// OnLastWindowClose exist for it (not for the Data API).
+    /// The run opens the file: OnFirstWindowOpen exists for it. For the
+    /// Data API it does not; OnLastWindowClose does, when a step closes the
+    /// last window (public Claris documentation).
     session: bool,
     /// OnLastWindowClose has run (a step closed the last window).
     closed: bool,
@@ -159,7 +161,7 @@ impl Host for ServerHost<'_> {
             Mode::Preview => mode::PREVIEW,
         };
         let found = match (ev, object) {
-            (event::FIRST_WINDOW_OPEN | event::LAST_WINDOW_CLOSE, _) if !self.session => None,
+            (event::FIRST_WINDOW_OPEN, _) if !self.session => None,
             (event::FIRST_WINDOW_OPEN.., _) => t.file(ev),
             (_, Some(o)) => t.object(w.layout, o, ev, bit),
             (_, None) => t.layout(w.layout, ev, bit),
@@ -228,8 +230,8 @@ pub struct Saved {
 /// is a new record whose id a client was given or of a table whose
 /// serial number a client took meanwhile. The next serial values it moved
 /// are saved too, with or without records. `Err` when the account
-/// does not log in or the file does not load (3), or `f` fails (nothing
-/// is saved). Globals set during the run are not saved.
+/// does not log in, the file does not load or is closed before the save
+/// (3), or `f` fails (nothing is saved). Globals set during the run are not saved.
 ///
 /// The database is loaded once per file and kept in step with the
 /// store's commits (records read again one by one); the store is locked
@@ -251,7 +253,12 @@ pub fn transact<T>(
             UNAVAILABLE
         })?;
         catch_up(&mut shared, &mut st, account, password)?;
-        (Opened::new(hosted, &st), session)
+        let file = Opened::new(hosted, &st);
+        // After the count of closings was read: no close is missed.
+        if hosted.state() == FileState::Closed {
+            return Err(UNAVAILABLE);
+        }
+        (file, session)
     };
     let db = shared.as_mut().ok_or(UNAVAILABLE)?;
     db.access.session = Some(session);
@@ -301,6 +308,12 @@ pub fn transact<T>(
         return Ok((out, saved));
     }
     let mut st = hosted.lock_store().map_err(|_| UNAVAILABLE)?;
+    // The file on disk, or the store, may be another one by now.
+    if file.open.closed() {
+        eprintln!("  the file was closed during the run, nothing saved");
+        *shared = None;
+        return Err(UNAVAILABLE);
+    }
     if let Some(why) = conflict(&st, owner, &changed, &moved) {
         eprintln!("  {why}, nothing saved");
         undo(&mut shared, &file, &records, unsure);
@@ -363,6 +376,10 @@ pub fn edit_schema<T>(
 ) -> Result<T, u32> {
     let mut shared = hosted.db.lock().map_err(|_| UNAVAILABLE)?;
     let mut st = hosted.lock_store().map_err(|_| UNAVAILABLE)?;
+    // Closed while this call waited: the file may have been replaced.
+    if hosted.state() == FileState::Closed {
+        return Err(UNAVAILABLE);
+    }
     let session = st
         .security
         .login(account, password)
@@ -730,9 +747,24 @@ fn skip_ids(t: &mut engine::Table, last: u32) {
     }
 }
 
+/// Tells a run that its file was closed since it began, even when it is
+/// open again.
+#[derive(Clone)]
+struct StillOpen {
+    closings: Arc<AtomicU64>,
+    at_start: u64,
+}
+
+impl StillOpen {
+    fn closed(&self) -> bool {
+        self.closings.load(SeqCst) != self.at_start
+    }
+}
+
 /// A hosted file as a run of [`transact`] sees it.
 pub struct Opened {
     file: Arc<fmp12::File>,
+    open: StillOpen,
     /// `Get ( FileName )`, `Get ( FilePath )` and `Get ( FileSize )`.
     info: HostInfo,
 }
@@ -746,6 +778,10 @@ impl Opened {
         let stem = std::path::Path::new(&hosted.name).file_stem();
         Opened {
             file: Arc::clone(&st.file),
+            open: StillOpen {
+                closings: Arc::clone(&hosted.closings),
+                at_start: hosted.closings.load(SeqCst),
+            },
             info: HostInfo {
                 file_name: stem.unwrap_or_default().to_string_lossy().into_owned(),
                 file_path: format!("file:/{}", path.trim_start_matches('/')),
@@ -768,6 +804,7 @@ pub struct Engine {
     run: script::Engine,
     triggers: Triggers,
     info: HostInfo,
+    open: StillOpen,
 }
 
 impl Engine {
@@ -810,6 +847,7 @@ pub fn engine(file: &Opened) -> Result<Engine, u32> {
         run: eng,
         triggers,
         info: file.info.clone(),
+        open: file.open.clone(),
     })
 }
 
@@ -832,30 +870,19 @@ pub fn start_layout(db: &Database, file: &fmp12::File) -> u32 {
 }
 
 /// Runs script `id` in `window` for the Data API or OData; the outcome and
-/// the window at its end.
+/// the window at its end. Error 3 when the file was closed meanwhile: the
+/// run ends before its next step.
 pub fn perform(
     db: &mut Database,
     eng: &mut Engine,
     window: Window,
     id: u32,
     parameter: &str,
-) -> (Outcome, Window) {
+) -> Result<(Outcome, Window), u32> {
     let mut host = ServerHost::new(db, window, eng, false);
-    let out = drive(
-        &mut host,
-        &mut eng.run,
-        id,
-        parameter,
-        &|| false,
-        &mut |_| {},
-    );
-    // Never stopped: always an outcome.
-    let out = out.unwrap_or(Outcome {
-        result: Value::empty(),
-        last_error: UNAVAILABLE,
-        halted: true,
-    });
-    (out, host.window)
+    let stop = || eng.open.closed();
+    let out = drive(&mut host, &mut eng.run, id, parameter, &stop, &mut |_| {});
+    Ok((out.ok_or(UNAVAILABLE)?, host.window))
 }
 
 /// A script's outcome and the (table, field) pairs its finds searched.
@@ -866,7 +893,7 @@ pub type Ended = (Outcome, BTreeSet<(u32, u32)>);
 /// script of OnLastWindowClose, in one window (public Claris
 /// documentation). Step errors go to `Event.log` under `name`. The outcome
 /// is the script's own, with the (table, field) pairs the finds searched;
-/// `None` when `stop` ended the run.
+/// `None` when `stop`, or closing the file, ended the run.
 pub fn session(
     db: &mut Database,
     file: &Opened,
@@ -875,6 +902,7 @@ pub fn session(
     parameter: &str,
     stop: &dyn Fn() -> bool,
 ) -> Result<Option<Ended>, u32> {
+    let stop = &|| stop() || file.open.closed();
     let mut eng = engine(file)?;
     let window = Window::new(db, start_layout(db, file));
     let names: BTreeMap<u32, String> = eng
@@ -1055,8 +1083,8 @@ fn indexed(hosted: &Hosted, found_on: &BTreeSet<(u32, u32)>) -> Vec<Key> {
 /// file ends the run: nothing is saved and the error is 3.
 pub fn run(hosted: &Hosted, owner: u64, account: &str, password: &str, req: &Request) -> Ran {
     let r = transact(hosted, owner, account, password, |db, file| {
-        let stop = || hosted.state() == FileState::Closed;
-        session(db, file, &hosted.name, req.script, &req.parameter, &stop)?.ok_or(UNAVAILABLE)
+        let name = &hosted.name;
+        session(db, file, name, req.script, &req.parameter, &|| false)?.ok_or(UNAVAILABLE)
     });
     match r {
         Ok(((out, found_on), mut saved)) => Ran {

@@ -8,7 +8,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use basecraft_server::hosting::{Action, FileState, Host};
-use basecraft_server::schedule::Scheduler;
+use basecraft_server::schedule::{Scheduler, Start};
 use basecraft_server::scripts::{self, Request};
 use fmp12::save::path_elem;
 use fmp12::scripts::{Calc, FieldRef, Script, Step, StepParams, id};
@@ -335,6 +335,27 @@ fn step_errors_are_logged() {
     assert!(line.is_some_and(|l| l.contains("\tError\t")), "{log}");
 }
 
+/// A run that ends after its file was closed saves nothing: a copy put in
+/// its place meanwhile stays as it is.
+#[test]
+fn file_closed_and_replaced_during_a_run() {
+    let t = start("ss-replaced", false);
+    let (f, path) = (&t.host.files[0], t.dir.join("Test.fmp12"));
+    let restored = ok(std::fs::read(&path));
+    assert_eq!(t.run(ADD, "").error, 0);
+    let r = scripts::transact(f, 1, "Admin", "test123", |db, _| {
+        some(db.tables.iter_mut().find(|x| x.id == t.fx.table)).new_record();
+        assert_eq!(f.act(Action::Close), Some(FileState::Closed));
+        ok(std::fs::write(&path, &restored));
+        Ok(())
+    });
+    assert_eq!(r.err(), Some(3));
+    assert!(ok(std::fs::read(&path)) == restored, "the copy was changed");
+    assert_eq!(f.act(Action::Open), Some(FileState::Open));
+    assert_eq!(t.run(ADD, "").error, 0);
+    assert_eq!(t.values(t.fx.id).len(), 4);
+}
+
 /// An endless script holds up neither the other schedules nor, once the
 /// file is closed, the file.
 #[test]
@@ -357,7 +378,10 @@ fn endless_script_schedule() {
         Some(root.clone()),
     ));
     s.reload();
-    assert!(s.start_named("Endless"));
+    assert_eq!(s.start_named("Endless"), Start::Started);
+    assert!(s.is_running("Endless"), "running as soon as it is started");
+    assert_eq!(s.start_named("Endless"), Start::StillRunning);
+    assert_eq!(s.start_named("Nope"), Start::Missing);
     wait("the script starts", || {
         t.host.files[0].db.try_lock().is_err()
     });

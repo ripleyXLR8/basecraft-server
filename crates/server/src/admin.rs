@@ -16,7 +16,7 @@ use serde_json::{Map, Value as Json, json};
 
 use crate::dataapi::{self, Reply, Req};
 use crate::hosting::{Action, FileState, Hosted};
-use crate::schedule::LocalTime;
+use crate::schedule::{LocalTime, Start};
 use crate::{Config, lock};
 
 /// PBKDF2 rounds of a new administrator password hash.
@@ -1997,9 +1997,16 @@ fn edit_schedules(cfg: &Config, id: Option<&str>, kind: &str, b: &Json) -> Reply
         Ok(t) => t + "\n",
         Err(_) => return reply(500, UNAVAILABLE, json!({})),
     };
-    // What the scheduler would refuse is refused here, before writing.
-    if let Err(e) = crate::schedule::parse(&text) {
-        return bad(&e);
+    // What the scheduler would refuse is refused here, before writing: only
+    // the schedule asked for, a wrong one elsewhere in the file is left.
+    let all = j["schedules"].as_array().into_iter().flatten();
+    if let Some(s) = all.clone().find(|s| s["id"] == new_id) {
+        if let Err(e) = crate::schedule::parse(&json!({"schedules": [s]}).to_string()) {
+            return bad(&e);
+        }
+        if all.filter(|o| o["name"] == s["name"]).count() > 1 {
+            return bad(&format!("two schedules are named {}", s["name"]));
+        }
     }
     let tmp = path.with_extension("tmp");
     if std::fs::write(&tmp, &text)
@@ -2022,13 +2029,13 @@ fn edit_schedules(cfg: &Config, id: Option<&str>, kind: &str, b: &Json) -> Reply
         .map(|s| api_schedule(cfg, s));
     drop(one);
     if run {
-        let started = shown.as_mut().is_some_and(|s| {
-            let ok = sched.start_named(s["name"].as_str().unwrap_or_default());
-            s["status"] = json!("RUNNING");
-            ok
-        });
-        if !started {
+        let Some(s) = shown.as_mut() else {
             return reply(500, UNAVAILABLE, json!({}));
+        };
+        match sched.start_named(s["name"].as_str().unwrap_or_default()) {
+            Start::Started => s["status"] = json!("RUNNING"),
+            Start::StillRunning => return conflict("The schedule is already running"),
+            Start::Missing => return reply(500, UNAVAILABLE, json!({})),
         }
     }
     match shown {

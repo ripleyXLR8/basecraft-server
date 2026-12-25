@@ -319,6 +319,45 @@ fn data_api_switch() {
 
 /// The schedule file stays the only store: each call reads it, each
 /// change is written to it and the scheduler reads it again.
+/// A schedule the server refuses, written by an earlier version, keeps
+/// neither the others from loading nor the API from changing them.
+#[test]
+fn wrong_schedule_leaves_the_others() {
+    let t = start("api03-wrong", Duration::from_secs(60));
+    let file = t.dir.with_extension("schedules.json");
+    ok(std::fs::write(
+        &file,
+        r#"{"schedules": [
+            {"id": 1, "name": "Old", "every_days": 3, "backup": {"keep": 2}},
+            {"id": 2, "name": "Hand", "at": "01:00", "backup": {"keep": 2}}]}"#,
+    ));
+    let names = |l: &[basecraft_server::schedule::Schedule]| -> Vec<String> {
+        l.iter().map(|s| s.name.clone()).collect()
+    };
+    // What the server does at its start.
+    let l = ok(basecraft_server::schedule::load(&file));
+    assert_eq!(names(&l), ["Hand"]);
+    let tok = login(&t);
+    let patch =
+        |id: u32, b: Json| call(t.addr, "PATCH", &format!("/schedules/{id}"), &tok, Some(b));
+    let (st, j) = patch(2, json!({"name": "Renamed"}));
+    assert_eq!(st, 200, "{j}");
+    let s = t
+        .config
+        .scheduler
+        .as_ref()
+        .unwrap_or_else(|| panic!("none"));
+    assert_eq!(names(&ok(s.schedules.lock())), ["Renamed"]);
+    // The wrong one itself: refused until it is right.
+    assert_eq!(patch(1, json!({"enabled": true})).0, 400);
+    let right =
+        json!({"everyndaysType": {"startTimeStamp": "2026-12-01T08:00:00", "dailyDays": 3}});
+    assert_eq!(patch(1, right).0, 200);
+    assert_eq!(names(&ok(s.schedules.lock())), ["Old", "Renamed"]);
+    let _ = std::fs::remove_file(&file);
+    let _ = std::fs::remove_dir_all(&t.dir);
+}
+
 #[test]
 fn schedules_round_trip_through_the_file() {
     let t = start("api03-sched", Duration::from_secs(60));

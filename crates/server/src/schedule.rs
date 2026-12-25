@@ -419,6 +419,32 @@ pub fn parse(text: &str) -> Result<Vec<Schedule>, String> {
     Ok(out)
 }
 
+/// [`parse`] schedule by schedule: those it takes, and why it refuses the
+/// others. `Err` when the text is not a schedule file at all.
+pub fn parse_each(text: &str) -> Result<(Vec<Schedule>, Vec<String>), String> {
+    let j: Json = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    let list = j["schedules"].as_array().ok_or("no \"schedules\" array")?;
+    let (mut out, mut refused) = (Vec::<Schedule>::new(), Vec::new());
+    for s in list {
+        match parse(&serde_json::json!({ "schedules": [s] }).to_string()) {
+            Ok(one) => {
+                for s in one {
+                    if out.iter().any(|o| o.name == s.name) {
+                        refused.push(format!(
+                            "schedule {:?}: two schedules have this name",
+                            s.name
+                        ));
+                    } else {
+                        out.push(s);
+                    }
+                }
+            }
+            Err(e) => refused.push(e),
+        }
+    }
+    Ok((out, refused))
+}
+
 pub use crate::logs::event;
 
 /// A program name the scripts folder may hold: one plain file name.
@@ -575,8 +601,8 @@ pub fn run_script(host: &Host, task: &Task) -> Result<(String, u32), u32> {
             .map(|s| s.id)
             .ok_or(NO_SCRIPT)?;
         start.set(Instant::now());
-        // Closing the file (the server stopping closes them all) ends it.
-        let stop = || (*abort && over()) || f.state() == FileState::Closed;
+        // Closing the file (the server stopping closes them all) ends it too.
+        let stop = || *abort && over();
         match crate::scripts::session(db, file, &f.name, id, parameter, &stop)? {
             Some((out, _)) if !(*abort && over()) => Ok(out),
             _ if *abort && over() => Err(TIME_LIMIT),
@@ -641,6 +667,16 @@ impl Ticks {
         self.daily = self.daily.max(now);
         out
     }
+}
+
+/// What [`Scheduler::start_named`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Start {
+    Started,
+    /// Its last run goes on: not started again.
+    StillRunning,
+    /// No schedule has this name.
+    Missing,
 }
 
 /// The server's schedules and where backups go by default.
@@ -722,14 +758,18 @@ See Event.log for details.
         }
     }
 
-    /// Reads the schedule file again; on error the old schedules stay.
+    /// Reads the schedule file again, without the schedules that are wrong
+    /// (logged); when it is no schedule file the old schedules stay.
     pub fn reload(&self) {
         let Some(path) = &self.file else { return };
         match std::fs::read_to_string(path)
             .map_err(|e| e.to_string())
-            .and_then(|t| parse(&t))
+            .and_then(|t| parse_each(&t))
         {
-            Ok(list) => {
+            Ok((list, refused)) => {
+                for e in refused {
+                    event("Error", 0, &format!("Schedule not loaded: {e}"));
+                }
                 for s in &list {
                     event(
                         "Information",
@@ -763,15 +803,33 @@ See Event.log for details.
         self.running.lock().is_ok_and(|r| r.contains(name))
     }
 
-    /// Starts schedule `name` on its own thread, enabled or not; false when
-    /// there is none.
-    pub fn start_named(self: &Arc<Self>, name: &str) -> bool {
+    /// Starts schedule `name` on its own thread, enabled or not: it is
+    /// running ([`Scheduler::is_running`]) when this returns.
+    pub fn start_named(self: &Arc<Self>, name: &str) -> Start {
         let Some(s) = self.named(name) else {
-            return false;
+            return Start::Missing;
         };
+        if !self.claim(name) {
+            return Start::StillRunning;
+        }
         let me = self.clone();
-        std::thread::spawn(move || me.run(&s));
-        true
+        std::thread::spawn(move || me.run_claimed(&s));
+        Start::Started
+    }
+
+    /// Marks schedule `name` as running; false, with a warning, when it is.
+    fn claim(&self, name: &str) -> bool {
+        let mut r = self.running.lock().unwrap_or_else(|e| e.into_inner());
+        let new = r.insert(name.to_string());
+        drop(r);
+        if !new {
+            event(
+                "Warning",
+                0,
+                &format!("Schedule \"{name}\" skipped: still running."),
+            );
+        }
+        new
     }
 
     /// [`Scheduler::start_named`], back when the run has ended.
@@ -808,6 +866,11 @@ See Event.log for details.
     /// Runs one schedule and logs how it went; true when it succeeded.
     /// Skipped, with a warning, while its last run goes on.
     pub fn run(&self, s: &Schedule) -> bool {
+        self.claim(&s.name) && self.run_claimed(s)
+    }
+
+    /// [`Scheduler::run`] of a schedule just marked as running.
+    fn run_claimed(&self, s: &Schedule) -> bool {
         /// Out of the set when dropped, however the run ends.
         struct Running<'a>(&'a Mutex<BTreeSet<String>>, &'a str);
         impl Drop for Running<'_> {
@@ -815,19 +878,6 @@ See Event.log for details.
                 let mut r = self.0.lock().unwrap_or_else(|e| e.into_inner());
                 r.remove(self.1);
             }
-        }
-        let new = self
-            .running
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(s.name.clone());
-        if !new {
-            event(
-                "Warning",
-                0,
-                &format!("Schedule \"{}\" skipped: still running.", s.name),
-            );
-            return false;
         }
         let one = Running(&self.running, &s.name);
         event(
@@ -1048,9 +1098,12 @@ See Event.log for details.
     }
 }
 
-/// Reads a schedule file (for `basecraft-server` start-up checks).
+/// Reads a schedule file (for `basecraft-server` start-up checks), without
+/// the schedules that are wrong: they do not keep the databases from being
+/// hosted ([`Scheduler::reload`] logs them).
 pub fn load(path: &Path) -> Result<Vec<Schedule>, String> {
-    parse(&std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?)
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    parse_each(&text).map(|(list, _)| list)
 }
 
 #[cfg(test)]
