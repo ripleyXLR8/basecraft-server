@@ -712,7 +712,8 @@ fn iso_stamp(t: &calc::num::Num) -> String {
 
 /// A field's value as OData writes it: numbers as JSON numbers, dates,
 /// times and timestamps in ISO 8601, containers as their file name, empty
-/// values as `null`; record id and modification count as numbers.
+/// values as `null`; record id and modification count as numbers. The
+/// caller has checked that the record is viewable.
 fn prop(db: &Database, table: u32, r: usize, f: u32) -> Json {
     if f == ROWID || f == ROWMODID {
         let rec = db.table(table).and_then(|t| t.records.get(r));
@@ -721,7 +722,7 @@ fn prop(db: &Database, table: u32, r: usize, f: u32) -> Json {
         });
     }
     // ponytail: null for what the account may not see (to verify).
-    if !db.can_see(table, r, f) {
+    if db.field_access(table, f) == fmp12::security::NO_ACCESS {
         return Json::Null;
     }
     let dt = data_type(db, table, f);
@@ -864,7 +865,7 @@ impl<F: Fn(u32) -> Lit> Row for F {
     }
 }
 
-/// Record `r` of occurrence `to`.
+/// Record `r` of occurrence `to`, which the account may view.
 struct Rec<'a> {
     db: &'a Database,
     table: u32,
@@ -1741,8 +1742,8 @@ fn find_key(db: &Database, set: &Set, key: &str) -> R<usize> {
     let (f, want) = parse_key(db, set, key)?;
     let n = db.table(set.table).map_or(0, |t| t.records.len());
     (0..n)
-        .filter(|&r| dataapi::viewable(db, set.table, r))
-        .find(|&r| compare(&Lit::of(&prop(db, set.table, r, f)), &want) == Some(Ordering::Equal))
+        .filter(|&r| compare(&Lit::of(&prop(db, set.table, r, f)), &want) == Some(Ordering::Equal))
+        .find(|&r| dataapi::viewable(db, set.table, r))
         .ok_or(RECORD_MISSING)
 }
 
@@ -1889,7 +1890,16 @@ struct Call<'a> {
 impl Call<'_> {
     /// One record as an entity: the selected properties (all fields by
     /// default), container links and the expanded navigation properties.
-    fn entity(&self, db: &Database, set: &Set, r: usize, o: &Opts) -> R<Map<String, Json>> {
+    /// `seen`: the account may view the record; its fields are `null`
+    /// otherwise (one it just wrote, to verify).
+    fn entity(
+        &self,
+        db: &Database,
+        set: &Set,
+        r: usize,
+        o: &Opts,
+        seen: bool,
+    ) -> R<Map<String, Json>> {
         let t = db.table(set.table).ok_or(TABLE_MISSING)?;
         let fields: Vec<u32> = match &o.select {
             Some(names) if !names.iter().any(|n| n == "*") => names
@@ -1906,7 +1916,11 @@ impl Call<'_> {
                 ROWMODID => "ROWMODID".to_string(),
                 f => t.field(f).map(|x| x.name.clone()).unwrap_or_default(),
             };
-            let v = prop(db, set.table, r, f);
+            let v = if seen || f == ROWID || f == ROWMODID {
+                prop(db, set.table, r, f)
+            } else {
+                Json::Null
+            };
             if data_type(db, set.table, f) == DataType::Container && !v.is_null() {
                 m.insert(
                     format!("{name}@odata.mediaReadLink"),
@@ -1956,7 +1970,7 @@ impl Call<'_> {
             .into_iter()
             .skip(o.skip)
             .take(o.top.unwrap_or(usize::MAX))
-            .map(|r| self.entity(db, set, r, o).map(Json::Object))
+            .map(|r| self.entity(db, set, r, o, true).map(Json::Object))
             .collect::<R<_>>()?;
         Ok((list, count))
     }
@@ -1976,15 +1990,17 @@ impl Call<'_> {
     }
 
     fn entity_reply(&self, status: u16, db: &Database, set: &Set, r: usize) -> R<Reply> {
+        let seen = dataapi::viewable(db, set.table, r);
         let mut m = Map::new();
         m.insert(
             "@odata.context".into(),
             json!(format!("{}/$metadata#{}/$entity", self.root, set.name)),
         );
-        m.extend(self.entity(db, set, r, self.opts)?);
+        m.extend(self.entity(db, set, r, self.opts, seen)?);
         let mut reply = ok_json(status, Json::Object(m));
         reply.headers.push(("ETag", etag(db, set, r)));
-        if status == 201 {
+        // The URL of a record the account may not view would tell its key.
+        if status == 201 && seen {
             let loc = format!("{}/{}({})", self.root, set.name, key_text(db, set, r));
             reply.headers.push(("Location", loc));
         }
@@ -2019,6 +2035,13 @@ impl Call<'_> {
         let (name, key) = split_key(seg)?;
         let set = set_named(db, name)?;
         let all = || (0..db.table(set.table).map_or(0, |t| t.records.len())).collect::<Vec<_>>();
+        // The records an update or deletion by `$filter` keeps.
+        let filtered = |f: &str| -> R<Vec<usize>> {
+            let mut rows = all();
+            rows.retain(|&r| dataapi::viewable(db, set.table, r));
+            filter(db, &set, &mut rows, f)?;
+            Ok(rows)
+        };
         let Some(key) = key else {
             return match (self.req.method, more) {
                 ("GET", []) => self.collection_reply(db, &set, all(), &set.name),
@@ -2047,9 +2070,7 @@ impl Call<'_> {
                 ("PATCH", []) => {
                     let f = self.opts.filter.as_deref().ok_or(BAD_PARAMETER)?;
                     let b = self.request_body()?;
-                    let mut rows = all();
-                    filter(db, &set, &mut rows, f)?;
-                    for r in rows {
+                    for r in filtered(f)? {
                         write(db, &set, r, &b)?;
                         db.commit_record(set.table, r);
                     }
@@ -2058,8 +2079,7 @@ impl Call<'_> {
                 }
                 ("DELETE", []) => {
                     let f = self.opts.filter.as_deref().ok_or(BAD_PARAMETER)?;
-                    let mut rows = all();
-                    filter(db, &set, &mut rows, f)?;
+                    let rows = filtered(f)?;
                     // By record id: indexes move as records go.
                     let ids: Vec<u32> = rows
                         .iter()
@@ -2126,6 +2146,7 @@ impl Call<'_> {
                 if data_type(db, set.table, f) != DataType::Container {
                     return Err(BAD_PARAMETER);
                 }
+                dataapi::prohibited(db, set.table, f, false)?;
                 let given = self.req.header("Content-Disposition").and_then(|d| {
                     let n = d
                         .split(';')
@@ -2202,7 +2223,8 @@ fn etag_matches(header: &str, tag: &str) -> bool {
         .any(|t| t.trim() == "*" || weak(t) == weak(tag))
 }
 
-/// Keeps the rows of `set` for which `$filter` expression `f` is true.
+/// Keeps the rows of `set`, all viewable, for which `$filter` expression
+/// `f` is true.
 fn filter(db: &Database, set: &Set, rows: &mut Vec<usize>, f: &str) -> R<()> {
     let nav = |from: u32, name: &str| -> R<u32> {
         navigation(db, from)
@@ -2220,7 +2242,8 @@ fn filter(db: &Database, set: &Set, rows: &mut Vec<usize>, f: &str) -> R<()> {
     Ok(())
 }
 
-/// `$search`: keeps the rows of `set` that match `s` in one of their
+/// `$search`: keeps the rows of `set`, all viewable, that match `s` in one
+/// of their
 /// fields (OData v4 leaves the matching to the service).
 fn search(db: &Database, set: &Set, rows: &mut Vec<usize>, s: &str) -> R<()> {
     let fields: Vec<u32> = db
@@ -2234,9 +2257,6 @@ fn search(db: &Database, set: &Set, rows: &mut Vec<usize>, s: &str) -> R<()> {
 
 fn keep(db: &Database, set: &Set, rows: &mut Vec<usize>, e: &Expr) {
     rows.retain(|&r| {
-        if !dataapi::viewable(db, set.table, r) {
-            return false;
-        }
         let row = Rec {
             db,
             table: set.table,

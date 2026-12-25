@@ -1269,7 +1269,8 @@ fn edits_keep_styled_text() {
 }
 
 /// [`with_lines`] plus Contacts::Shout (a calculation, on the layout),
-/// the global Contacts::gStatus, value list Towns, Contacts::Name in the
+/// the container calculation Contacts::Copy, the global Contacts::gStatus,
+/// value list Towns, lists from fields on four fields, Contacts::Name in the
 /// portal, a second portal `Window` of the second order alone, script Hop
 /// (deletes the record, then leaves the layout), and account `lim` /
 /// test123 (`fmrest`, `fmodata`): no Orders, no City, only the contacts
@@ -1288,6 +1289,10 @@ fn with_audit(file: fmp12::File) -> fmp12::File {
         contacts,
         &FieldSpec::calculated("Shout", DataType::Text, "Upper ( Name )"),
     ));
+    ok(ed.add_field(
+        contacts,
+        &FieldSpec::calculated("Copy", DataType::Container, "Photo"),
+    ));
     let mut global = FieldSpec::new("gStatus", DataType::Text);
     global.storage.global = true;
     ok(ed.add_field(contacts, &global));
@@ -1300,6 +1305,26 @@ fn with_audit(file: fmp12::File) -> fmp12::File {
     let name = ed.field_id(contacts, "Name").unwrap_or_default();
     let city = ed.field_id(contacts, "City").unwrap_or_default();
     let item = ed.field_id(orders, "Item").unwrap_or_default();
+    // Lists from a field, each on a field of the layout.
+    let mut lists = Vec::new();
+    for (list, on, to, field, second) in [
+        ("Names", "Name", cto, name, None),
+        ("Cities", "City", cto, city, None),
+        ("Items", "Shout", oto, item, None),
+        ("NameCity", "Age", cto, name, Some((cto, city))),
+    ] {
+        let source = fmp12::valuelists::Source::Field {
+            to,
+            field,
+            second,
+            second_only: false,
+            sort_by_second: false,
+            related_from: None,
+            resort: None,
+        };
+        let on = ed.field_id(contacts, on).unwrap_or_default();
+        lists.push((u64::from(on), ok(ed.add_value_list(list, &source))));
+    }
     let file = ok(fmp12::File::from_bytes(ok(ed.finish())));
     let file = show(file, &[("Contacts", "Contacts", "Shout")]);
 
@@ -1312,6 +1337,10 @@ fn with_audit(file: fmp12::File) -> fmp12::File {
         .iter_mut()
         .find(|l| l.name == "Contacts")
         .unwrap_or_else(|| panic!("no layout"));
+    for o in l.objects.iter_mut().filter(|o| o.parent.is_none()) {
+        let list = lists.iter().find(|x| o.field.is_some_and(|f| f.1 == x.0));
+        o.value_list = list.map(|x| x.1).or(o.value_list);
+    }
     let portal = l
         .objects
         .iter()
@@ -1466,6 +1495,10 @@ fn reads_follow_the_privileges() {
     let find = format!("{CONTACTS}/_find");
     let (_, j) = post(&find, json!({"query": [{"Name": "*"}]}));
     assert_eq!(column(&j, "Name"), ["Ada", "Alan"], "{j}");
+    // A find that only a hidden record matches is one that matches nothing.
+    let none = post(&find, json!({"query": [{"Name": "Nobody"}]}));
+    assert_eq!(code(&none.1), "401", "{none:?}");
+    assert_eq!(post(&find, json!({"query": [{"Name": "Grace"}]})), none);
     for field in ["City", "Orders::Item"] {
         let (_, j) = post(&find, json!({"query": [{field: "*"}]}));
         assert_eq!(code(&j), "202", "{field} {j}");
@@ -1475,6 +1508,32 @@ fn reads_follow_the_privileges() {
         json!({"query": [{"Name": "*"}], "sort": [{"fieldName": "City"}]}),
     );
     assert_eq!(code(&j), "202", "{j}");
+    // Value lists: from the records and fields the account may see.
+    let lists = |auth: &str| {
+        let (_, j) = h.json("GET", CONTACTS, auth, None);
+        let of = |name: &str| -> Vec<String> {
+            let lists = j["response"]["valueLists"].as_array();
+            let list = lists.and_then(|a| a.iter().find(|l| l["name"] == name));
+            let list = list.unwrap_or_else(|| panic!("no {name}: {j}"));
+            let values = list["values"].as_array().cloned().unwrap_or_default();
+            let text = |v: &Json| v["displayValue"].as_str().unwrap_or("?").to_string();
+            values.iter().map(text).collect()
+        };
+        ["Names", "Cities", "Items", "NameCity"].map(of)
+    };
+    let [names, cities, items, both] = lists(&auth);
+    assert_eq!(names, ["Ada", "Alan"]);
+    assert_eq!([cities, items, both], [const { Vec::<String>::new() }; 3]);
+    let (_, j) = h.json(
+        "POST",
+        &format!("{DB}/sessions"),
+        BASIC_API,
+        Some(json!({})),
+    );
+    let full = format!("Bearer {}", j["response"]["token"].as_str().unwrap_or("?"));
+    let [names, cities, items, both] = lists(&full);
+    assert_eq!(names, ["Ada", "Alan", "Grace"]);
+    assert!(cities.len() == 3 && !items.is_empty() && both.len() == 3);
     // Layouts and scripts without access are not listed, nor used.
     let (_, j) = get(&format!("{DB}/layouts"));
     let list = j["response"]["layouts"].to_string();
@@ -1510,6 +1569,22 @@ fn reads_follow_the_privileges() {
     assert_eq!(od("Contacts(2)").0, 404);
     let (_, t) = od("Orders");
     assert!(!t.contains("Pen"), "{t}");
+    // A hidden record is not written through a filter; one the account
+    // makes and may not view comes back without its values.
+    let write = |method: &str, path: &str, b: Json| {
+        let url = format!("/fmi/odata/v4/Test/{path}");
+        let head = [("Authorization", BASIC_LIM.to_string())];
+        let (status, _, out) = h.raw(method, &url, &head, b.to_string().as_bytes());
+        (status, String::from_utf8_lossy(&out).into_owned())
+    };
+    let by_id = "Contacts?$filter=ROWID%20eq%202";
+    assert_eq!(write("PATCH", by_id, json!({"Name": "Eve"})).0, 204);
+    assert_eq!(write("DELETE", by_id, json!({})).0, 204);
+    let (_, j) = h.json("GET", &format!("{CONTACTS}/records/2"), &full, None);
+    assert_eq!(column(&j, "Name"), ["Grace"], "{j}");
+    let (status, t) = write("POST", "Contacts", json!({"Name": "Grace"}));
+    assert_eq!(status, 201, "{t}");
+    assert!(t.contains("\"Name\":null") && !t.contains("GRACE"), "{t}");
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -1619,6 +1694,24 @@ fn writes_are_checked() {
     let _ = c.read_to_string(&mut reply);
     assert!(!reply.contains("200 OK"), "{reply}");
     assert_eq!(mod_id(), after);
+
+    // OData: a calculation, in a JSON body or as a file; a repetition the
+    // field does not have.
+    let shout: &[u8] = br#"{"Shout": "x"}"#;
+    let second: &[u8] = br#"{"Name[2]": "x"}"#;
+    for (method, path, body, want) in [
+        ("PATCH", "", shout, (403, "201")),
+        ("PATCH", "", second, (400, "960")),
+        ("PUT", "/Copy", b"hello", (403, "201")),
+        ("PATCH", "/Copy/$value", b"hello", (403, "201")),
+    ] {
+        let url = format!("/fmi/odata/v4/Test/Contacts(1){path}");
+        let head = [("Authorization", BASIC_LIM.to_string())];
+        let (status, _, out) = h.raw(method, &url, &head, body);
+        let j: Json = ok(serde_json::from_slice(&out));
+        let code = j["error"]["code"].as_str().unwrap_or("?");
+        assert_eq!((status, code), want, "{method} {path} {j}");
+    }
 
     // Globals: a repetition the field does not have.
     for (name, want) in [("Contacts::gStatus(9)", "102"), ("Contacts::gStatus", "0")] {

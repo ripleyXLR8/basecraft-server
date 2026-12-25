@@ -734,6 +734,10 @@ impl Shape {
 }
 
 /// Record `r` of `table` may be viewed by the session's account.
+// ponytail: a view limited by a calculation costs one evaluation per
+// record listed or matched (two for a find), whatever the page asked for,
+// while the file waits; keep the answers per modification if large tables
+// need it.
 pub(crate) fn viewable(db: &Database, table: u32, r: usize) -> bool {
     db.can(engine::Action::View, table, Some(r))
 }
@@ -1069,11 +1073,12 @@ fn dates_as(order: DateOrder, to: (DateOrder, char), s: &str) -> String {
 }
 
 /// A value as the Data API writes it: numbers as JSON numbers, dates and
-/// times in US formats, containers as URLs, the rest as text.
+/// times in US formats, containers as URLs, the rest as text. The caller
+/// has checked that the record is [`viewable`].
 fn value_json(cx: &Cx, db: &Database, table: u32, r: usize, field: u32, rep: u32) -> Json {
     // ponytail: a value the account may not see is empty; the form
     // FileMaker Server gives it to verify.
-    if !db.can_see(table, r, field) {
+    if db.field_access(table, field) == fmp12::security::NO_ACCESS {
         return Json::String(String::new());
     }
     let dt = db
@@ -1166,12 +1171,14 @@ fn portal_rows(db: &Database, portal: &Portal, pt: u32, home: u32, r: usize) -> 
 }
 
 /// Where a field of occurrence `to` is read for record `r` of `table`
-/// seen through `from`: the record itself, or the first related one.
+/// seen through `from`: the record itself, or the first related one if the
+/// account may view it.
 fn seen_through(db: &Database, from: u32, table: u32, r: usize, to: u32) -> Option<(u32, usize)> {
     if to == from {
         return Some((table, r));
     }
-    Some((db.table_of(to)?.id, *db.related(from, r, to).first()?))
+    let at = (db.table_of(to)?.id, *db.related(from, r, to).first()?);
+    viewable(db, at.0, at.1).then_some(at)
 }
 
 /// One record as `data` lists it, with the portals `p` asks for.
@@ -1463,7 +1470,7 @@ fn sort_keys(db: &Database, sh: &Shape, p: &Json) -> R<SortKeys> {
                     .iter()
                     .find(|v| v.name.eq_ignore_ascii_case(n) && list_access(db, v.id))
                     .ok_or(BAD_PARAMETER)?;
-                Order::ValueList(db.value_list_values(vl.id))
+                Order::ValueList(list_values(db, vl, &list_records(db, vl)))
             }
         };
         let (to, f, _) = match field_ref(db, sh.home, &name) {
@@ -1521,6 +1528,7 @@ fn page(
         engine::sort_from(db, sh.home, &mut found, &keys);
     }
     scripts.run_on(db, file, "", sh, &mut found)?;
+    // After the scripts, which may change the found set and the records.
     found.retain(|&r| viewable(db, sh.table, r));
     let offset = number(p, "offset", 1)?.max(1);
     let limit = number(p, "limit", 100)?;
@@ -2072,13 +2080,55 @@ fn field_meta(db: &Database, n: &Named) -> Json {
     m
 }
 
+/// The records value list `vl` takes its values from: for a list from a
+/// field, those the account may view, none when it may not read one of the
+/// list's fields (what FileMaker Server gives then to verify).
+fn list_records(db: &Database, vl: &fmp12::valuelists::ValueList) -> Vec<usize> {
+    let fmp12::valuelists::Source::Field {
+        to, field, second, ..
+    } = &vl.source
+    else {
+        return Vec::new();
+    };
+    let Some(t) = db.table_of(*to) else {
+        return Vec::new();
+    };
+    let hidden = |f: u32| db.field_access(t.id, f) == fmp12::security::NO_ACCESS;
+    if hidden(*field) || second.is_some_and(|(_, f)| hidden(f)) {
+        return Vec::new();
+    }
+    (0..t.records.len())
+        .filter(|&r| viewable(db, t.id, r))
+        .collect()
+}
+
+/// The values of `vl`, those of a list from a field only when one of
+/// `recs` ([`list_records`]) holds them.
+// ponytail: of values that differ only by case or accents the engine lists
+// one; when that one is a hidden record's, the others are missing too.
+fn list_values(db: &Database, vl: &fmp12::valuelists::ValueList, recs: &[usize]) -> Vec<String> {
+    let mut out = db.value_list_values(vl.id);
+    if let fmp12::valuelists::Source::Field { to, field, .. } = &vl.source
+        && let Some(t) = db.table_of(*to)
+        && recs.len() < t.records.len()
+    {
+        let seen: std::collections::BTreeSet<String> = recs
+            .iter()
+            .map(|&r| db.value(t.id, r, *field).to_text())
+            .collect();
+        out.retain(|v| seen.contains(v));
+    }
+    out
+}
+
 /// A value list's entries, `(value, displayValue)`: for a list that also
 /// shows a second field, the second field's value when the list shows
 /// only that, else both, space-separated (the exact form FileMaker Server
 /// gives to verify); the value itself for other lists.
 fn value_list_entries(db: &Database, vl: &fmp12::valuelists::ValueList) -> Vec<(String, String)> {
+    let mut recs = list_records(db, vl);
     let plain = || {
-        db.value_list_values(vl.id)
+        list_values(db, vl, &recs)
             .into_iter()
             .map(|v| (v.clone(), v))
             .collect()
@@ -2111,14 +2161,13 @@ fn value_list_entries(db: &Database, vl: &fmp12::valuelists::ValueList) -> Vec<(
         // One entry per first value: its second from the first record
         // holding it, as BaseCraft's value lists read it.
         let mut seconds: BTreeMap<String, String> = BTreeMap::new();
-        for r in 0..t.records.len() {
+        for &r in &recs {
             let v = db.value(t.id, r, *field).to_text();
             if !v.is_empty() && !seconds.contains_key(&v) {
                 seconds.insert(v, db.value(t.id, r, *second).to_text());
             }
         }
-        return db
-            .value_list_values(vl.id)
+        return list_values(db, vl, &recs)
             .into_iter()
             .map(|v| {
                 let d = seconds.get(&v).cloned().unwrap_or_default();
@@ -2130,7 +2179,6 @@ fn value_list_entries(db: &Database, vl: &fmp12::valuelists::ValueList) -> Vec<(
     // Sorted by the second field: one entry per second value, in its
     // order, with the first value of the first record holding it.
     // ponytail: grouped by text, not by typed value as the list's own sort.
-    let mut recs: Vec<usize> = (0..t.records.len()).collect();
     engine::sort(db, t.id, &mut recs, &[(*second, engine::Order::Ascending)]);
     let mut seen = std::collections::BTreeSet::new();
     let mut out = Vec::new();
@@ -2331,7 +2379,14 @@ fn call(cfg: &Config, req: &Req, token: &str, s: &Session, rest: &[&str], p: &Js
             let mut sc = Scripts::new(p);
             sc.run(db, file, "prerequest", &sh, &[])?;
             let reqs = requests(db, &sh, p, cx.dates)?;
-            let found = engine::find_from(db, sh.home, &reqs).map_err(|e| u32::from(e.code()));
+            // Records the account may not view are no match: any other
+            // answer would tell their values.
+            let found = engine::find_from(db, sh.home, &reqs)
+                .map_err(|e| u32::from(e.code()))
+                .and_then(|mut v| {
+                    v.retain(|&r| viewable(db, sh.table, r));
+                    if v.is_empty() { Err(NO_MATCH) } else { Ok(v) }
+                });
             let (code, j) = page(&cx, db, file, &sh, found, p, &mut sc)?;
             Ok((code, sc.into(j)))
         })),

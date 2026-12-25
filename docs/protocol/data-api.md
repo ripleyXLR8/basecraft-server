@@ -81,10 +81,10 @@ On success the token is in `response.token` and in the `X-FM-Data-Access-Token` 
 
 **What the account may see.** Reads follow the account's privilege set (the forms and codes to verify):
 - a field without access, or of a related record the account may not view, is `""`; its container URL gives 404;
-- records the account may not view are left out of ranges, finds and portals, and out of their `foundCount`; one asked for by its id gets 200;
+- records the account may not view are left out of ranges, finds and portals, and out of their `foundCount`; a find that matches only such records gets 401, as one that matches nothing; one asked for by its id gets 200;
 - a find or a sort on a field without access, or of a table whose records are not viewable, gets 202. Where viewing related records is limited by a calculation, criteria and sorts on their fields still take every related record into account;
 - a layout without access is not listed and gets 105; a layout whose records are not accessible gets 200 on reads, and one whose records are view only 200 on writes;
-- a script without access is not listed, and gets 9; a value list without access is left out of the metadata.
+- a script without access is not listed, and gets 9; a value list without access is left out of the metadata; one from a field has only the values of records the account may view, and none when one of its fields is without access.
 
 **A record** in `data`:
 

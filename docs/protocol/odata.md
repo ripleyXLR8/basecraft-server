@@ -26,7 +26,7 @@ Sources: the public Claris documentation (Claris FileMaker OData API Guide) and 
 | PATCH | `/{db}/{set}?$filter=…` | edit every record the filter keeps; 204 (§4.1) |
 | DELETE | `/{db}/{set}?$filter=…` | delete every record the filter keeps; 204 (§4.1) |
 | GET | `/{db}/{set}/$count` | the number of records (after `$filter`), as plain text |
-| POST | `/{db}/{set}` | create a record; 201, the record, and `Location` |
+| POST | `/{db}/{set}` | create a record; 201, the record, and `Location`. When the account may not view the record it made, its fields are `null` and there is no `Location` (to verify) |
 | GET | `/{db}/{set}({key})` | one record, with its `ETag`; 304 when `If-None-Match` names it (§11) |
 | PATCH | `/{db}/{set}({key})` | edit a record; 204, or 200 and the record with `Prefer: return=representation`; 412 when `If-Match` does not name it (§11) |
 | DELETE | `/{db}/{set}({key})` | delete a record; 204; 412 when `If-Match` does not name it (§11) |
@@ -95,7 +95,8 @@ Flags are written only when true. Each entity set also carries the OData annotat
 Public Claris documentation:
 - **In a JSON body** (create or edit): the container's value is its file in base64, with `{field}@com.filemaker.odata.Filename` for its name and `{field}@com.filemaker.odata.ContentType` for its type. Without a name, the file is named after the field with an extension from the content type, or else from the file's first octets (PNG, JPEG, GIF, PDF, TIFF, BMP; `.bin` otherwise). `null` empties the container. Data that is not base64 gets 400, error 960.
 - **As the body**: `PATCH /{db}/{set}({key})/{field}` with the file's octets, its type in `Content-Type` and its name in `Content-Disposition` (`inline; filename=photo.png`).
-- A repetition of a container cannot be written (400); `Field[2]` writes repetition 2 of other fields.
+- A repetition of a container cannot be written (400); `Field[2]` writes repetition 2 of other fields, 400 past the field's count (to verify).
+- A calculation or summary field is never written, as JSON or as a file: 403, error 201 (to verify).
 - A field set to external storage gets its file next to the hosted file, as Data API uploads do ([containers.md](containers.md)).
 
 ## 4. Query options
