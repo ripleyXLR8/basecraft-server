@@ -33,6 +33,15 @@ const ALLOCATE: u8 = 0x2B;
 /// The key of the records whose value is empty.
 const EMPTY: [u8; 1] = [0x01];
 
+/// The file nodes that `program`'s insert steps write to.
+pub fn changes(program: &[Entry]) -> Vec<Key> {
+    steps(program)
+        .into_values()
+        .filter(|s| s.get(&0).and_then(|v| v.first()) == Some(&INSERT))
+        .map(|s| s.get(&2).map(|v| store::components(v)).unwrap_or_default())
+        .collect()
+}
+
 /// Runs `program` (its entries, as the client sent them) and returns the
 /// reply stream: node `[3]`, where the steps write their results; `None`
 /// when a step is not supported, for the command to be refused.
@@ -131,7 +140,8 @@ pub fn run(st: &mut Store, program: &[Entry]) -> Option<Vec<u8>> {
         path: vec![vec![3]],
         item: vec![0x80],
     }];
-    es.extend(vals);
+    // A destination outside `[3]` is no part of the reply.
+    es.extend(vals.into_iter().filter(|e| e.path.starts_with(&[vec![3]])));
     for (p, (_, ids)) in out.iter().filter(|(p, _)| p.len() > 1 && p[0] == [3]) {
         es.push(Entry {
             path: p.clone(),
@@ -778,6 +788,7 @@ impl Finder {
                 let Some((_, lang, values)) = st.values(&self.table, self.field) else {
                     return Ids::new();
                 };
+                let pattern = compile(&self.pattern, lang);
                 let mut out = Ids::new();
                 for (r, text) in values {
                     let mut parts = if self.scope == 0 {
@@ -788,10 +799,7 @@ impl Finder {
                     if parts.is_empty() {
                         parts.push("");
                     }
-                    if parts
-                        .iter()
-                        .any(|p| matches(&self.pattern, &units(p, lang), lang))
-                    {
+                    if parts.iter().any(|p| matches(&pattern, &units(p, lang))) {
                         out.insert(r);
                     }
                 }
@@ -875,26 +883,74 @@ fn units(s: &str, lang: Lang) -> Vec<(char, Vec<u8>)> {
         .collect()
 }
 
-/// Whether `pattern` matches all of `u`, case and accents compared as the
-/// index compares them.
-fn matches(pattern: &[Atom], u: &[(char, Vec<u8>)], lang: Lang) -> bool {
-    let Some((first, rest)) = pattern.split_first() else {
-        return u.is_empty();
-    };
-    match first {
-        Atom::Text(t) => {
-            let t = units(t, lang);
-            u.len() >= t.len()
-                && u.iter().zip(&t).all(|(a, b)| a.1 == b.1)
-                && matches(rest, &u[t.len()..], lang)
+/// A pattern element, a text as its characters' weights.
+enum Unit {
+    Text(Vec<Vec<u8>>),
+    One,
+    Digit,
+    Any,
+    Optional,
+}
+
+fn compile(pattern: &[Atom], lang: Lang) -> Vec<Unit> {
+    let mut out: Vec<Unit> = Vec::new();
+    for a in pattern {
+        let next = match a {
+            Atom::Text(t) => Unit::Text(units(t, lang).into_iter().map(|c| c.1).collect()),
+            Atom::One => Unit::One,
+            Atom::Digit => Unit::Digit,
+            Atom::Any => Unit::Any,
+            Atom::Optional => Unit::Optional,
+        };
+        // After `*`, another or an optional character adds nothing.
+        if !matches!(
+            (out.last(), &next),
+            (Some(Unit::Any), Unit::Any | Unit::Optional)
+        ) {
+            out.push(next);
         }
-        Atom::One => !u.is_empty() && matches(rest, &u[1..], lang),
-        Atom::Digit => {
-            u.first().is_some_and(|c| c.0.is_ascii_digit()) && matches(rest, &u[1..], lang)
-        }
-        Atom::Any => (0..=u.len()).any(|i| matches(rest, &u[i..], lang)),
-        Atom::Optional => matches(rest, u, lang) || (!u.is_empty() && matches(rest, &u[1..], lang)),
     }
+    out
+}
+
+/// Whether `pattern` matches all of `u`, case and accents compared as the
+/// index compares them. The positions that the elements so far can reach
+/// are kept, so the time is the pattern's length times the text's.
+fn matches(pattern: &[Unit], u: &[(char, Vec<u8>)]) -> bool {
+    let n = u.len();
+    let mut at = vec![false; n + 1];
+    at[0] = true;
+    // Moves on by one character that `ok` accepts.
+    let step = |at: &[bool], ok: &dyn Fn(char) -> bool| -> Vec<bool> {
+        (0..=n)
+            .map(|i| i > 0 && at[i - 1] && ok(u[i - 1].0))
+            .collect()
+    };
+    for p in pattern {
+        at = match p {
+            Unit::Text(t) => (0..=n)
+                .map(|i| {
+                    i >= t.len()
+                        && at[i - t.len()]
+                        && u[i - t.len()..i].iter().zip(t).all(|(a, b)| a.1 == *b)
+                })
+                .collect(),
+            Unit::One => step(&at, &|_| true),
+            Unit::Digit => step(&at, &|c| c.is_ascii_digit()),
+            Unit::Optional => {
+                let moved = step(&at, &|_| true);
+                at.iter().zip(moved).map(|(a, b)| *a || b).collect()
+            }
+            Unit::Any => {
+                let first = at.iter().position(|x| *x).unwrap_or(n + 1);
+                (0..=n).map(|i| i >= first).collect()
+            }
+        };
+        if !at.contains(&true) {
+            return false;
+        }
+    }
+    at[n]
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -977,21 +1033,35 @@ mod tests {
     #[test]
     fn patterns_match() {
         let l = Lang::English;
-        let p = [Atom::Any, Atom::Text("sin".into()), Atom::Any];
-        assert!(matches(&p, &units("Helsinki", l), l));
-        assert!(!matches(&p, &units("London", l), l));
-        let p = [Atom::Text("item".into()), Atom::Digit];
-        assert!(matches(&p, &units("Item3", l), l));
-        assert!(!matches(&p, &units("Items", l), l));
-        assert!(matches(
-            &[
-                Atom::Text("Lond".into()),
-                Atom::One,
-                Atom::Text("es".into())
-            ],
-            &units("Londres", l),
-            l
-        ));
+        let hit = |p: &[Atom], t: &str| matches(&compile(p, l), &units(t, l));
+        let text = |t: &str| Atom::Text(t.into());
+        let p = [Atom::Any, text("sin"), Atom::Any];
+        assert!(hit(&p, "Helsinki"));
+        assert!(!hit(&p, "London"));
+        let p = [text("item"), Atom::Digit];
+        assert!(hit(&p, "Item3"));
+        assert!(!hit(&p, "Items"));
+        assert!(hit(&[text("Lond"), Atom::One, text("es")], "Londres"));
+        let p = [text("colo"), Atom::Optional, text("r")];
+        assert!(hit(&p, "color") && hit(&p, "colour") && !hit(&p, "coloxxr"));
+        assert!(hit(&[], "") && !hit(&[], "a") && hit(&[Atom::Any], ""));
+    }
+
+    /// Patterns made to be slow or to nest: neither the stack nor the time
+    /// grows with them out of measure.
+    #[test]
+    fn hostile_patterns_end_soon() {
+        let l = Lang::English;
+        let hit = |p: &[Atom], t: &str| matches(&compile(p, l), &units(t, l));
+        let t = std::time::Instant::now();
+        assert!(hit(&vec![Atom::Optional; 65_535], ""));
+        let mut p = Vec::new();
+        for _ in 0..4 {
+            p.extend([Atom::Any, Atom::Text("a".into())]);
+        }
+        p.extend([Atom::Any, Atom::Text("b".into())]);
+        assert!(!hit(&p, &"a".repeat(10_000)));
+        assert!(t.elapsed().as_secs() < 5, "{:?}", t.elapsed());
     }
 
     /// A finder's common part: kind, scope, flags, table, field, rep 1.

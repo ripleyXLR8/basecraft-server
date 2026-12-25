@@ -34,6 +34,7 @@ pub fn serve(listener: TcpListener, tls: Arc<rustls::ServerConfig>, config: Arc<
         std::thread::spawn(move || {
             let peer = addr.to_string();
             let _ = sock.set_read_timeout(Some(config.idle_timeout));
+            let _ = sock.set_write_timeout(Some(config.write_timeout));
             let r = Link::accept(sock, Some(&tls)).and_then(|l| connection(&l, &config));
             if let Err(e) = r {
                 eprintln!("{peer} https: {e}");

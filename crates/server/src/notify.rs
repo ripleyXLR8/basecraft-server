@@ -60,102 +60,179 @@ pub fn message(code: u32, session: u32, sub: i32, key: &[Vec<u8>]) -> Vec<u8> {
     m
 }
 
-/// Where a logical connection writes: replies from its own thread, and
-/// notifications from the sessions that commit.
-#[derive(Default)]
-pub struct Outbox(Mutex<State>);
+/// Longest back-channel block, its two leading octets included
+/// (interfaces.md §3.4).
+pub const MAX_BLOCK: usize = 32 << 10;
 
+/// Cuts back-channel messages into runs that fit a block each.
+pub fn blocks(msgs: &[u8]) -> Vec<&[u8]> {
+    let (mut out, mut start, mut at) = (Vec::new(), 0, 0);
+    while let Some(&[hi, lo]) = msgs.get(at + 4..at + 6) {
+        let next = (at + 6 + usize::from(u16::from_be_bytes([hi, lo]))).min(msgs.len());
+        if next - start > MAX_BLOCK - 2 && at > start {
+            out.push(&msgs[start..at]);
+            start = at;
+        }
+        at = next;
+    }
+    if start < msgs.len() {
+        out.push(&msgs[start..]);
+    }
+    out
+}
+
+/// Where a logical connection writes: replies from its own thread, and
+/// notifications from the sessions that commit. No lock but the write
+/// lock is held during a write, so a client that stops reading holds up
+/// only what is written to it.
 #[derive(Default)]
-struct State {
-    stream: Option<Link>,
+pub struct Outbox {
+    to: Mutex<Option<Dest>>,
+    queue: Mutex<Queue>,
+}
+
+struct Dest {
+    stream: Link,
+    /// Held during a write: messages do not interleave.
+    writing: Arc<Mutex<()>>,
     conn: u32,
     /// Host-initiated request ids are odd (GIOP 1.2 bidirectional).
     next_id: u32,
     located: bool,
+}
+
+#[derive(Default)]
+struct Queue {
     pending: Vec<u8>,
+    /// A thread is sending the queue.
     scheduled: bool,
 }
 
+/// Writes one message. After an error (the write time-out included) the
+/// rest of it cannot follow: the TCP connection is shut down.
+fn write(mut stream: &Link, writing: &Mutex<()>, b: &[u8]) -> io::Result<()> {
+    let _one = writing.lock().unwrap_or_else(|e| e.into_inner());
+    let r = stream.write_all(b);
+    if r.is_err() {
+        shut(stream);
+    }
+    r
+}
+
+fn shut(stream: &Link) {
+    let _ = stream.socket().shutdown(std::net::Shutdown::Both);
+}
+
+fn same(a: &Link, b: &Link) -> bool {
+    std::ptr::eq(a.socket(), b.socket())
+}
+
 impl Outbox {
-    /// A (new) TCP connection now carries this logical connection.
+    fn to(&self) -> std::sync::MutexGuard<'_, Option<Dest>> {
+        self.to.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn queue(&self) -> std::sync::MutexGuard<'_, Queue> {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A (new) TCP connection now carries this logical connection; the one
+    /// that did is shut down.
     pub fn attach(&self, stream: Link, conn: u32) {
-        if let Ok(mut s) = self.0.lock() {
-            *s = State {
-                stream: Some(stream),
-                conn,
-                next_id: 3,
-                ..State::default()
-            };
+        let old = self.to().replace(Dest {
+            stream: stream.clone(),
+            writing: Arc::default(),
+            conn,
+            next_id: 3,
+            located: false,
+        });
+        if let Some(o) = old.filter(|o| !same(&o.stream, &stream)) {
+            shut(&o.stream);
         }
     }
 
     /// The connection is the HTTPS tunnel (NET-15).
     pub fn tunnel(&self) -> bool {
-        self.0
-            .lock()
-            .is_ok_and(|s| matches!(s.stream, Some(Link::Ws(_))))
+        matches!(*self.to(), Some(ref d) if matches!(d.stream, Link::Ws(_)))
     }
 
     pub fn detach(&self) {
-        if let Ok(mut s) = self.0.lock() {
-            s.stream = None;
-        }
+        *self.to() = None;
     }
 
-    /// Sends a GIOP CloseConnection and shuts the TCP connection down
-    /// (an administrator's disconnect).
+    /// Sends a GIOP CloseConnection, unless a write is under way, and
+    /// shuts the TCP connection down (an administrator's disconnect).
     pub fn hang_up(&self) {
-        let Ok(s) = self.0.lock() else { return };
-        if let Some(mut w) = s.stream.as_ref() {
-            let _ = w.write_all(&giop::encode_close_connection(2));
-            let _ = w.socket().shutdown(std::net::Shutdown::Both);
+        let Some((stream, writing)) = self.dest() else {
+            return;
+        };
+        if let Ok(_one) = writing.try_lock() {
+            let _ = (&stream).write_all(&giop::encode_close_connection(2));
         }
+        shut(&stream);
     }
 
-    pub fn send(&self, b: &[u8]) -> io::Result<()> {
-        let s = self.0.lock().map_err(|_| io::ErrorKind::Other)?;
-        match s.stream.as_ref() {
-            Some(mut w) => w.write_all(b),
-            None => Err(io::ErrorKind::NotConnected.into()),
-        }
+    fn dest(&self) -> Option<(Link, Arc<Mutex<()>>)> {
+        let to = self.to();
+        to.as_ref().map(|d| (d.stream.clone(), d.writing.clone()))
     }
 
-    /// Queues a message; the queue goes out as one `Notify` after [`DELAY`].
+    /// Writes a reply on `stream`, the TCP connection that asked, which
+    /// may no longer be the one this logical connection is on.
+    pub fn send(&self, stream: &Link, b: &[u8]) -> io::Result<()> {
+        let writing = self
+            .dest()
+            .filter(|(s, _)| same(s, stream))
+            .map(|(_, w)| w)
+            .unwrap_or_default();
+        write(stream, &writing, b)
+    }
+
+    /// Queues messages; the queue goes out after [`DELAY`], in blocks of
+    /// at most [`MAX_BLOCK`], one `Notify` each. Never waits for a write.
     pub fn post(self: &Arc<Self>, msg: &[u8]) {
-        let Ok(mut s) = self.0.lock() else { return };
-        s.pending.extend_from_slice(msg);
-        if !s.scheduled {
-            s.scheduled = true;
+        let mut q = self.queue();
+        q.pending.extend_from_slice(msg);
+        if !q.scheduled {
+            q.scheduled = true;
             let me = self.clone();
             std::thread::spawn(move || {
-                std::thread::sleep(DELAY);
-                me.flush();
+                loop {
+                    std::thread::sleep(DELAY);
+                    let msgs = {
+                        let mut q = me.queue();
+                        q.scheduled = !q.pending.is_empty();
+                        std::mem::take(&mut q.pending)
+                    };
+                    if msgs.is_empty() {
+                        return;
+                    }
+                    blocks(&msgs).into_iter().for_each(|b| me.notify(b));
+                }
             });
         }
     }
 
-    fn flush(&self) {
-        let Ok(mut s) = self.0.lock() else { return };
-        s.scheduled = false;
-        let data = [&[0xff, 0x00][..], &std::mem::take(&mut s.pending)].concat();
-        // ponytail: messages for a session without a TCP connection are dropped;
-        // keep them for the reconnection if clients turn out to need them.
-        if s.stream.is_none() || data.len() == 2 {
-            return;
-        }
-        let mut out = Vec::new();
-        if !s.located {
-            s.located = true;
-            out.extend(giop::encode_locate_request(2, s.next_id, fm::OBJECT_KEY));
-            s.next_id += 2;
-        }
-        out.extend(notify_request(s.next_id, s.conn, &data));
-        s.next_id += 2;
-        if let Some(mut w) = s.stream.as_ref() {
-            match w.write_all(&out) {
-                Ok(()) => eprintln!("notify: {} octets to connection {:#x}", data.len(), s.conn),
-                Err(e) => eprintln!("notify: {e}"),
+    // ponytail: messages for a session without a TCP connection are dropped;
+    // keep them for the reconnection if clients turn out to need them.
+    fn notify(&self, msgs: &[u8]) {
+        let (stream, writing, conn, out) = {
+            let mut to = self.to();
+            let Some(d) = to.as_mut() else { return };
+            let mut out = Vec::new();
+            if !d.located {
+                d.located = true;
+                out.extend(giop::encode_locate_request(2, d.next_id, fm::OBJECT_KEY));
+                d.next_id += 2;
             }
+            let data = [&[0xff, 0x00][..], msgs].concat();
+            out.extend(notify_request(d.next_id, d.conn, &data));
+            d.next_id += 2;
+            (d.stream.clone(), d.writing.clone(), d.conn, out)
+        };
+        match write(&stream, &writing, &out) {
+            Ok(()) => eprintln!("notify: {} octets to connection {conn:#x}", msgs.len() + 2),
+            Err(e) => eprintln!("notify: {e}"),
         }
     }
 }
@@ -216,5 +293,49 @@ mod tests {
         assert_eq!(r[12..17], [5, 0, 0, 0, 3]);
         // Body: connection id, empty string, the octets.
         assert!(r.ends_with(&hex("6251ab00 01000000 00000000 02000000 ff00")));
+    }
+
+    /// Many messages at once go out in blocks of at most 32 KiB, in order.
+    #[test]
+    fn long_queues_go_in_blocks() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap_or_else(|e| panic!("{e}"));
+        let c = l
+            .local_addr()
+            .and_then(std::net::TcpStream::connect)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let (s, _) = l.accept().unwrap_or_else(|e| panic!("{e}"));
+        let out = Arc::new(Outbox::default());
+        out.attach(Link::Plain(Arc::new(s)), 1);
+        let msgs: Vec<Vec<u8>> = (0..2000u32)
+            .map(|r| {
+                message(
+                    RECORD_EDIT,
+                    1,
+                    -3,
+                    &[vec![0x80, 1], vec![5], fmp12::save::path_elem(r + 1)],
+                )
+            })
+            .collect();
+        out.post(&msgs.concat());
+        c.set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap_or_else(|e| panic!("{e}"));
+        let (mut got, mut blocks) = (Vec::new(), 0);
+        while got.len() < msgs.concat().len() {
+            let m = giop::read_message(&mut &c, 1 << 22)
+                .unwrap_or_else(|e| panic!("{e}"))
+                .unwrap_or_else(|| panic!("closed"));
+            if m.header.msg_type != giop::MsgType::Request {
+                continue;
+            }
+            let (_, mut d) = giop::parse_request(&m).unwrap_or_else(|e| panic!("{e}"));
+            let _ = (d.ulong(), d.string());
+            let b = d.octets().unwrap_or_default();
+            assert!(b.len() <= 32 << 10, "{} octets", b.len());
+            assert_eq!(b[..2], [0xff, 0]);
+            got.extend_from_slice(&b[2..]);
+            blocks += 1;
+        }
+        assert_eq!(got, msgs.concat());
+        assert!(blocks > 1);
     }
 }

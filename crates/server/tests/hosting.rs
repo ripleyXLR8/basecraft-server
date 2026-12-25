@@ -992,3 +992,333 @@ fn encrypted_file_hosted() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A hosted test file served on a loopback port, its settings changed by
+/// `set`.
+fn serving(
+    tag: &str,
+    set: impl FnOnce(&mut Config),
+) -> (
+    std::path::PathBuf,
+    common::Fixture,
+    Arc<Config>,
+    std::net::SocketAddr,
+) {
+    let (dir, fx) = common::build(tag);
+    let host = ok(Host::open_dir(&dir, basecraft_server::random_u64));
+    let l = ok(TcpListener::bind("127.0.0.1:0"));
+    let addr = ok(l.local_addr());
+    let mut config = Config::new("test-host".into(), Arc::new(host));
+    set(&mut config);
+    let config = Arc::new(config);
+    let c = config.clone();
+    std::thread::spawn(move || serve(l, c));
+    (dir, fx, config, addr)
+}
+
+/// `REQUEST_NOTIFICATION` as captured, id -3.
+fn subscribe(c: &mut Client, file: u32) {
+    let mut st = Push::default();
+    st.u32(u32::MAX).u32(1).u32(0);
+    st.u8(file as u8).u32(0xffff_fffd);
+    assert_eq!(c.perform(0x3F, file, &st.done()), [0, 0]);
+}
+
+/// Upload and commit of record `rec` with City `town`.
+fn edit(c: &mut Client, file: u32, fx: &common::Fixture, rec: u8, town: &str) -> Vec<u8> {
+    let tp = fmp12::save::path_elem(fx.table);
+    let mut d = vec![0x20, rec, 0x80];
+    d.extend(fmp12::write::encode(&fmp12::write::Item::Kv {
+        key: fx.city,
+        data: fmp12::save::encode_text(town),
+    }));
+    d.extend([0x40, 0x40]);
+    let mut st = Push::default();
+    st.data(&d).raw(&[0; 16]).u16(0xffff).u32(0x82);
+    st.key(&[tp.clone(), vec![5]]);
+    c.perform(0x0E, file, &st.done());
+    let mut d = vec![
+        0x80, 0x28, tp[0], tp[1], 0x80, 0x20, 0x05, 0x80, 0x20, rec, 0x80,
+    ];
+    for e in basecraft_server::store::id_set_entries(&[], &[fx.city].into()) {
+        d.extend(e.item);
+    }
+    d.extend([0x40; 4]);
+    let mut st = Push::default();
+    st.data(&d).raw(&[0; 16]).u16(0xffff).u16(1).u32(1);
+    c.perform(0x46, file, &st.done())
+}
+
+/// The logical connection of `c` on a new TCP connection, as FileMaker
+/// Pro resumes one (notifications.md §5).
+fn resumed(c: &Client, addr: std::net::SocketAddr) -> Client {
+    let s = ok(TcpStream::connect(addr));
+    ok(s.set_read_timeout(Some(Duration::from_secs(10))));
+    Client {
+        s,
+        id: 2,
+        conn: c.conn,
+        salt: c.salt,
+        notified: Vec::new(),
+        host_ids: Vec::new(),
+    }
+}
+
+/// Asks for the whole file 600 times over and reads nothing.
+fn flood(b: &mut Client, file: u32) {
+    let mut cmd = vec![0x5A, 0, 0, 0, 0, 0, 0, 1];
+    cmd.extend(1u32.to_be_bytes());
+    cmd.extend(file.to_be_bytes());
+    cmd.extend(0u32.to_be_bytes());
+    let mut st = Push::default();
+    st.raw(&[0; 20]).raw(&[0xff, 0xff, 0]).key(&[]);
+    cmd.extend(st.done());
+    let mut e = Encoder::new(true);
+    e.ulong(b.conn);
+    e.string("");
+    e.ulong(1 << 20);
+    e.octets(&cmd);
+    let h = RequestHeader {
+        request_id: b.id,
+        response_expected: true,
+        object_key: fm::OBJECT_KEY.to_vec(),
+        operation: "Perform".into(),
+        service_contexts: vec![],
+    };
+    let one = giop::encode_request(2, true, &h, &e.into_bytes());
+    for _ in 0..600 {
+        ok(b.s.write_all(&one));
+    }
+}
+
+/// A client that asks for data and stops reading holds up nobody else.
+#[test]
+fn stalled_client_blocks_nobody() {
+    let (dir, fx, _, addr) = serving("stalled", |_| {});
+    let mut a = Client::connect(addr);
+    let file = open_login(&mut a, "alice");
+    let mut b = Client::connect(addr);
+    open_login(&mut b, "bob");
+    subscribe(&mut b, file);
+    flood(&mut b, file);
+    std::thread::sleep(Duration::from_millis(1500));
+    let t = std::time::Instant::now();
+    for town in ["Leeds", "York", "Bath"] {
+        assert_eq!(edit(&mut a, file, &fx, 2, town).len(), 23);
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    subscribe(&mut a, file);
+    assert!(t.elapsed() < Duration::from_secs(6), "{:?}", t.elapsed());
+    drop(b);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A client that takes nothing for the write time-out is disconnected.
+#[test]
+fn stalled_client_is_disconnected() {
+    let (dir, _, _, addr) = serving("stalled-out", |c| c.write_timeout = Duration::from_secs(1));
+    let mut b = Client::connect(addr);
+    let file = open_login(&mut b, "bob");
+    flood(&mut b, file);
+    std::thread::sleep(Duration::from_secs(4));
+    let mut got = 0;
+    while let Ok(Some(_)) = giop::read_message(&mut b.s, 1 << 22) {
+        got += 1;
+    }
+    assert!(got < 600, "{got} replies");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// An encrypted file forgets its key while a server script runs on it:
+/// both end.
+#[test]
+fn key_forgotten_during_a_script() {
+    let (dir, fx) = common::build("forget");
+    let path = dir.join("Test.fmp12");
+    encrypt(&path, "Ear pass 1");
+    let host = Arc::new(ok(Host::open_dir(&dir, basecraft_server::random_u64)));
+    ok(host.files[0].unlock("Ear pass 1"));
+    let (started, wait) = std::sync::mpsc::channel();
+    let (done, ended) = std::sync::mpsc::channel();
+    let (h, d) = (host.clone(), done.clone());
+    std::thread::spawn(move || {
+        let r = basecraft_server::scripts::transact(&h.files[0], 0, "Admin", "test123", |db, _| {
+            let _ = started.send(());
+            std::thread::sleep(Duration::from_millis(700));
+            let t = db.tables.iter_mut().find(|t| t.id == fx.table);
+            if let Some(r) = t.and_then(|t| t.records.first_mut()) {
+                r.values.insert(fx.city, "Leeds".into());
+                r.modifications += 1;
+            }
+            Ok(())
+        });
+        let _ = d.send(r.is_ok());
+    });
+    ok(wait.recv());
+    std::thread::spawn(move || {
+        host.files[0].forget_key();
+        let _ = done.send(host.files[0].needs_key());
+    });
+    for _ in 0..2 {
+        assert_eq!(ended.recv_timeout(Duration::from_secs(10)), Ok(true));
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The network of a client goes without a word to the host; the client
+/// comes back on a new TCP connection. When the host at last drops the old
+/// connection, the locks taken since stay.
+#[test]
+fn silent_connection_replaced() {
+    let (dir, fx, _, addr) = serving("silent", |c| c.idle_timeout = Duration::from_secs(8));
+    let rec = |n: u8| vec![fmp12::save::path_elem(fx.table), vec![5], vec![n]];
+    let mut a = Client::connect(addr);
+    let file = open_login(&mut a, "alice");
+    let mut c = Client::connect(addr);
+    open_login(&mut c, "carol");
+    subscribe(&mut c, file);
+    // A is back soon, C after more than half the idle time.
+    std::thread::sleep(Duration::from_secs(3));
+    let mut a2 = resumed(&a, addr);
+    assert_eq!(lock(&mut a2, file, &rec(1))[..2], [1, 0]);
+    std::thread::sleep(Duration::from_secs(2));
+    let mut c2 = resumed(&c, addr);
+    assert_eq!(lock(&mut c2, file, &rec(2))[..2], [1, 0]);
+    std::thread::sleep(Duration::from_secs(4));
+    let mut b = Client::connect(addr);
+    open_login(&mut b, "bob");
+    for n in [1, 2] {
+        assert_eq!(error(&lock(&mut b, file, &rec(n))), 8003, "record {n}");
+    }
+    // C is told of changes on the connection it uses.
+    assert_eq!(edit(&mut b, file, &fx, 3, "Leeds").len(), 23);
+    assert!(c2.wait_notify().len() > 2);
+    // A goes on where it was.
+    assert_eq!(edit(&mut a2, file, &fx, 1, "York").len(), 23);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A client that crashed leaves its place once the idle time-out has
+/// passed, with no other client needed to go.
+#[test]
+fn crashed_client_leaves_its_place() {
+    let (dir, _, _, addr) = serving("place", |c| {
+        c.idle_timeout = Duration::from_secs(1);
+        c.host
+            .max_clients
+            .store(1, std::sync::atomic::Ordering::Relaxed);
+    });
+    let mut a = Client::connect(addr);
+    open_login(&mut a, "alice");
+    let mut b = Client::connect(addr);
+    assert_eq!(error(&open_as(&mut b, "bob", "Admin").1), 812);
+    drop(b);
+    std::thread::sleep(Duration::from_millis(100));
+    drop(a);
+    std::thread::sleep(Duration::from_millis(3000));
+    let mut b = Client::connect(addr);
+    open_login(&mut b, "bob");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Damaged messages (each octet changed in turn, cut short, grown) end at
+/// most their own connection: another client is answered all along.
+#[test]
+fn damaged_messages_end_only_their_connection() {
+    let (dir, _, _, addr) = serving("damaged", |c| c.idle_timeout = Duration::from_secs(5));
+    let mut good = Client::connect(addr);
+    let file = open_login(&mut good, "alice");
+    let body = |f: &dyn Fn(&mut Encoder)| {
+        let mut e = Encoder::new(true);
+        f(&mut e);
+        e.into_bytes()
+    };
+    let hex: String = include_str!("vectors/net02_v1_connect_body.hex")
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .flat_map(|l| l.split_whitespace().skip(1))
+        .collect();
+    let connect: Vec<u8> = (0..hex.len())
+        .step_by(2)
+        .map(|i| ok(u8::from_str_radix(&hex[i..i + 2], 16)))
+        .collect();
+    let conn = good.conn;
+    let perform = body(&|e| {
+        e.ulong(conn);
+        e.string("");
+        e.ulong(1 << 20);
+        e.octets(&[
+            0x52, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0,
+        ]);
+    });
+    let mut frames: Vec<Vec<u8>> = [
+        ("_is_a", body(&|e| e.string(fm::REPO_ID))),
+        ("Connect", connect),
+        ("Perform", perform),
+    ]
+    .into_iter()
+    .map(|(op, b)| {
+        let h = RequestHeader {
+            request_id: 2,
+            response_expected: true,
+            object_key: fm::OBJECT_KEY.to_vec(),
+            operation: op.into(),
+            service_contexts: vec![],
+        };
+        giop::encode_request(2, true, &h, &b)
+    })
+    .collect();
+    frames.push(giop::encode_locate_request(2, 2, fm::OBJECT_KEY));
+    let mut seed = 0x9e37_79b9_u32;
+    let mut random = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed
+    };
+    let send = |m: &[u8]| {
+        let mut s = ok(TcpStream::connect(addr));
+        // The host may close before it has read everything.
+        let _ = s.write_all(m);
+        let _ = s.shutdown(std::net::Shutdown::Write);
+        ok(s.set_read_timeout(Some(Duration::from_secs(10))));
+        let mut all = Vec::new();
+        let r = std::io::Read::read_to_end(&mut s, &mut all);
+        if let Err(e) = r {
+            assert!(
+                !matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ),
+                "not closed after {m:02x?}"
+            );
+        }
+    };
+    for f in &frames {
+        for i in 0..f.len() {
+            // The identification block is long and all alike.
+            if i > 200 && i % 5 != 0 {
+                continue;
+            }
+            let mut m = f.clone();
+            m[i] ^= (random() % 255 + 1) as u8;
+            send(&m);
+            if i % 7 == 0 {
+                send(&f[..i]);
+                let mut m = f.clone();
+                m.splice(i..i, (0..random() % 9).map(|x| x as u8));
+                send(&m);
+            }
+        }
+        // Lengths of the largest values.
+        for i in (8..f.len().min(200)).step_by(4) {
+            let mut m = f.clone();
+            for b in m.iter_mut().skip(i).take(4) {
+                *b = 0xff;
+            }
+            send(&m);
+        }
+        assert_eq!(good.perform(0x67, file, &[0; 12]), [0, 0, 0, 0x15]);
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}

@@ -98,6 +98,7 @@ pub struct Hosted {
     pub store: Mutex<Store>,
     /// The file loaded for server scripts and the Data API, kept in step
     /// with the store (`scripts::transact`); `None` until first used.
+    /// Lock order: this one before the store, never while holding it.
     pub db: Mutex<Option<engine::Database>>,
     /// Removed from hosting by an administrator (API-03): moved out of the
     /// database folder, never opened again.
@@ -512,8 +513,14 @@ impl Host {
     /// watches `file`.
     pub fn notify(&self, file: u32, owner: u64, msg: impl Fn(&crate::notify::Sub) -> Vec<u8>) {
         let Ok(subs) = self.subs.lock() else { return };
-        for s in subs.iter().filter(|s| s.file == file && s.owner != owner) {
-            s.outbox.post(&msg(s));
+        let posts: Vec<_> = subs
+            .iter()
+            .filter(|s| s.file == file && s.owner != owner)
+            .map(|s| (s.outbox.clone(), msg(s)))
+            .collect();
+        drop(subs);
+        for (outbox, m) in posts {
+            outbox.post(&m);
         }
     }
 
@@ -610,12 +617,41 @@ impl Hosted {
     }
 
     /// The store, locked; the time waited is counted to the call running
-    /// on this thread (`Stats.log`'s wait time).
+    /// on this thread (`Stats.log`'s wait time). After a panic of the thread
+    /// that held it, its entries are read again from the file last saved.
     pub fn lock_store(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, Store>> {
         let t = std::time::Instant::now();
-        let g = self.store.lock();
+        let g = self.store.lock().or_else(|e| {
+            let mut st = e.into_inner();
+            eprintln!("database {:?}: read again after a panic", self.name);
+            if let Err(e) = st.recover() {
+                eprintln!("database {:?}: not read again: {e}", self.name);
+                return Err(std::sync::PoisonError::new(st));
+            }
+            self.store.clear_poison();
+            Ok(st)
+        });
         crate::logs::waited(t.elapsed());
         g
+    }
+
+    /// The store, locked for a change: `None` unless the file is open. The
+    /// state is read under the lock, so nothing is written any more once
+    /// [`Hosted::act`] has paused or closed the file.
+    pub fn lock_for_write(&self) -> Option<std::sync::MutexGuard<'_, Store>> {
+        let st = self.lock_store().ok()?;
+        (self.state() == FileState::Open).then_some(st)
+    }
+
+    /// The shared database, locked; loaded again after a panic of the
+    /// thread that held it.
+    pub fn lock_db(&self) -> std::sync::MutexGuard<'_, Option<engine::Database>> {
+        self.db.lock().unwrap_or_else(|e| {
+            self.db.clear_poison();
+            let mut db = e.into_inner();
+            *db = None;
+            db
+        })
     }
 
     pub fn state(&self) -> FileState {
@@ -637,15 +673,14 @@ impl Hosted {
         let Some(ear) = &self.ear else {
             return Ok(());
         };
+        let mut db = self.lock_db();
         let mut st = self.lock_store().map_err(|_| "store lock poisoned")?;
         let new = Store::open_with(&st.path, Some(password))?;
         if !new.is_encrypted() {
             return Err("the file is no longer encrypted".into());
         }
         *st = new;
-        if let Ok(mut db) = self.db.lock() {
-            *db = None;
-        }
+        *db = None;
         ear.loaded.store(true, Ordering::Relaxed);
         Ok(())
     }
@@ -655,14 +690,13 @@ impl Hosted {
     pub fn forget_key(&self) {
         use std::sync::atomic::Ordering;
         let Some(ear) = &self.ear else { return };
+        let mut db = self.lock_db();
         let Ok(mut st) = self.lock_store() else {
             return;
         };
         if let Ok(locked) = Store::locked(&st.path) {
             *st = locked;
-            if let Ok(mut db) = self.db.lock() {
-                *db = None;
-            }
+            *db = None;
             ear.loaded.store(false, Ordering::Relaxed);
         }
     }
@@ -680,6 +714,9 @@ impl Hosted {
         // (The store is locked before the state elsewhere: not inside it.)
         if action == Action::Open && self.ear.is_none() {
             self.state().apply(action)?;
+            // A server script still running has ended before the file it
+            // read is replaced.
+            let mut db = self.lock_db();
             let mut st = self.lock_store().ok()?;
             match Store::open(&st.path) {
                 Ok(fresh) => *st = fresh,
@@ -688,10 +725,7 @@ impl Hosted {
                     return None;
                 }
             }
-            drop(st);
-            if let Ok(mut db) = self.db.lock() {
-                *db = None;
-            }
+            *db = None;
         }
         let mut s = self.state.lock().ok()?;
         let (new, events) = s.apply(action)?;
@@ -703,6 +737,11 @@ impl Hosted {
             );
         }
         *s = new;
+        drop(s);
+        // A write under way ends before the action does.
+        if matches!(action, Action::Pause | Action::Close) {
+            drop(self.lock_store());
+        }
         Some(new)
     }
 }

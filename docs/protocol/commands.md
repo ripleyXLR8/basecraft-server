@@ -235,7 +235,7 @@ FileMaker Pro 26.0.1 listed, opened, browsed, edited, extended and pruned a file
 | `0x49` | the table key | empty |
 | `0x59` | u8 0 and the cached counts as a stream, u32 file id on top | the counts that changed, as a stream; u32 length, 19 zero octets |
 | `0x0E` | the stream is the whole record (every value, and key 252) | |
-| `0x46` | `[T].[5]` key R = `01` for a new record, `03` for a deleted one; `[T].[5].[R]` holding the set of changed fields for an edit | |
+| `0x46` | `[T].[5]` key R = `01` for a new record, `03` for a deleted one; `[T].[5].[R]` holding the set of changed fields for an edit | refused (8003 or 306) when another session holds the record or changed it after this one lost its lock ([notifications.md](notifications.md) §6) |
 | `0x48` | the key under the table key: the serial field's id (to verify: it equalled the new record's id in both sessions) | u32 0, `text` the serial value |
 | `0x52` | | u8 8, an 8-octet timestamp index key (date, then seconds of the day), u8 9 |
 
