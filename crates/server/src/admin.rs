@@ -319,10 +319,47 @@ impl Account {
     }
 }
 
+/// An Admin API login.
+struct Session {
+    last: Instant,
+    who: Who,
+    /// Requests being answered: the token does not lapse meanwhile (a
+    /// close can wait longer than the idle time).
+    busy: u32,
+}
+
+impl Session {
+    fn live(&self, idle: Duration) -> bool {
+        self.busy > 0 || self.last.elapsed() < idle
+    }
+}
+
+/// A request being answered with a token; its idle time starts when this
+/// is dropped.
+struct InUse<'a> {
+    state: &'a State,
+    token: String,
+}
+
+impl Drop for InUse<'_> {
+    fn drop(&mut self) {
+        if let Some(s) = guard(&self.state.sessions).get_mut(&self.token) {
+            s.busy -= 1;
+            s.last = Instant::now();
+        }
+    }
+}
+
+/// Refused logins written to `Event.log` in a minute, at most: anybody
+/// can cause them, and the log keeps a limited size.
+const REFUSALS: u32 = 10;
+
 /// Admin API sessions and the settings the API changes.
 pub struct State {
-    /// Token → last use and who.
-    sessions: Mutex<HashMap<String, (Instant, Who)>>,
+    sessions: Mutex<HashMap<String, Session>>,
+    /// Refused logins in `Event.log`: the minute's start, the lines
+    /// written in it, and the refusals not written since the last line.
+    refusals: Mutex<(Instant, u32, u64)>,
     /// Failed logins, by administrator name (SEC-05).
     pub lockout: crate::lockout::Lockout,
     /// A token unused this long lapses (public Claris documentation).
@@ -339,6 +376,7 @@ impl Default for State {
     fn default() -> Self {
         State {
             sessions: Mutex::default(),
+            refusals: Mutex::new((Instant::now(), 0, 0)),
             lockout: crate::lockout::Lockout::default(),
             idle: dataapi::IDLE,
             stopped: AtomicBool::new(false),
@@ -437,7 +475,7 @@ pub fn handle(cfg: &Config, req: &Req, peer: Option<std::net::IpAddr>) -> Reply 
         ("DELETE", ["user", "auth", token]) => return logout(cfg, token),
         _ => {}
     }
-    let who = match session(cfg, req) {
+    let (who, _in_use) = match session(cfg, req) {
         Ok(w) => w,
         Err(r) => return r,
     };
@@ -522,7 +560,10 @@ pub fn handle(cfg: &Config, req: &Req, peer: Option<std::net::IpAddr>) -> Reply 
         ("GET", ["databases"]) => databases(cfg, role),
         ("PATCH", ["databases"]) => {
             let mut out = Vec::new();
-            let until = deadline(&body);
+            let until = match grace(&body) {
+                Ok(g) => Instant::now() + g,
+                Err(r) => return r,
+            };
             for f in cfg.host.files.iter().filter(|f| visible(role, f)) {
                 match act(cfg, f, &body, until) {
                     Ok(()) | Err((409, _)) => out.push(short_db(f)),
@@ -534,10 +575,11 @@ pub fn handle(cfg: &Config, req: &Req, peer: Option<std::net::IpAddr>) -> Reply 
             ok(json!({"databases": out}))
         }
         ("PATCH", ["databases", id]) => match file(cfg, role, id) {
-            Some(f) => match act(cfg, f, &body, deadline(&body)) {
-                Ok(()) => ok(json!({"database": short_db(f)})),
-                Err((409, m)) => conflict(m),
-                Err((_, m)) => bad(m),
+            Some(f) => match grace(&body).map(|g| act(cfg, f, &body, Instant::now() + g)) {
+                Ok(Ok(())) => ok(json!({"database": short_db(f)})),
+                Ok(Err((409, m))) => conflict(m),
+                Ok(Err((_, m))) => bad(m),
+                Err(r) => r,
             },
             None => reply(404, NO_FILE, json!({})),
         },
@@ -551,7 +593,10 @@ pub fn handle(cfg: &Config, req: &Req, peer: Option<std::net::IpAddr>) -> Reply 
         },
         ("GET", ["clients"]) => clients(cfg, role),
         ("DELETE", ["clients", id]) => {
-            let grace = grace(&body);
+            let grace = match grace(&body) {
+                Ok(g) => g,
+                Err(r) => return r,
+            };
             let msg = body["messageText"].as_str().unwrap_or_default();
             match id.parse::<u32>() {
                 Ok(c) if known(cfg, role, c) && cfg.disconnect(c, grace) => {
@@ -704,26 +749,28 @@ fn login(cfg: &Config, req: &Req, peer: Option<std::net::IpAddr>) -> Reply {
     let Some((user, password)) = dataapi::basic(req) else {
         return reply(401, BAD_LOGIN, json!({}));
     };
-    // As logged: quoted (no control character), cut, never the password.
+    // As logged: escaped (no control character), cut, never the password.
     let who = format!(
-        "{:?} from [{}]",
-        user.chars().take(100).collect::<String>(),
+        "\"{}\" from [{}]",
+        user.escape_debug().take(100).collect::<String>(),
         peer.map(|p| p.to_string()).unwrap_or_default()
     );
     // Repeated failures lock the name out (SEC-05); a locked name's
     // password is not checked.
     let lk = crate::lockout::Lockout::key("admin api", &user);
     if cfg.admin_api.lockout.locked(&lk) {
-        warn(&format!("Administrator login refused: {who}, locked out."));
+        refused(cfg, None);
         return reply(401, crate::lockout::LOCKED.into(), json!({}));
     }
     let Some(admin) = cfg.admin.as_ref().and_then(|a| a.check(&user, &password)) else {
-        if cfg.admin_api.lockout.failed(&lk) {
-            warn(&format!(
-                "Administrator {who}: locked out after repeated failures."
-            ));
-        }
-        warn(&format!("Administrator login refused: {who}."));
+        let locks = match cfg.admin_api.lockout.failed(&lk) {
+            true => ", locked out after repeated failures",
+            false => "",
+        };
+        refused(
+            cfg,
+            Some(&format!("Administrator login refused: {who}{locks}.")),
+        );
         return reply(401, BAD_LOGIN, json!({}));
     };
     cfg.admin_api.lockout.succeeded(&lk);
@@ -732,11 +779,38 @@ fn login(cfg: &Config, req: &Req, peer: Option<std::net::IpAddr>) -> Reply {
     };
     if let Ok(mut s) = cfg.admin_api.sessions.lock() {
         let idle = cfg.admin_api.idle;
-        s.retain(|_, t| t.0.elapsed() < idle);
-        s.insert(token.clone(), (Instant::now(), admin));
+        s.retain(|_, t| t.live(idle));
+        s.insert(
+            token.clone(),
+            Session {
+                last: Instant::now(),
+                who: admin,
+                busy: 0,
+            },
+        );
     }
     log(&format!("Administrator login: {who}."));
     ok(json!({"token": token}))
+}
+
+/// A refused login: `line` goes to `Event.log`, up to [`REFUSALS`] a
+/// minute. The others, and those on a locked name (`None`), are counted,
+/// and the next line written tells how many.
+fn refused(cfg: &Config, line: Option<&str>) {
+    let mut g = guard(&cfg.admin_api.refusals);
+    if g.0.elapsed() >= Duration::from_secs(60) {
+        (g.0, g.1) = (Instant::now(), 0);
+    }
+    match line {
+        Some(l) if g.1 < REFUSALS => {
+            g.1 += 1;
+            match std::mem::take(&mut g.2) {
+                0 => warn(l),
+                n => warn(&format!("{l} {n} other refused logins before it.")),
+            }
+        }
+        _ => g.2 += 1,
+    }
 }
 
 fn logout(cfg: &Config, token: &str) -> Reply {
@@ -746,7 +820,7 @@ fn logout(cfg: &Config, token: &str) -> Reply {
         .lock()
         .ok()
         .and_then(|mut s| s.remove(token))
-        .is_some_and(|t| t.0.elapsed() < cfg.admin_api.idle);
+        .is_some_and(|t| t.live(cfg.admin_api.idle));
     if gone {
         eprintln!("admin api: token {} logged out", dataapi::short(token));
         ok(json!({}))
@@ -755,8 +829,9 @@ fn logout(cfg: &Config, token: &str) -> Reply {
     }
 }
 
-/// The request's bearer token is live: its idle time starts again.
-fn session(cfg: &Config, req: &Req) -> Result<Who, Reply> {
+/// Who the request's bearer token is, if it is live; its idle time starts
+/// again when the request ends.
+fn session<'a>(cfg: &'a Config, req: &Req) -> Result<(Who, InUse<'a>), Reply> {
     let token = req
         .header("Authorization")
         .and_then(|v| v.trim().strip_prefix("Bearer "))
@@ -768,9 +843,13 @@ fn session(cfg: &Config, req: &Req) -> Result<Who, Reply> {
         .lock()
         .map_err(|_| reply(500, UNAVAILABLE, json!({})))?;
     match s.get_mut(token) {
-        Some(t) if t.0.elapsed() < cfg.admin_api.idle => {
-            t.0 = Instant::now();
-            Ok(t.1)
+        Some(t) if t.live(cfg.admin_api.idle) => {
+            t.busy += 1;
+            let in_use = InUse {
+                state: &cfg.admin_api,
+                token: token.to_string(),
+            };
+            Ok((t.who, in_use))
         }
         Some(_) => {
             s.remove(token);
@@ -788,17 +867,20 @@ fn server_status(cfg: &Config) -> &'static str {
     }
 }
 
-/// `graceTime`, in seconds, as a number or text; none by default.
-fn grace(b: &Json) -> Duration {
-    let g = &b["graceTime"];
-    let s = g.as_u64().or_else(|| g.as_str()?.trim().parse().ok());
-    // A day at most: an Instant is computed from it.
-    Duration::from_secs(s.unwrap_or(0).min(86_400))
-}
-
-/// When the clients of a file being closed are disconnected at the latest.
-fn deadline(b: &Json) -> Instant {
-    Instant::now() + grace(b)
+/// `graceTime`, in whole seconds, as a number or text; none when absent
+/// or null. Anything else is refused: taken as none, it would cut the
+/// clients off at once.
+fn grace(b: &Json) -> Result<Duration, Reply> {
+    let s = match &b["graceTime"] {
+        Json::Null => Some(0.0),
+        Json::String(s) => s.trim().parse::<f64>().ok(),
+        g => g.as_f64(),
+    };
+    match s {
+        // A day at most: an Instant is computed from it.
+        Some(s) if s >= 0.0 && s.fract() == 0.0 => Ok(Duration::from_secs(s.min(86_400.0) as u64)),
+        _ => Err(bad("graceTime must be a whole number of seconds")),
+    }
 }
 
 /// Waits until no client has one of `files` open, at most until `until`.
@@ -824,12 +906,16 @@ fn set_server_status(cfg: &Config, body: &Json) -> Reply {
         Some("RUNNING") => false,
         _ => return bad("status must be RUNNING or STOPPED"),
     };
+    let grace = match grace(body) {
+        Ok(g) => g,
+        Err(r) => return r,
+    };
     if stop {
         if let Some(m) = body["messageText"].as_str() {
             log(&format!("Stopping the Database Server, message {m:?}."));
         }
         let files: Vec<&Hosted> = cfg.host.files.iter().collect();
-        drain(cfg, &files, deadline(body));
+        drain(cfg, &files, Instant::now() + grace);
         stop_server(cfg);
     } else {
         cfg.admin_api.stopped.store(false, Ordering::Relaxed);

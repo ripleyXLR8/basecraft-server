@@ -527,9 +527,10 @@ async function newBackup(ev) {
   }, f);
 }
 
-// What the settings are called on the page; another one goes by its name.
+// The settings on the page and their names. Those with no effect in
+// basecraft-server (cacheSize, autostart*, docs/admin/settings.md) are left
+// out.
 const SETTINGS = {
-  cacheSize: "Database cache (MB)",
   maxFiles: "Hosted files, at most",
   maxProConnections: "FileMaker Pro clients, at most (0: no limit)",
   maxPSOS: "Server scripts at once, at most",
@@ -556,8 +557,8 @@ function settingsForm(name, r, save) {
     else say("Nothing changed");
   };
   return el("form", { class: "inline settings", "data-form": name, onsubmit: submit },
-    Object.entries(r.value).map(([k, v]) => {
-      const label = SETTINGS[k] || k;
+    Object.entries(r.value).filter(([k]) => SETTINGS[k]).map(([k, v]) => {
+      const label = SETTINGS[k];
       return typeof v === "boolean"
         ? el("label", { class: "check" }, el("input", { name: k, type: "checkbox", checked: v }), label)
         : el("label", {}, label, el("input", typeof v === "number"
@@ -570,7 +571,7 @@ function settings(gen, sec, dapi) {
   const on = dapi.status === "fulfilled" && dapi.value.enabled;
   fill("settings", el("h1", {}, "Settings"),
     el("h2", {}, "General"),
-    el("p", { class: "note" }, "The client limit, the server script limit and the schedules switch apply at once, the others when the server process next starts."),
+    el("p", { class: "note" }, "The client limit, the server script limit and the schedules switch apply at once, the others when the server process next starts. The cache size and the autostart settings have no effect in basecraft-server and are not shown."),
     settingsForm("general", gen, (body, f) => act("General settings", "PATCH", "/server/config/general", body, f)),
     el("h2", {}, "Security"),
     el("p", { class: "note" }, "Files are checked against them when they are opened; guests are denied at once."),

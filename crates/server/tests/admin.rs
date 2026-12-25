@@ -927,10 +927,14 @@ fn settings_messages_download_upload() {
 }
 
 /// SEC-05: repeated failed logins lock an administrator name out (214),
-/// even with the right password; other names still log in.
+/// even with the right password; other names still log in. ADM-03:
+/// refused logins, which anybody can send, do not fill `Event.log`.
 #[test]
 fn admin_lockout() {
     let t = start("sec05-lockout", Duration::from_secs(60));
+    let logs_dir = t.dir.with_extension("logs");
+    let _ = std::fs::remove_dir_all(&logs_dir);
+    ok(basecraft_server::logs::init(&logs_dir, 1 << 20));
     for _ in 0..5 {
         let (st, j) = call(t.addr, "POST", "/user/auth", WRONG, None);
         assert_eq!((st, code(&j)), (401, "212"));
@@ -941,6 +945,26 @@ fn admin_lockout() {
     let (st, j) = call(t.addr, "POST", "/user/auth", &basic("ops", "x"), None);
     assert_eq!((st, code(&j)), (401, "212"));
     let _ = std::fs::remove_dir_all(&t.dir);
+
+    // A server of its own: refusals are counted per server.
+    let t = start("sec05-flood", Duration::from_secs(60));
+    let refuse = |name: &str| {
+        let r = call(t.addr, "POST", "/user/auth", &basic(name, "x"), None);
+        assert_eq!(r.0, 401);
+    };
+    let lines = |name: &str| {
+        let ev = ok(std::fs::read_to_string(logs_dir.join("Event.log")));
+        ev.lines().filter(|l| l.contains(name)).count()
+    };
+    // Five failures lock the name; the later attempts write nothing.
+    (0..12).for_each(|_| refuse("mallory"));
+    assert_eq!(lines("\"mallory\" from [127.0.0.1]"), 5);
+    assert_eq!(lines("\"mallory\" from [127.0.0.1], locked out"), 1);
+    // Nor does changing the name each time: ten lines a minute in all.
+    (0..12).for_each(|i| refuse(&format!("flood{i}")));
+    assert!(lines("\"flood") <= 5);
+    let _ = std::fs::remove_dir_all(&t.dir);
+    let _ = std::fs::remove_dir_all(&logs_dir);
 }
 
 /// SEC-05: administrator roles: created, listed and changed by the root

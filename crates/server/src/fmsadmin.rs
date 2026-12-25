@@ -43,12 +43,14 @@ options:
   -y            no confirmation (none is asked)
   -s            more columns in lists
   -m MESSAGE    message for close, stop, restart and disconnect
-  -t SECONDS    grace time for close, stop, restart (default 90) and disconnect
+  -t SECONDS    grace time for close, stop, restart (default 90, any value
+                accepted) and disconnect
   -f            close, stop, restart: no grace time
   -k N          backups to keep;  -n  clone too;  -x  verify each copy
   -d FOLDER     backup folder (absolute path, or filewin:/D:/Folder/)
   --key PASSWORD  open: the encryption password;  --savekey  save it
-  -w SECONDS    give up when the server has not answered by then
+  -w SECONDS    give up when the server has not answered by then (close,
+                stop, restart: counted after the grace time)
   -h            this help
   -c ID         the client a message is for
   --port N      the server's HTTPS port (default 443, or from --config)
@@ -87,10 +89,13 @@ pub struct Opts {
 }
 
 /// The default grace time of close and stop, in seconds (public Claris
-/// documentation).
+/// documentation, where it is also the least; basecraft-server takes a
+/// shorter one).
 const GRACE: u64 = 90;
 
-/// The grace time of a close or a stop.
+/// The grace time of a close or a stop. That `-f` leaves none is
+/// documented for the server's stop and restart; for `close`, documented
+/// as closing without a confirmation, it is our choice (to verify).
 fn grace(o: &Opts) -> u64 {
     match o.force {
         true => 0,
@@ -386,11 +391,15 @@ pub fn run(o: &Opts, words: &[String], out: &mut String) -> Result<(), String> {
         o.user.as_deref().unwrap_or_default(),
         o.password.as_deref().unwrap_or_default(),
     )?;
-    // A close or a stop answers after its grace time.
-    api.wait = o.wait.map_or(
-        WAIT.saturating_add(Duration::from_secs(grace(o))),
-        Duration::from_secs,
-    );
+    api.wait = o.wait.map_or(WAIT, Duration::from_secs);
+    // These answer after the grace time: given up before, a restart would
+    // leave the server stopped.
+    if matches!(
+        words.first().map(String::as_str),
+        Some("close" | "stop" | "restart")
+    ) {
+        api.wait = api.wait.saturating_add(Duration::from_secs(grace(o)));
+    }
     let r = command(&api, o, words, out);
     api.logout();
     r
@@ -571,11 +580,15 @@ fn command(api: &Api, o: &Opts, w: &[String], out: &mut String) -> Result<(), St
                             s(&r["database"]["status"])
                         )],
                     ),
-                    // Already in that state, or one of all the files that
-                    // cannot be paused or resumed: a note, not a failure.
+                    // Already in that state (a paused file is open), or
+                    // one of all the files that cannot be paused or
+                    // resumed: a note, not a failure.
                     Err(e)
                         if e.starts_with("3 ")
-                            && (d["status"] == then || (w.len() == 1 && verb != "open")) =>
+                            && match verb {
+                                "open" => d["status"] != "CLOSED",
+                                _ => d["status"] == then || w.len() == 1,
+                            } =>
                     {
                         row(
                             out,

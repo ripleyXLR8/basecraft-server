@@ -20,7 +20,7 @@ basecraft-server serves a small administration page at `https://<host>/admin-con
 | Clients: user, computer, address, version, connection time, open files; disconnect at once | `GET /clients`, `DELETE /clients/{id}?graceTime=0` |
 | Schedules: every schedule (backup, script, script sequence, verify, message, system script) with what it runs, when, its next run, its last run and result; run now, enable, disable, delete; edit a schedule's name and time (time of day, every N days or days of the week, repeat every N minutes until a time); new script schedule (file, script, parameter, account and password, time limit, time) | `GET /schedules`, `PATCH /schedules/{id}` (`status`, `enabled`, `name`, timing object), `DELETE /schedules/{id}`, `POST /schedules/filemakerscript` |
 | Backups: backup schedules (files, copies kept, folder, verify, clone); run now, enable, disable; new daily backup schedule | the same, and `POST /schedules/backup` |
-| Settings: general and security settings, changed with their Save button; Data API on or off | `GET`, `PATCH /server/config/general`, `GET`, `PATCH /server/config/security`, `GET`, `PATCH /fmdapi/config` |
+| Settings: general (without those that have no effect, [settings.md](settings.md)) and security settings, changed with their Save button; Data API on or off | `GET`, `PATCH /server/config/general`, `GET`, `PATCH /server/config/security`, `GET`, `PATCH /fmdapi/config` |
 
 Closing or removing a file, disconnecting a client, deleting a schedule and stopping the server ask for confirmation first. A script schedule's password is sent once, in the creation call, and the field is emptied; the Admin API never returns it.
 

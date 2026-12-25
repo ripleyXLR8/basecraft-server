@@ -218,6 +218,12 @@ fn fmsadmin_failures_are_errors() {
     assert_eq!(run(&["open", "Test"]).0, Ok(()));
     assert_eq!(run(&["open", "Ear", "--key", "Ear pass 1"]).0, Ok(()));
     assert_eq!(state(0), FileState::Open);
+    // So is a paused file, which stays paused.
+    assert_eq!(run(&["pause", "Test"]).0, Ok(()));
+    let (r, out) = run(&["open"]);
+    assert_eq!(r, Ok(()));
+    assert!(out.contains("Test.fmp12: PAUSED"), "{out}");
+    assert_eq!(state(1), FileState::Paused);
     // Refused by the stopped server.
     assert_eq!(run(&["stop", "server"]).0, Ok(()));
     assert!(run(&["open", "Test"]).0.is_err_and(|e| e.starts_with("3 ")));

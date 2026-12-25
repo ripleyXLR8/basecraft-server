@@ -14,7 +14,7 @@ The FileMaker Admin API v2 lets a script or tool administer the server over HTTP
 
 - `POST /user/auth` with `Authorization: Basic <name:password>` of the server administrator returns `response.token`.
 - Every other call carries `Authorization: Bearer <token>`.
-- A token lapses 15 minutes after the last call that used it, or when `DELETE /user/auth/{token}` ends it. Each login opens a new session.
+- A token lapses 15 minutes after the last call that used it (in basecraft-server, after the end of that call: one that waits for a grace time does not lose it), or when `DELETE /user/auth/{token}` ends it. Each login opens a new session.
 
 ### 1.3 Calls
 
@@ -105,7 +105,7 @@ A role whose `homeFolder` is not empty sees only the databases whose folder (as 
 |---|---|
 | `GET /server/metadata` | `serverName`, `serverID`, `productName`, `version` (field names to verify) |
 | `GET /server/status` | `RUNNING` or `STOPPED` |
-| `PATCH /server/status` | `STOPPED` closes every file and disconnects their clients, after `graceTime` seconds (a number or text; 0 by default, FileMaker Server's default to verify) or as soon as no client has a file open; `messageText` is logged; `RUNNING` opens every file again. While stopped, `OPENED` gets 409 |
+| `PATCH /server/status` | `STOPPED` closes every file and disconnects their clients, after `graceTime` seconds (a whole number, as a number or text; 0 when absent, FileMaker Server's default to verify; anything else: 400, code `960`, nothing closed) or as soon as no client has a file open; `messageText` is logged; `RUNNING` opens every file again. While stopped, `OPENED` gets 409 |
 | `GET`, `PATCH /server/config/general` | the `general` section of the settings ([settings.md](settings.md)): `cacheSize`, `maxFiles`, `maxProConnections` (0 for no limit), `maxPSOS`, the start-up switches, `useSchedules`. A `PATCH` checks every value against its bounds (one out of bounds or an unknown field: 400, code `960`, nothing changed), saves the settings file and answers the whole section. `maxProConnections` (`--max-clients`) applies at once to new logins; `useSchedules` false stops schedules from running at their times (Run Now still works; 409 when the server has no schedules); the rest apply at the next start |
 | `GET`, `PATCH /server/config/security` | `requireSecureDB`: password-protected databases only ([settings.md](settings.md)); applies to the next open. `denyGuestAndAutoLogin`: guest and automatic login denied ([security.md](security.md) §2.9), applied at once. Other fields: 400 |
 | `GET`, `PATCH /fmdapi/config` | `enabled`, saved in the settings. Turned off, every Data API call gets HTTP 503 with code `3` (FileMaker Server's reply to verify) |
@@ -118,7 +118,7 @@ The network access settings of [security.md](security.md) (address lists, idle t
 ### 2.4 Databases
 
 - `GET /databases` lists the hosted files: `status` is `NORMAL` (open), `PAUSED` or `CLOSED` (spelling to verify), `clients` counts the FileMaker Pro sessions that have the file open, `enabledExtPrivileges` the extended privileges given to at least one privilege set, `folder` the database folder as a `filewin:/` or `filelinux:` path. `isEncrypted`, `hasSavedDecryptKey` and `decryptHint` describe encrypted files (SEC-04).
-- `PATCH /databases/{id}`: `OPENED`, `PAUSED`, `RESUMED` and `CLOSED` follow HOST-01's states; `FLUSHED` succeeds on an open or paused file (every commit is already on disk); `PRESNAPSHOT` gets 400. The call returns once it is done. `CLOSED` waits up to `graceTime` seconds (0 by default) for the clients to close the file themselves. `messageText` is logged.
+- `PATCH /databases/{id}`: `OPENED`, `PAUSED`, `RESUMED` and `CLOSED` follow HOST-01's states; `FLUSHED` succeeds on an open or paused file (every commit is already on disk); `PRESNAPSHOT` gets 400. The call returns once it is done. `CLOSED` waits up to `graceTime` seconds (0 by default; checked as for `PATCH /server/status`) for the clients to close the file themselves. `messageText` is logged.
 - **Encrypted files** (SEC-04, [security.md](security.md) §2.8). `OPENED` takes `key`, the encryption password, and `saveKey`: `true` writes it to the key file (`--ear-keys`, 400 without one), `false` removes it from there. Without `key` the saved password is used; with neither, or with a wrong one, the call gets 400 and the file stays closed (the reference says FileMaker Server answers 0 even for a wrong key; basecraft-server says so instead). `PATCH /databases` with `OPENED` leaves encrypted files it cannot open closed.
 - **Close.** The file stops taking commands, and every FileMaker Pro session that has it open is disconnected as in §2.5. Its Data API sessions get errors until it opens again. A session that tries to open it gets "file not found".
 - `PATCH /databases` does the same for every file and lists each one's new status. A file whose state does not allow the change is left as it is.
@@ -129,7 +129,7 @@ The network access settings of [security.md](security.md) (address lists, idle t
 ### 2.5 Clients
 
 - `GET /clients` lists the FileMaker Pro sessions connected on port 5003: `id` is the connection id, `userName` the user name sent at login, `computerName` and `appVersion` come from `Connect`, `guestFiles` lists the open files with the account and privilege set of each. `fmproCount` counts them; the other counts are 0. Data API sessions are not listed.
-- `DELETE /clients/{id}` sends a GIOP CloseConnection, closes the TCP connection and ends the session: its locks go, and its connection id is refused afterwards, so it cannot resume ([notifications.md](../protocol/notifications.md) §5). With `graceTime` (seconds) this happens after that delay. FileMaker Pro 26 does connect again by itself at its next action and logs in with the account it used, so the user sees nothing (checked); FileMaker Server's own disconnection message, which would close the file in the client, was not captured.
+- `DELETE /clients/{id}` sends a GIOP CloseConnection, closes the TCP connection and ends the session: its locks go, and its connection id is refused afterwards, so it cannot resume ([notifications.md](../protocol/notifications.md) §5). With `graceTime` (seconds, checked as for `PATCH /server/status`) this happens after that delay. FileMaker Pro 26 does connect again by itself at its next action and logs in with the account it used, so the user sees nothing (checked); FileMaker Server's own disconnection message, which would close the file in the client, was not captured.
 - `POST /clients/{id}/message` checks the text (1 to 200 characters) and the client (404 if not connected), logs the message and replies `client` `{id}`. The message is not shown in FileMaker Pro: how FileMaker Server delivers it over the back channel was not captured. The `messageText` of a disconnection is logged the same way.
 
 ### 2.6 Schedules

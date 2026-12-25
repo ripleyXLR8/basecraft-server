@@ -949,10 +949,27 @@ fn roles_keep_to_their_folder_and_close_has_a_grace_time() {
     assert_eq!(admin_call(http, "POST", &message, &roles[1], hi).0, 404);
     assert_eq!(admin_call(http, "POST", &message, &roles[0], hi).0, 200);
 
+    // A grace time that is not a whole number of seconds: refused, and
+    // nobody is cut off.
+    for g in ["\"90s\"", "-1", "1.5", "true", "\"\""] {
+        for (path, status) in [
+            (url(0).as_str(), "CLOSED"),
+            ("/databases", "CLOSED"),
+            ("/server/status", "STOPPED"),
+        ] {
+            let body = format!(r#"{{"status": "{status}", "graceTime": {g}}}"#);
+            let (st, j) = admin_call(http, "PATCH", path, &root, &body);
+            assert_eq!(st, 400, "{path} {body}: {j}");
+        }
+    }
+    let wrong = format!("{one}?graceTime=90s");
+    assert_eq!(admin_call(http, "DELETE", &wrong, &root, "").0, 400);
+    assert_eq!(clients(&root)["clients"][0]["userName"], "alice");
+
     // The grace time, as a number or text, then the disconnection; none
     // is waited when nobody has a file open.
     let began = std::time::Instant::now();
-    let slow = r#"{"status": "CLOSED", "graceTime": 1}"#;
+    let slow = r#"{"status": "CLOSED", "graceTime": 1.0}"#;
     assert_eq!(admin_call(http, "PATCH", &url(0), &roles[0], slow).0, 200);
     assert!(began.elapsed() >= Duration::from_secs(1));
     closed_by_host(&mut alice);
@@ -978,6 +995,52 @@ fn roles_keep_to_their_folder_and_close_has_a_grace_time() {
     let _ = std::fs::remove_file(&acct);
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&second);
+}
+
+/// ADM-02: `fmsadmin restart server` starts the server again after a
+/// grace time longer than the token's idle time and than `-w`, with a
+/// client that stays connected.
+#[test]
+fn restart_outlasts_the_token_and_the_wait() {
+    use basecraft_server::{admin::Account, fmsadmin, hosting::FileState};
+    let (dir, _) = common::build("adm02-restart");
+    let host = Arc::new(ok(Host::open_dir(&dir, basecraft_server::random_u64)));
+    let acct = dir.with_extension("admin.json");
+    ok(Account::save(&acct, "admin", "test123", 1000));
+    let mut config = Config::new("test-host".into(), host.clone());
+    config.admin = Some(ok(Account::load(&acct)));
+    config.admin_api.idle = Duration::from_secs(1);
+    let config = Arc::new(config);
+    let l = ok(TcpListener::bind("127.0.0.1:0"));
+    let web = ok(TcpListener::bind("127.0.0.1:0"));
+    let (addr, http) = (ok(l.local_addr()), ok(web.local_addr()));
+    let (cert, _) = ok(basecraft_server::tls::self_signed(vec!["localhost".into()]));
+    let c2 = config.clone();
+    std::thread::spawn(move || serve(l, c2));
+    std::thread::spawn(move || basecraft_server::http::serve(web, Arc::new(cert), config));
+    let mut alice = Client::connect(addr);
+    open_login(&mut alice, "alice");
+
+    let port = http.port().to_string();
+    let args = [
+        "-u", "admin", "-p", "test123", "--port", &port, "restart", "server", "-t", "4", "-w", "2",
+    ]
+    .map(String::from);
+    let (o, w) = ok(fmsadmin::parse(&args));
+    let restart = std::thread::spawn(move || {
+        let mut out = String::new();
+        fmsadmin::run(&o, &w, &mut out).map(|()| out)
+    });
+    // Another login, which drops lapsed tokens, during the grace time.
+    std::thread::sleep(Duration::from_secs(2));
+    let basic = common::basic("admin", "test123");
+    assert_eq!(admin_call(http, "POST", "/user/auth", &basic, "").0, 200);
+    let r = restart.join().unwrap_or_else(|_| panic!("restart"));
+    assert_eq!(r, Ok("Server STOPPED\nServer RUNNING\n".to_string()));
+    closed_by_host(&mut alice);
+    assert_eq!(host.files[0].state(), FileState::Open);
+    let _ = std::fs::remove_file(&acct);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// NET-04: repeated wrong passwords lock the account out of the file
