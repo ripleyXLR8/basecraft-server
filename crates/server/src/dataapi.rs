@@ -747,7 +747,7 @@ pub(crate) fn viewable(db: &Database, table: u32, r: usize) -> bool {
 // ponytail: related records hidden one by one (view limited by a
 // calculation) still count in criteria and sorts on their fields; the
 // engine's find has no per-record check to pass them through.
-pub(crate) fn searchable(db: &Database, table: u32, field: u32) -> R<()> {
+fn searchable(db: &Database, table: u32, field: u32) -> R<()> {
     use fmp12::security::{Level, NO_ACCESS};
     let hidden = db
         .session()
@@ -759,7 +759,7 @@ pub(crate) fn searchable(db: &Database, table: u32, field: u32) -> R<()> {
 }
 
 /// The script of a request, which the account must have access to.
-pub(crate) fn script_id(db: &Database, eng: &script::Engine, name: &str) -> R<u32> {
+fn script_id(db: &Database, eng: &script::Engine, name: &str) -> R<u32> {
     let id = eng.script_named(name).ok_or(SCRIPT_MISSING)?;
     if db.script_access(id) == fmp12::security::NO_ACCESS {
         return Err(NO_PRIVILEGE);
@@ -1707,7 +1707,7 @@ fn new_related(
 /// "Field cannot be modified" (201) for a calculation or summary field,
 /// and for one with "Prohibit modification of value during data entry"
 /// unless `prohibitmode` is `script`.
-pub(crate) fn prohibited(db: &Database, table: u32, field: u32, user_mode: bool) -> R<()> {
+fn prohibited(db: &Database, table: u32, field: u32, user_mode: bool) -> R<()> {
     let locked = db
         .table(table)
         .and_then(|t| t.field(field))

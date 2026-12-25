@@ -1570,12 +1570,12 @@ fn reads_follow_the_privileges() {
     let (_, t) = od("Orders");
     assert!(!t.contains("Pen"), "{t}");
     // A hidden record is not written through a filter; one the account
-    // makes and may not view comes back without its values.
+    // makes and may not view does not come back, nor does its URL.
     let write = |method: &str, path: &str, b: Json| {
         let url = format!("/fmi/odata/v4/Test/{path}");
         let head = [("Authorization", BASIC_LIM.to_string())];
-        let (status, _, out) = h.raw(method, &url, &head, b.to_string().as_bytes());
-        (status, String::from_utf8_lossy(&out).into_owned())
+        let (status, hs, out) = h.raw(method, &url, &head, b.to_string().as_bytes());
+        (status, hs + &String::from_utf8_lossy(&out))
     };
     let by_id = "Contacts?$filter=ROWID%20eq%202";
     assert_eq!(write("PATCH", by_id, json!({"Name": "Eve"})).0, 204);
@@ -1583,8 +1583,16 @@ fn reads_follow_the_privileges() {
     let (_, j) = h.json("GET", &format!("{CONTACTS}/records/2"), &full, None);
     assert_eq!(column(&j, "Name"), ["Grace"], "{j}");
     let (status, t) = write("POST", "Contacts", json!({"Name": "Grace"}));
-    assert_eq!(status, 201, "{t}");
-    assert!(t.contains("\"Name\":null") && !t.contains("GRACE"), "{t}");
+    assert_eq!(status, 204, "{t}");
+    let low = t.to_lowercase();
+    assert!(
+        !low.contains("location") && !low.contains("entityid"),
+        "{t}"
+    );
+    assert!(!low.contains("grace"), "{t}");
+    let (_, j) = h.json("GET", &format!("{CONTACTS}/records"), &full, None);
+    let made = column(&j, "Name").iter().filter(|n| *n == "Grace").count();
+    assert_eq!(made, 2, "{j}");
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -1701,7 +1709,7 @@ fn writes_are_checked() {
     let second: &[u8] = br#"{"Name[2]": "x"}"#;
     for (method, path, body, want) in [
         ("PATCH", "", shout, (403, "201")),
-        ("PATCH", "", second, (400, "960")),
+        ("PATCH", "", second, (400, "102")),
         ("PUT", "/Copy", b"hello", (403, "201")),
         ("PATCH", "/Copy/$value", b"hello", (403, "201")),
     ] {

@@ -162,5 +162,5 @@ basecraft-server certificate import --certs DIR --cert issued.pem [--chain inter
 
 - FileMaker Server's own message to a client disconnected for idleness (§2.6).
 - Admin Console address restrictions (no Admin Console yet).
-- The other doors (`fmodata`, `fmxml`, `fmwebdirect`): not served.
+- The other doors (`fmxml`, `fmwebdirect`): not served.
 - Giving an encryption password from the server console: `open` there works only for a file whose password is in the key file (the Admin API takes one).
