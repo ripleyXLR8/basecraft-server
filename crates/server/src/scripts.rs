@@ -179,7 +179,7 @@ pub fn transact<T>(
     password: &str,
     f: impl FnOnce(&mut Database, &fmp12::File) -> Result<T, u32>,
 ) -> Result<(T, Saved), u32> {
-    let mut shared = hosted.db.lock().map_err(|_| UNAVAILABLE)?;
+    let mut shared = hosted.lock_db();
     let (file, session) = {
         let mut st = hosted.lock_store().map_err(|_| UNAVAILABLE)?;
         let session = st.security.login(account, password).map_err(|e| {
@@ -220,7 +220,12 @@ pub fn transact<T>(
         }
         return Ok((out, saved));
     }
-    let mut st = hosted.lock_store().map_err(|_| UNAVAILABLE)?;
+    let Some(mut st) = hosted.lock_for_write() else {
+        eprintln!("  file paused or closed during the run, nothing saved");
+        undo(&mut shared, &file, &records, unsure);
+        saved.error = UNAVAILABLE;
+        return Ok((out, saved));
+    };
     if let Some(why) = conflict(&st, owner, &changed) {
         eprintln!("  {why}, nothing saved");
         undo(&mut shared, &file, &records, unsure);
@@ -279,8 +284,8 @@ pub fn edit_schema<T>(
     password: &str,
     f: impl FnOnce(&mut fmp12::schema_edit::Editor, &dyn Fn(u32) -> bool) -> Result<(T, Vec<u32>), u32>,
 ) -> Result<T, u32> {
-    let mut shared = hosted.db.lock().map_err(|_| UNAVAILABLE)?;
-    let mut st = hosted.lock_store().map_err(|_| UNAVAILABLE)?;
+    let mut shared = hosted.lock_db();
+    let mut st = hosted.lock_for_write().ok_or(UNAVAILABLE)?;
     let session = st
         .security
         .login(account, password)

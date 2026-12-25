@@ -200,11 +200,16 @@ impl Read for &Link {
     }
 }
 
+/// Most octets handed to the socket at once: the write time-out then
+/// measures a client that takes nothing, not a slow link.
+const PART: usize = 64 << 10;
+
 impl Write for &Link {
     fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        let part = &b[..b.len().min(PART)];
         match self {
-            Link::Plain(s) => (&**s).write(b),
-            Link::Tls(t) => (&**t).write(b),
+            Link::Plain(s) => (&**s).write(part),
+            Link::Tls(t) => (&**t).write(part),
             Link::Ws(w) => (&**w).write(b),
         }
     }

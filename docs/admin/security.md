@@ -151,7 +151,7 @@ Exceptions and open points at port 5003:
 
 ### 2.11 Limits before a login
 
-- At most 4,000 TCP connections are open at once, on both ports together; the next is closed at once and logged. No option sets it yet. A read or a write that waits longer than the idle time-out (150 s) ends its connection.
+- At most 4,000 TCP connections are open at once, on both ports together; the next is closed at once and logged. No option sets it yet. A read that waits longer than the idle time-out (150 s), or a write longer than 30 s, ends its connection.
 - A connection id is served only to the address its session was opened from; from another it is unknown, and FileMaker Pro makes a new `Connect`. The HTTPS port applies the same rule to the connection id in the session key of `/fmws`. After 5 requests with an unknown id the TCP connection is closed.
 - HTTPS port: a request head holds at most 64 KB and takes at most 60 s; a request whose length can be read in two ways gets 400. A body over 64 KB is read only for a request that is logged in; otherwise the refusal comes at once.
 - The Data API, OData and container URLs answer clear HTTP to the same machine only (403 otherwise), as the Admin API does.
