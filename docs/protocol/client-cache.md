@@ -55,7 +55,9 @@ The layout of the request and of the reply is in [schema.md](schema.md) §3. Wit
 
 ## 5. basecraft-server today
 
-Against basecraft-server, FileMaker Pro 26 writes a cache but never uses it: even the second open within one server run downloaded `[2]` before login and the whole structure again, while reusing the same cache file. (confirmed) So a stable u64 is needed but not enough. Possible causes, to check one at a time (to verify):
+Seen on 2026-12-25, FileMaker Pro 26 uses the cache it wrote against basecraft-server, for the same or for another account: at an opening within one server run, and when it opens the file again after a lost connection. After a restart of the server it did not. (confirmed)
+
+Earlier runs had shown no use at all: even the second open within one server run downloaded `[2]` before login and the whole structure again, while reusing the same cache file. So a stable u64 is needed but not enough. Possible causes, to check one at a time (to verify):
 - the u64 may have to match something the client can recompute from the cached file (for example from node `[2]`);
 - FileMaker Server writes host information into the file's `[2]` node (the server version among the versions that opened the file, and time stamps), which basecraft-server does not;
 - the reply to `0x59` for records (§3.2) differs: basecraft-server sends the host's count, FileMaker Server sent 1.
@@ -68,4 +70,4 @@ Against basecraft-server, FileMaker Pro 26 writes a cache but never uses it: eve
 
 basecraft-server does 1 (the u64 is derived from the file name and `[2]` key 254, so it stays across restarts and differs for another file) and 3 (a changed record the host has comes back with value 1; one the host lacks with 0). 2 is still open.
 
-Before 2 is solved: basecraft-server leaves values out of the records it sends to some accounts ([security.md](../admin/security.md) §2.12) with the record's own modification count. A cache written under such an account and accepted under another would show those fields empty, `0x59` finding the counts equal (a commit does not erase them: the host keeps values the client neither sends nor lists as changed). Whether FileMaker Pro keeps one cache for all accounts is (to verify).
+**One cache for all accounts.** basecraft-server leaves values out of the records it sends to some accounts ([security.md](../admin/security.md) §2.12) with the record's own modification count. FileMaker Pro keeps one cache for all accounts: after `lim`, Admin saw the hidden fields empty, in another FileMaker Pro process too, `0x59` finding the counts equal. (confirmed) The client lists the records it has by id alone there, and uses those the reply does not name. So, in a file that has an active account without [Full Access], `0x59` lists every cached record as changed; the client downloads them again. (confirmed) Limit: when the last limited account is deleted or made inactive, records cached under it can still be shown with empty fields until they change.

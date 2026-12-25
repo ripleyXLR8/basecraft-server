@@ -221,7 +221,7 @@ FileMaker Pro 26.0.1 listed, opened, browsed, edited, extended and pruned a file
 | `0x4D` refused | | `80 40`, u32 2, 21 zero octets, `text` host name, u16 error |
 | `0x4D` | | a stream: per file `[i]` holding key 1 = u32 file id, `[7]` (folder: key 0 = two u32 sizes, key 1 = text), key 16 = file name, `[0x1898]` key 24 = the file's `[2]` key 24; then u32 length, 20 zero octets, u8 1, `text` host name, u16 0 |
 | `0x4E` | | `open_value` may be any u32 and the u64 any value: FileMaker Pro derives the LOGIN key from what the host sends |
-| `0x50` success | | the octet after `01` is the privilege set id + 1 (2 for set 1, 3 for set 2) |
+| `0x50` success | | the `key` of the account: its id in the file's account list, where FileMaker Pro looks up the privilege set. (confirmed: with the set's id + 1, as read before from accounts where both are equal, an account whose id differs cannot open the file) |
 | `0x5A` node | | the entries under the key as one stream (the node's marker `80` first, then the entries with pushes and pops relative to the key, then one pop), u32 length, 21 zero octets, u8 2, u16 0 |
 | `0x5A` value | the key names a value of its parent node | 20 zero octets, `ff ff 00`, the value, **u16** length, u8 1, u16 0 (a u32 length made FileMaker Pro loop on the download) |
 | `0x0F` | as `0x5A` | as `0x5A` without the final u16 error |
@@ -236,6 +236,7 @@ FileMaker Pro 26.0.1 listed, opened, browsed, edited, extended and pruned a file
 | `0x59` | u8 0 and the cached counts as a stream, u32 file id on top | the counts that changed, as a stream; u32 length, 19 zero octets |
 | `0x0E` | the stream is the whole record (every value, and key 252) | |
 | `0x46` | `[T].[5]` key R = `01` for a new record, `03` for a deleted one; `[T].[5].[R]` holding the set of changed fields for an edit. basecraft-server keeps a stored value that `0x0E` lacks and this set does not name ([security.md](../admin/security.md) §2.12) | refused (8003 or 306) when another session holds the record or changed it after this one lost its lock (basecraft-server's choice; to verify; [notifications.md](notifications.md) §6) |
+| `0x55` | asked before the check of a field validated as unique (find.md §2, step `12`) | u16 0: nothing to build here |
 | `0x48` | the key under the table key: the serial field's id (to verify: it equalled the new record's id in both sessions) | u32 0, `text` the serial value |
 | `0x52` | | u8 8, an 8-octet timestamp index key (date, then seconds of the day), u8 9 |
 
