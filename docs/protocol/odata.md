@@ -10,12 +10,23 @@ Sources: the public Claris documentation (Claris FileMaker OData API Guide) and 
 - The account's privilege set must have the extended privilege `fmodata` ("Access via OData").
 - No credentials, a wrong password or an unknown file: 401 with `WWW-Authenticate: Basic`, error 212.
 - A valid account whose set lacks `fmodata`: 403, error 9.
-- The request then runs as that account, with its record and field privileges, on the file's shared database; changes are saved and announced to FileMaker Pro clients, as Data API changes are.
+- The request then runs as that account on the file's shared database, with its privileges for reading as for writing (§1.1); changes are saved and announced to FileMaker Pro clients, as Data API changes are.
 - OAuth and Claris ID tokens are not supported.
+
+### 1.1 Privileges
+
+The public Claris documentation gives 403 to an account that "lacks the required privilege to access the requested table, field, or record". Here:
+
+- A record the account may not view (a limit by calculation included) is left out of collections, counts, `$expand`, navigation and `any`/`all`. Asked for by its key or `ROWID`: 403, error 200; looked up by another field, it is missing (404, error 101), so that its values cannot be guessed.
+- A table whose records cannot be viewed at all is not listed in the service document nor in `$metadata`; reading it gives 403, error 200.
+- A field set to "no access" is not listed, returned nor searched; naming it in `$select`, `$filter`, `$orderby`, `$apply`, a path or a body gives 403, error 201. When it is the table's key, records are keyed by `ROWID` for that account.
+- A script or a value list without access is not in `$metadata`; running such a script gives 403, error 9.
+- A summary field still summarizes every record of the table, those the account may not view included (to verify).
+- After a record is created or edited by an account that may not view it, the answer is 204, with `Location` when created.
 
 ## 2. URLs
 
-`{db}` is the file name without `.fmp12`. Path segments are percent-decoded; a key is written in parentheses after the entity set's name.
+`{db}` is the file name without `.fmp12`. Path segments are percent-decoded; a key is written in parentheses after the entity set's name. An entity set may be named by its table's id, `FMTID:130` (the table's first occurrence (to verify)), and a field by its id, `FMFID:3`, as `$metadata` gives them; so may tables, fields and scripts (`Script.FMSID:7`) below. URLs in replies (`Location`, `@odata.context`, links) are percent-encoded.
 
 | Method | Path after `/fmi/odata/v4` | What it does |
 |---|---|---|
@@ -26,14 +37,19 @@ Sources: the public Claris documentation (Claris FileMaker OData API Guide) and 
 | PATCH | `/{db}/{set}?$filter=…` | edit every record the filter keeps; 204 (§4.1) |
 | DELETE | `/{db}/{set}?$filter=…` | delete every record the filter keeps; 204 (§4.1) |
 | GET | `/{db}/{set}/$count` | the number of records (after `$filter`), as plain text |
-| POST | `/{db}/{set}` | create a record; 201, the record, and `Location` |
+| POST | `/{db}/{set}` | create a record; 201 and the record, or 204 with `Prefer: return=minimal`; `Location` |
 | GET | `/{db}/{set}({key})` | one record, with its `ETag`; 304 when `If-None-Match` names it (§11) |
-| PATCH | `/{db}/{set}({key})` | edit a record; 204, or 200 and the record with `Prefer: return=representation`; 412 when `If-Match` does not name it (§11) |
+| PATCH | `/{db}/{set}({key})` | edit a record; 200 and the record, or 204 with `Prefer: return=minimal`; 412 when `If-Match` does not name it (§11) |
 | DELETE | `/{db}/{set}({key})` | delete a record; 204; 412 when `If-Match` does not name it (§11) |
-| GET | `/{db}/{set}({key})/{field}` | one value, as `{"value": …}` |
+| GET | `/{db}/{set}({key})/{field}` | one value, as `{"value": …}`; for a repeating field an array of every repetition (its JSON form (to verify)), for a container the first one |
+| GET | `…/{field}[2]`, `…/{field}/2` | one repetition; `/$value` may follow |
+| GET | `…/{field}/Edm.String` | the value cast to a type (§5.2) |
 | GET | `/{db}/{set}({key})/{field}/$value` | the raw value: text, or a container's file |
 | PATCH | `/{db}/{set}({key})/{field}` | a container's file as the body (§3.2); 204. `PUT` and `…/$value` are taken too |
-| GET | `/{db}/{set}({key})/{nav}` | the related records of a navigation property |
+| GET | `/{db}/{set}({key})/{nav}` | the related records of a navigation property; `/$count` for their number |
+| GET, PATCH, DELETE | `/{db}/{set}({key})/{nav}({key})…` | one related record, as if addressed by its own entity set; 404 when it is not related |
+| POST, PATCH, PUT | `/{db}/{set}({key})/{nav}/$ref` | relate a record (§2.2); 204 |
+| DELETE | `/{db}/{set}({key})/{nav}({key})/$ref` | undo it (§2.2); 204 |
 | POST | `/{db}/Script.{name}` | run a script (§6) |
 | POST | `/{db}/$batch` | several requests in one (§7) |
 | POST | `/{db}/FileMaker_Tables` | create a table (§10) |
@@ -42,6 +58,19 @@ Sources: the public Claris documentation (Claris FileMaker OData API Guide) and 
 | DELETE | `/{db}/FileMaker_Tables/{table}/{field}` | delete a field (§10) |
 | POST | `/{db}/FileMaker_Indexes/{table}` | index a field (§10) |
 | DELETE | `/{db}/FileMaker_Indexes/{table}/{field}` | remove a field's index (§10) |
+
+### 2.1 Preferences
+
+`Prefer` (public Claris documentation, "OData API components"), the `odata.` prefix optional; the ones used are named in `Preference-Applied`:
+
+- `return=representation`, `return=minimal`: the answer to a creation or an edit of one record. With `minimal`, a creation answers 204 with `Location` and `OData-EntityId`.
+- `odata.maxpagesize=n`: records per page (§4.2).
+- `odata.continue-on-error`: §7.
+- `fmodata.include-specialcolumns`: `ROWID` and `ROWMODID` returned without `$select`.
+
+### 2.2 References
+
+`{"@odata.id": "/fmi/odata/v4/{db}/Orders('A1')"}` (a full URL, a path or `Orders('A1')`) as the body of `POST`, `PATCH` or `PUT …/{nav}/$ref` relates that record to the one in the URL; `DELETE …/{nav}({key})/$ref` undoes it (public Claris documentation, "Update record references"). The match fields of the related record take the values of this record's, or are emptied. When the related record's match fields identify it (a unique field, a serial number) or cannot be written, this record's own are written instead. Only relationships whose every criterion is `=`: 400, error 960 for the others. (Which side FileMaker Server writes is to verify.)
 
 ## 3. The model
 
@@ -52,15 +81,21 @@ Sources: the public Claris documentation (Claris FileMaker OData API Guide) and 
 | FileMaker | OData | JSON form |
 |---|---|---|
 | Text | `Edm.String` | string |
-| Number | `Edm.Decimal` | number |
+| Number | `Edm.Decimal` | number (`0.5`) |
 | Date | `Edm.Date` | `"2026-03-04"` |
 | Time | `Edm.TimeOfDay` | `"13:05:09"` |
-| Timestamp | `Edm.DateTimeOffset` | `"2026-03-04T13:05:09Z"` (the stored time, marked UTC (to verify)) |
+| Timestamp | `Edm.DateTimeOffset` | `"2026-03-04T13:05:09Z"` (the stored time, marked UTC (to verify)); thousandths of a second when there are any |
 | Container | `Edm.Stream` | `{field}@odata.mediaReadLink` pointing at `…/{field}/$value` |
 
 Calculation and summary fields have the type of their result. An empty value is `null` (to verify against FileMaker Server, which may give `""` for text).
 
-**Keys.** The key is the first field validated both "unique" and "not empty"; without one, the record id `ROWID`. Text keys are quoted: `Orders('A1')`; numbers are not: `Contacts(2)`. `{set}(Field=value)` looks a record up by any field.
+A timestamp written with an offset is stored in UTC, `2026-03-04T10:20:30+02:00` as 08:20:30, so that it reads back as the same instant. (The public Claris documentation calls offsets "relative to the time zone of the server"; what FileMaker Server stores is to verify.)
+
+**Default properties.** Without `$select`, every field but containers and summaries (public Claris documentation, "Query option $select"); `$select=*` returns them all (to verify).
+
+**Values refused.** A global field (read-only with OData, public Claris documentation), a calculation or a summary in a request body: 403, error 201. A value that is not of the field's type: 400, error 502 for a number (public Claris documentation), 500 for a date or a timestamp, 501 for a time (both to verify).
+
+**Keys.** The key is the first field validated both "unique" and "not empty"; without one, the record id `ROWID`. Text keys are quoted: `Orders('A1')`; numbers are not: `Contacts(2)`. Long numbers compare digit by digit, not as floating-point numbers. `{set}(Field=value)` looks a record up by any field.
 
 **System properties.** `ROWID` (record id) and `ROWMODID` (modification count) are declared in `$metadata`, may be used in `$select`, `$filter` and `$orderby`, and are returned only when selected.
 
@@ -104,17 +139,41 @@ Public Claris documentation:
 |---|---|---|
 | `$filter` | an expression (§5) | records for which it is true |
 | `$search` | `ada OR "New York"` | records matching the search (§5.1) |
-| `$select` | `Name,City` | properties returned; `*` all |
+| `$select` | `Name,City` | properties returned; `*` all; `Orders/Item` selects in the records of `$expand=Orders` |
 | `$orderby` | `Age desc,Name` | FileMaker's sort order for fields; `ROWID`/`ROWMODID` only as the single key |
 | `$top`, `$skip` | numbers | applied after the filter and the sort |
-| `$count` | `true` | adds `@odata.count`, the count before `$top` and `$skip` |
-| `$expand` | `Orders($select=Item;$filter=…;$top=2)` | embeds related records; the options in parentheses, separated by `;`, apply to them, `$expand` included |
+| `$count` | `true` | adds `@odata.count`, the count before `$top` and `$skip`; in `$expand`, `{nav}@odata.count` |
+| `$expand` | `Orders($select=Item;$filter=…;$top=2)` | embeds related records; the options in parentheses, separated by `;`, apply to them, `$expand` included. The name may be in double quotes |
+| `$apply` | `groupby((City),aggregate(Age with average as Mean))` | aggregated records (§4.3) |
+| `$compute` | `cast("Unit Cost",Edm.String) as Text` | properties computed for each record (§4.4) |
 
-Unknown options are ignored; `$format` only chooses between XML and JSON for `$metadata` (§3.1). JSON is returned otherwise.
+An option starting with `$` that is unknown, misspelled, given twice or not decodable (bad percent-encoding or UTF-8) gets 400, error 960, rather than an answer to another question; so do `$filter`, `$search`, `$orderby`, `$top`, `$skip`, `$count` and `$apply` on a single record. Options without `$` are the client's own and are ignored (OData v4). `$format` only chooses between XML and JSON for `$metadata` (§3.1). JSON is returned otherwise.
 
 ### 4.1 Updates and deletions by filter
 
-`PATCH /{db}/{set}?$filter=…` writes the request body into every record the filter keeps, one after the other, each validated as a single update is; `DELETE /{db}/{set}?$filter=…` deletes them (public Claris documentation: "by specifying `$filter` criteria"). Both answer 204 without a body. Without `$filter` the request gets 400, error 960, so that a mistake never changes a whole table. A refused record (privileges, validation, a record a FileMaker Pro client is editing) stops the request and nothing it changed is saved. The status and body FileMaker Server gives are to verify.
+`PATCH /{db}/{set}?$filter=…` writes the request body into every record the filter keeps, one after the other, each validated as a single update is; `DELETE /{db}/{set}?$filter=…` deletes them (public Claris documentation: "by specifying `$filter` criteria"). Both answer 204 without a body. Without `$filter`, or with an option that would not be obeyed (`$top`, `$skip`, `$search`, `$orderby`, `$count`, `$expand`), the request gets 400, error 960, so that a mistake never changes more records than meant. A refused record (privileges, validation, a record a FileMaker Pro client is editing) stops the request and nothing it changed is saved. The status and body FileMaker Server gives are to verify.
+
+### 4.2 Pages
+
+At most 10,000 records are returned at a time (public Claris documentation, "Request records from a table"), fewer with `Prefer: odata.maxpagesize`. When `$top` allows more, `@odata.nextLink` is the URL of the next page: the same options with `$skip` moved on. Pages are read separately: records created or deleted between two requests shift them. Each `$expand` list is cut at 10,000 too, with `{nav}@odata.nextLink`. A reply holds at most 250,000 records, expanded ones included; beyond that, 400, error 960 (a limit of basecraft-server).
+
+### 4.3 `$apply`
+
+Public Claris documentation ("Query option $apply"): one to three transformations separated by `/`, each applied to the result of the one before.
+
+| Transformation | Form |
+|---|---|
+| `filter` | an expression (§5) |
+| `orderby` | as `$orderby` |
+| `top` | a number |
+| `aggregate` | `expression with method as Alias`, or `$count as Alias`, separated by commas; methods `sum`, `min`, `max`, `average`, `countdistinct` |
+| `groupby` | `(Field,…)`, alone or followed by `,aggregate(…)` |
+
+`null` values are left out of the methods; a sum, average, minimum or maximum of no value is `null`. Groups come in the order they first appear, text compared exactly (to verify). After an aggregation the properties are the grouping fields and the aliases: later transformations, `$filter`, `$orderby`, `$select`, `$count`, `$top` and `$skip` work on them, and `$search`, `$expand` and `$compute` get 400. `$apply` also works in `$expand`.
+
+### 4.4 `$compute`
+
+`expression as Alias`, separated by commas (public Claris documentation, "Query option $compute"). The aliases are returned with the default properties, or when `$select` names them. An alias may be in double quotes and may not be a field's name (400). Aliases cannot be used in `$filter` (public Claris documentation) nor, here, in `$orderby`.
 
 ## 5. `$filter`
 
@@ -126,9 +185,10 @@ Unknown options are ignored; `$format` only chooses between XML and JSON for `$m
   - numbers: `round` (half away from zero), `floor`, `ceiling`;
   - dates and times: `year`, `month`, `day` (of a date or timestamp), `hour`, `minute`, `second` (of a time or timestamp, whole seconds), `date`, `time` (the date or time of a timestamp), `now()` (the server's current timestamp, written like stored timestamps: local time marked `Z` (to verify)).
   
-  Function names are case-insensitive. A function whose argument is `null` or of the wrong kind gives `null` (`false` for `contains`, `startswith`, `endswith`). Not supported: `fractionalseconds`, `totaloffsetminutes`, `totalseconds`, `maxdatetime`, `mindatetime`, `cast`, `isof`, `matchesPattern`, the geo functions (400, error 960); the public Claris documentation lists `fractionalseconds`, `isof` and the geo functions as unsupported by FileMaker Server too.
-- Literals: `'text'` (a quote doubled inside), numbers, `true`, `false`, `null`, and unquoted dates `2026-03-04`, times `13:05:09` and timestamps `2026-03-04T13:05:09Z`.
-- Field names are bare words, or in double quotes when they hold spaces.
+  Function names are case-insensitive. A function whose argument is `null` or of the wrong kind gives `null` (`false` for `contains`, `startswith`, `endswith`). Also `totalseconds` (of a duration), `mindatetime()`, `maxdatetime()` and `totaloffsetminutes` (always 0: timestamps are in UTC here, literals' offsets applied). Not supported: `fractionalseconds`, `isof`, `matchesPattern`, the geo functions (400, error 960); the public Claris documentation lists `fractionalseconds`, `isof` and the geo functions as unsupported by FileMaker Server too.
+- Literals: `'text'` (a quote doubled inside), numbers, `true`, `false`, `null`, and unquoted dates `2026-03-04`, times `13:05:09` and timestamps `2026-03-04T13:05:09Z`, with an offset or a fraction of a second too: they compare as instants, to the thousandth.
+- Field names are bare words, or in double quotes when they hold spaces. They may follow their own table's name, `Purchase/ID` (public Claris documentation); each part may be in quotes: `"Order Lines"/"Unit Cost"`.
+- An expression holds at most 2,000 words, operators, parentheses and commas, nested 100 deep; beyond that, 400 (limits of basecraft-server). `$search` too.
 - Numbers compare as numbers; text compares character by character and is case-sensitive, as in the OData standard (to verify: FileMaker Server's own comparisons may ignore case). Dates, times and timestamps compare through their ISO text.
 - `x eq null` is true for an empty value; any other comparison with `null` is false.
 - Lambda operators over a navigation property (OData v4): `Orders/any(o: o/Item eq 'Pen')` is true when a related record satisfies the condition, `Orders/all(o: startswith(o/Code,'A'))` when every one does (true when there is none); `Orders/any()` when there is at least one related record. Inside the condition, fields are written `variable/Field`, and `$it/Field` names a field of the entity; bare names are refused there (400, error 960). Lambdas nest: `Orders/any(o: o/Lines/any(l: l/Qty gt o/Min))`, the inner condition seeing the variables of the lambdas around it; a variable may not reuse an outer one's name (400, error 960). The public Claris documentation lists `any` and `all` as unsupported by FileMaker Server: what FileMaker Server 26 answers to them is to verify.
@@ -138,6 +198,10 @@ Unknown options are ignored; `$format` only chooses between XML and JSON for `$m
 
 OData v4 free-text search; the standard leaves the matching to the service. basecraft-server: a term matches a record when one of its fields (every field of the table, numbers, dates and container file names as their text) contains it, case ignored. Terms are words or `"phrases"` in double quotes; `NOT` binds most, then `AND` (or a plain space), then `OR`; parentheses group. `$search` combines with `$filter` (both must hold), `$count`, `$orderby`, `$top`, `$skip` and works inside `$expand`. A malformed search gets 400, error 960. The public Claris documentation lists `$search` as not supported by FileMaker Server: FileMaker Server may refuse it (to verify).
 
+### 5.2 Casts
+
+`cast(expression, Edm.Type)` in `$filter`, `$compute` and `$apply`, and `…/{set}({key})/{field}/Edm.Type` for one value (public Claris documentation, "Cast a field value"). Types: `Edm.String`, `Decimal`, `Double`, `Single`, `Byte`, `SByte`, `Int16`, `Int32`, `Int64` (fractions cut (to verify)), `Boolean`, `Date`, `TimeOfDay`, `DateTimeOffset`, `Duration`; others get 400. A number cast to `Boolean` or `DateTimeOffset` stays the number, as the public Claris documentation says. A value that cannot be cast gives `null` in an expression (to verify), and 400, error 502, in a path.
+
 ## 6. Scripts
 
 `POST /{db}/Script.{name}` with an optional body `{"scriptParameterValue": …}` runs the script on the file's first layout, with every record of its table found, and answers:
@@ -146,13 +210,14 @@ OData v4 free-text search; the standard leaves the matching to the service. base
 {"scriptResult": {"code": 0, "resultParameter": "…"}}
 ```
 
-`code` is the script's last error; `resultParameter` is the Exit Script result, left out when empty. An unknown script gives 404, error 104. Steps not supported on FileMaker Server return error 3, as with Perform Script on Server ([scripts.md](scripts.md)).
+`code` is the script's last error; `resultParameter` is the Exit Script result, left out when empty. The script may be given by its id, `Script.FMSID:7`. An unknown script gives 404, error 104; one the account has no access to 403, error 9. Steps not supported on FileMaker Server return error 3, as with Perform Script on Server ([scripts.md](scripts.md)).
 
 ## 7. `$batch`
 
 The request is `multipart/mixed`. Each part is `application/http` holding one request: a request line whose URL is relative to the service root (`Contacts(1)`), an absolute path or a full URL, its headers, a blank line and its body. A part may itself be a `multipart/mixed` change set.
 
 - Each request outside a change set is answered in turn with the batch's credentials, as if sent alone; a `$batch` inside a batch is refused.
+- The first request or change set that fails ends the batch: its error is the last answer and what follows is not run (OData v4). `Prefer: odata.continue-on-error` on the batch runs the rest. The other preferences of the batch apply to requests that have no `Prefer` of their own.
 - The reply is `multipart/mixed`; each part holds `HTTP/1.1 {status}`, the headers and the body of one answer, with the request's `Content-ID` echoed.
 - **Change sets are atomic** (OData v4, all or nothing; the public Claris documentation calls them "atomic operations"). Their requests must change entities of one file (`POST`, `PATCH`, `PUT`, `DELETE` on an entity set or an entity; not scripts nor schema changes: 400). They run one after the other in a single transaction on the file's shared database, and are saved together at the end. When one of them fails, nothing any of them did is kept, and the batch holds that request's error in place of the change set. When they all succeed, the answers come as a change set (`multipart/mixed` inside the batch). A record that a FileMaker Pro client is editing makes the whole change set fail with 409, error 301.
 - A request in a change set cannot refer to a record created earlier in it with `$<Content-ID>` (public Claris documentation).
@@ -167,19 +232,26 @@ Errors are OData error objects carrying FileMaker's error code and text:
 
 | HTTP | FileMaker codes |
 |---|---|
-| 400 | 102 field missing, 960 bad parameter, 500–509 validation |
+| 400 | 102 field missing, 960 bad parameter, 500–511 validation and values of the wrong type |
 | 401 | 212 credentials |
-| 403 | 9 no `fmodata`, 200 record access denied, 201 field cannot be modified |
+| 403 | 9 no `fmodata` or no access to the script, 200 record access denied, 201 no access to the field, or it cannot be modified |
 | 404 | 3 unknown path, 101 record, 104 script, 106 table occurrence, 802 file |
 | 409 | 301 record in use |
 | 412 | 306 the record changed since its ETag (§11) |
 | 500 | anything else |
 
-The codes are FileMaker's; the HTTP statuses are chosen here (to verify).
+The codes are FileMaker's; the HTTP statuses follow the public Claris documentation ("Error messages and troubleshooting") where it gives them, and are chosen here otherwise (to verify). That page also lists codes of FileMaker Server's own query processor (8309, 8310, -1002, -1019, and 501 for an unsupported option or function): basecraft-server answers 960 or 102 in their place.
 
 ## 9. Not yet
 
 - The canonical functions listed as not supported in §5.
+- `$crossjoin` (public Claris documentation, "Request a cross join of unrelated tables").
+- Webhooks: `Webhook.Add`, `Delete`, `Get`, `GetAll`, `Invoke`, `DeleteAll`.
+- Reading the system tables (`GET /{db}/FileMaker_Tables` and the others of the FileMaker SQL Reference).
+- Atom, XML and HTML bodies: only JSON is read and written, whatever `Accept` and `Content-Type` say.
+- `Accept: application/json;IEEE754Compatible=true` (numbers as strings).
+- `Prefer: fmodata.basic-timestamp`, `fmodata.gmtoffset`, `fmodata.entity-ids`.
+- Creating a table or adding fields with `PUT`; 405 for a method a resource does not take (404 here).
 - The annotations of §3 not written (`ExternalSecurePath`, `AIAnnotation`, table comments).
 - External secure storage for a new container field (`externalSecurePath` is ignored: the field stores its files in the database).
 - Turning OData on and off through the Admin API (`/fmodata/config`).

@@ -11,6 +11,7 @@ use std::collections::HashSet;
 use std::time::Instant;
 
 use calc::Value;
+use calc::num::Num;
 use engine::Database;
 use fmp12::schema::DataType;
 use fmp12::schema_edit::{Editor, FieldSpec};
@@ -30,6 +31,8 @@ const FIELD_MISSING: u32 = 102;
 const SCRIPT_MISSING: u32 = 104;
 const TABLE_MISSING: u32 = 106;
 const RECORD_DENIED: u32 = 200;
+/// The account has no access to a field, or the field is not written.
+const FIELD_DENIED: u32 = 201;
 const RECORD_IN_USE: u32 = 301;
 /// The record changed since the client read it (`If-Match`).
 const MOD_ID: u32 = 306;
@@ -39,6 +42,17 @@ const BAD_PARAMETER: u32 = 960;
 /// Deepest nesting taken in `$filter` and `$expand`: deeper is refused
 /// rather than run out of stack.
 const MAX_DEPTH: usize = 100;
+
+/// Longest `$filter` or `$search`, in tokens. A chain of operators is as
+/// deep as it is long once parsed, and is evaluated on the request
+/// thread's stack.
+const MAX_TOKENS: usize = 2_000;
+/// Most records in one page (public Claris documentation); the rest
+/// through `@odata.nextLink`.
+const PAGE: usize = 10_000;
+/// Most entities in one reply, `$expand` included: nested expansions
+/// multiply.
+const MAX_ENTITIES: usize = 250_000;
 
 /// Pseudo field ids of the record id and its modification count.
 const ROWID: u32 = u32::MAX;
@@ -68,7 +82,7 @@ fn ok_json(status: u16, j: Json) -> Reply {
 fn error(code: u32) -> Reply {
     let status = match code {
         BAD_LOGIN => 401,
-        NO_PRIVILEGE | RECORD_DENIED | 201 => 403,
+        NO_PRIVILEGE | RECORD_DENIED | FIELD_DENIED => 403,
         UNSUPPORTED | RECORD_MISSING | SCRIPT_MISSING | TABLE_MISSING | NO_FILE => 404,
         FIELD_MISSING | BAD_PARAMETER | 500..=511 => 400,
         301 => 409,
@@ -84,6 +98,31 @@ fn error(code: u32) -> Reply {
             .push(("WWW-Authenticate", "Basic realm=\"FileMaker OData\"".into()));
     }
     r
+}
+
+/// A name or key in a URL the server writes: all but the unreserved
+/// characters percent-encoded.
+fn url_enc(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                (b as char).to_string()
+            }
+            b => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// The value of preference `name` in the request's `Prefer` header (empty
+/// for one without a value); the `odata.` prefix is optional, as in OData
+/// 4.01.
+fn preference(req: &Req, name: &str) -> Option<String> {
+    req.header("Prefer")?.split([',', ';']).find_map(|p| {
+        let (k, v) = p.split_once('=').unwrap_or((p, ""));
+        let k = k.trim().to_ascii_lowercase();
+        (k.strip_prefix("odata.").unwrap_or(&k) == name)
+            .then(|| v.trim().trim_matches('"').to_ascii_lowercase())
+    })
 }
 
 /// Answers a request under `/fmi/odata/`.
@@ -109,8 +148,11 @@ pub fn handle(cfg: &Config, req: &Req) -> Reply {
         Ok(s) => s,
         Err(c) => return error(c),
     };
-    let root = format!("{base}/{}", db.replace(' ', "%20"));
-    let pairs = query_pairs(query);
+    let root = format!("{base}/{}", url_enc(db));
+    let pairs = match query_pairs(query) {
+        Ok(p) => p,
+        Err(c) => return error(c),
+    };
     // `$format=json`, or a client that accepts JSON and not XML.
     let json_wanted = pairs
         .iter()
@@ -130,9 +172,9 @@ pub fn handle(cfg: &Config, req: &Req) -> Reply {
             let ns = dataapi::stem(db).to_string();
             match json_wanted {
                 true => dataapi::run(cfg, &s, |d, f| {
-                    Ok(ok_json(200, metadata_json(d, &script_ids(f), &ns)))
+                    Ok(ok_json(200, metadata_json(d, &script_ids(d, f), &ns)))
                 }),
-                false => dataapi::run(cfg, &s, |d, f| Ok(metadata(d, &script_ids(f), &ns))),
+                false => dataapi::run(cfg, &s, |d, f| Ok(metadata(d, &script_ids(d, f), &ns))),
             }
         }
         ("POST", ["$batch"]) => Ok(batch(cfg, req, path)),
@@ -148,12 +190,7 @@ pub fn handle(cfg: &Config, req: &Req) -> Reply {
                     .ok()
                     .map(|st| crate::containers::hosting_dir(&st.path))
             });
-            let x = Call {
-                root: &root,
-                req,
-                opts: &opts,
-                dir,
-            };
+            let x = Call::new(&root, req, &opts, dir);
             dataapi::run(cfg, &s, |db, _| x.entity_path(db, set, more))
         }
         _ => Err(UNSUPPORTED),
@@ -161,17 +198,16 @@ pub fn handle(cfg: &Config, req: &Req) -> Reply {
     r.unwrap_or_else(error)
 }
 
-/// A query string's options, decoded.
-fn query_pairs(query: &str) -> Vec<(String, String)> {
+/// A query string's options, decoded; an option that cannot be is an
+/// error, not left out.
+fn query_pairs(query: &str) -> R<Vec<(String, String)>> {
     query
         .split('&')
         .filter(|p| !p.is_empty())
-        .filter_map(|p| {
+        .map(|p| {
             let (k, v) = p.split_once('=').unwrap_or((p, ""));
-            Some((
-                dataapi::percent_decode(k, false)?,
-                dataapi::percent_decode(v, false)?,
-            ))
+            let text = |s| dataapi::percent_decode(s, false).ok_or(BAD_PARAMETER);
+            Ok((text(k)?, text(v)?))
         })
         .collect()
 }
@@ -211,7 +247,7 @@ fn databases(cfg: &Config, req: &Req, base: &str) -> Reply {
         })
         .map(|f| {
             let n = dataapi::stem(&f.name);
-            json!({"name": n, "kind": "EntityContainer", "url": n})
+            json!({"name": n, "kind": "EntityContainer", "url": url_enc(n)})
         })
         .collect();
     ok_json(
@@ -240,11 +276,55 @@ fn sets(db: &Database) -> Vec<Set> {
         .collect()
 }
 
+/// The entity sets the account may view records of: those listed.
+fn listed(db: &Database) -> Vec<Set> {
+    let mut s = sets(db);
+    s.retain(|s| viewable(db, s.table));
+    s
+}
+
+/// Whether the account may view records of `table` at all.
+fn viewable(db: &Database, table: u32) -> bool {
+    db.session()
+        .is_none_or(|s| s.privileges().table(table).view != fmp12::security::Level::No)
+}
+
+/// Whether the account may view record `r`.
+fn seen(db: &Database, table: u32, r: usize) -> bool {
+    db.can(engine::Action::View, table, Some(r))
+}
+
+/// The records of `to` related to record `r` of `from` that the account
+/// may view.
+fn related(db: &Database, from: u32, r: usize, to: &Set) -> Vec<usize> {
+    let mut rows = db.related(from, r, to.to);
+    rows.retain(|&x| seen(db, to.table, x));
+    rows
+}
+
+/// A name without its double quotes, if it has them.
+fn unquote(name: &str) -> &str {
+    let name = name.trim();
+    name.strip_prefix('"')
+        .and_then(|n| n.strip_suffix('"'))
+        .unwrap_or(name)
+}
+
+/// The set of `list` a request names: its name, in double quotes or not,
+/// or its table's id as `$metadata` gives it (`FMTID:130`, the first
+/// occurrence of the table).
+fn pick(list: Vec<Set>, name: &str) -> Option<Set> {
+    let name = unquote(name);
+    let id = name.strip_prefix("FMTID:").and_then(|n| n.parse().ok());
+    let i = list
+        .iter()
+        .position(|s| s.name.eq_ignore_ascii_case(name))
+        .or_else(|| list.iter().position(|s| Some(s.table) == id))?;
+    list.into_iter().nth(i)
+}
+
 fn set_named(db: &Database, name: &str) -> R<Set> {
-    sets(db)
-        .into_iter()
-        .find(|s| s.name.eq_ignore_ascii_case(name))
-        .ok_or(TABLE_MISSING)
+    pick(sets(db), name).ok_or(TABLE_MISSING)
 }
 
 /// The occurrences one relationship away from `to`: its navigation
@@ -268,7 +348,7 @@ fn navigation(db: &Database, to: u32) -> Vec<Set> {
 }
 
 /// The entity key: the first field validated "unique" and "not empty",
-/// else the record id (`ROWID`).
+/// else, or without access to that field, the record id (`ROWID`).
 fn key_field(db: &Database, table: u32) -> u32 {
     db.table(table)
         .and_then(|t| {
@@ -277,26 +357,40 @@ fn key_field(db: &Database, table: u32) -> u32 {
                 v.unique && v.not_empty && !f.def.global()
             })
         })
-        .map_or(ROWID, |f| f.id)
+        .map(|f| f.id)
+        .filter(|&f| db.field_access(table, f) != fmp12::security::NO_ACCESS)
+        .unwrap_or(ROWID)
 }
 
-/// A field of `table` by name (`ROWID`, `ROWMODID` included); a name may
-/// be in double quotes.
+/// A field of `table` by name (`ROWID`, `ROWMODID` included), which may be
+/// in double quotes, or by id (`FMFID:3`). One the account has no access
+/// to is refused.
 fn field_id(db: &Database, table: u32, name: &str) -> R<u32> {
-    let name = name
-        .strip_prefix('"')
-        .and_then(|n| n.strip_suffix('"'))
-        .unwrap_or(name);
+    let name = unquote(name);
     if name.eq_ignore_ascii_case("ROWID") {
         return Ok(ROWID);
     }
     if name.eq_ignore_ascii_case("ROWMODID") {
         return Ok(ROWMODID);
     }
+    let by_id = || name.strip_prefix("FMFID:")?.parse::<u32>().ok();
+    let f = db
+        .table(table)
+        .and_then(|t| t.field_by_name(name).or_else(|| t.field(by_id()?)))
+        .ok_or(FIELD_MISSING)?
+        .id;
+    if db.field_access(table, f) == fmp12::security::NO_ACCESS {
+        return Err(FIELD_DENIED);
+    }
+    Ok(f)
+}
+
+/// The fields of `table` the account has access to.
+fn open_fields(db: &Database, table: u32) -> impl Iterator<Item = &engine::Field> {
     db.table(table)
-        .and_then(|t| t.field_by_name(name))
-        .map(|f| f.id)
-        .ok_or(FIELD_MISSING)
+        .into_iter()
+        .flat_map(|t| &t.fields)
+        .filter(move |f| db.field_access(table, f.id) != fmp12::security::NO_ACCESS)
 }
 
 fn data_type(db: &Database, table: u32, f: u32) -> DataType {
@@ -325,9 +419,9 @@ fn xml(s: &str) -> String {
 
 /// `GET /{db}`: the service document.
 fn service(db: &Database, root: &str) -> Reply {
-    let value: Vec<Json> = sets(db)
+    let value: Vec<Json> = listed(db)
         .iter()
-        .map(|s| json!({"name": s.name, "kind": "EntitySet", "url": s.name}))
+        .map(|s| json!({"name": s.name, "kind": "EntitySet", "url": url_enc(&s.name)}))
         .collect();
     ok_json(
         200,
@@ -397,12 +491,14 @@ fn field_annotations(db: &Database, ns: &str, f: &engine::Field) -> Vec<(&'stati
     out
 }
 
-/// The file's scripts as `(id, name)`, folders and separators left out.
-fn script_ids(file: &fmp12::File) -> Vec<(u32, String)> {
+/// The file's scripts as `(id, name)`; folders, separators and those the
+/// account may not run left out.
+fn script_ids(db: &Database, file: &fmp12::File) -> Vec<(u32, String)> {
     fmp12::scripts::scripts(file)
         .unwrap_or_default()
         .into_iter()
         .filter(|s| !s.is_folder() && !s.is_separator())
+        .filter(|s| db.script_access(s.id) != fmp12::security::NO_ACCESS)
         .map(|s| (s.id, s.name))
         .collect()
 }
@@ -466,9 +562,14 @@ type Declared<'a> = (Vec<(&'a str, Vec<&'a str>)>, Vec<(u32, &'a str)>);
 fn declared<'a>(db: &'a Database, scripts: &'a [(u32, String)], ns: &str) -> Declared<'a> {
     let mut taken: HashSet<String> = sets(db).into_iter().map(|s| s.name).collect();
     taken.insert(container_name(db, ns));
+    let open = |id: u32| {
+        db.session()
+            .is_none_or(|s| s.privileges().value_list(id) != fmp12::security::NO_ACCESS)
+    };
     let lists = db
         .value_lists
         .iter()
+        .filter(|vl| open(vl.id))
         .map(|vl| (vl.name.as_str(), enum_members(vl)))
         .collect();
     declarations(taken, lists, scripts)
@@ -505,7 +606,7 @@ fn metadata(db: &Database, scripts: &[(u32, String)], ns_raw: &str) -> Reply {
     let ns = xml(ns_raw);
     let mut types = String::new();
     let mut container = String::new();
-    for s in sets(db) {
+    for s in listed(db) {
         let Some(t) = db.table(s.table) else { continue };
         let name = xml(&s.name);
         let key = key_field(db, s.table);
@@ -513,7 +614,7 @@ fn metadata(db: &Database, scripts: &[(u32, String)], ns_raw: &str) -> Reply {
         types.push_str(&format!(
             "<EntityType Name=\"{name}\"><Key><PropertyRef Name=\"{key_name}\"/></Key>"
         ));
-        for f in &t.fields {
+        for f in open_fields(db, s.table) {
             let null = if f.id == key {
                 " Nullable=\"false\""
             } else {
@@ -534,7 +635,8 @@ fn metadata(db: &Database, scripts: &[(u32, String)], ns_raw: &str) -> Reply {
         types.push_str(&format!(
             "<Property Name=\"ROWID\" Type=\"Edm.Decimal\"{rowid_null}/><Property Name=\"ROWMODID\" Type=\"Edm.Decimal\"/>"
         ));
-        let nav = navigation(db, s.to);
+        let mut nav = navigation(db, s.to);
+        nav.retain(|n| viewable(db, n.table));
         for n in &nav {
             types.push_str(&format!(
                 "<NavigationProperty Name=\"{0}\" Type=\"Collection({ns}.{0})\"/>",
@@ -582,14 +684,14 @@ fn metadata_json(db: &Database, scripts: &[(u32, String)], ns: &str) -> Json {
     let mut container = Map::new();
     container.insert("$Kind".into(), json!("EntityContainer"));
     let q = |n: &str| format!("{ns}.{n}");
-    for s in sets(db) {
+    for s in listed(db) {
         let Some(t) = db.table(s.table) else { continue };
         let key = key_field(db, s.table);
         let key_name = t.field(key).map_or("ROWID".to_string(), |f| f.name.clone());
         let mut ty = Map::new();
         ty.insert("$Kind".into(), json!("EntityType"));
         ty.insert("$Key".into(), json!([key_name]));
-        for f in &t.fields {
+        for f in open_fields(db, s.table) {
             let mut p = json!({"$Type": edm(f.data_type)});
             if f.id == key {
                 p["$Nullable"] = json!(false);
@@ -610,6 +712,9 @@ fn metadata_json(db: &Database, scripts: &[(u32, String)], ns: &str) -> Json {
         }
         let mut bindings = Map::new();
         for n in navigation(db, s.to) {
+            if !viewable(db, n.table) {
+                continue;
+            }
             ty.insert(
                 n.name.clone(),
                 json!({"$Kind": "NavigationProperty", "$Type": q(&n.name), "$Collection": true}),
@@ -652,6 +757,8 @@ enum Lit {
     Null,
     Bool(bool),
     Num(f64),
+    /// A number with more digits than `f64` keeps.
+    Long(Num),
     Str(String),
     /// An `Edm.Duration`, in seconds.
     Dur(f64),
@@ -662,15 +769,44 @@ impl Lit {
         match j {
             Json::Null => Lit::Null,
             Json::Bool(b) => Lit::Bool(*b),
-            Json::Number(n) => n.as_f64().map_or(Lit::Null, Lit::Num),
+            Json::Number(n) => Lit::number(&n.to_string()).unwrap_or(Lit::Null),
             Json::String(s) => Lit::Str(s.clone()),
             j => Lit::Str(j.to_string()),
+        }
+    }
+
+    /// A number as written, exact.
+    fn number(s: &str) -> Option<Lit> {
+        if s.bytes().filter(u8::is_ascii_digit).count() > 15
+            && let Some(n) = calc::num::parse(s)
+        {
+            return Some(Lit::Long(n));
+        }
+        s.parse().ok().map(Lit::Num)
+    }
+
+    fn decimal(&self) -> Option<Num> {
+        match self {
+            Lit::Num(n) => calc::num::from_f64(*n),
+            Lit::Long(n) => Some(n.clone()),
+            Lit::Str(s) => calc::num::parse(s.trim()),
+            _ => None,
+        }
+    }
+
+    /// The value in a reply.
+    fn json(&self) -> Json {
+        match self {
+            Lit::Bool(b) => json!(b),
+            Lit::Num(_) | Lit::Long(_) => self.decimal().map_or(Json::Null, |n| num_json(&n)),
+            l => l.text().map_or(Json::Null, Json::String),
         }
     }
 
     fn text(&self) -> Option<String> {
         match self {
             Lit::Str(s) => Some(s.clone()),
+            Lit::Long(n) => Some(calc::num::plain(&n.visible())),
             Lit::Num(n) => Some(n.to_string()),
             Lit::Bool(b) => Some(b.to_string()),
             Lit::Dur(d) => Some(iso_duration(*d)),
@@ -679,10 +815,24 @@ impl Lit {
     }
 }
 
+/// A number as JSON writes it (`0.5`, no exponent).
+fn num_json(n: &Num) -> Json {
+    serde_json::from_str(&calc::num::plain(&n.visible())).unwrap_or(Json::Null)
+}
+
 fn compare(a: &Lit, b: &Lit) -> Option<Ordering> {
     match (a, b) {
+        (Lit::Long(_), Lit::Num(_) | Lit::Long(_) | Lit::Str(_))
+        | (Lit::Num(_) | Lit::Str(_), Lit::Long(_)) => {
+            Some(calc::num::cmp(&a.decimal()?, &b.decimal()?))
+        }
         (Lit::Num(x), Lit::Num(y)) => x.partial_cmp(y),
-        (Lit::Str(x), Lit::Str(y)) => Some(x.cmp(y)),
+        (Lit::Str(x), Lit::Str(y)) => {
+            // `…09Z` comes before `…09.25Z`, though `.` comes before `Z`.
+            let stamp = |s: &'_ str| s.ends_with('Z') && s.as_bytes().get(10) == Some(&b'T');
+            let n = usize::from(stamp(x) && stamp(y));
+            Some(x[..x.len() - n].cmp(&y[..y.len() - n]))
+        }
         (Lit::Bool(x), Lit::Bool(y)) => Some(x.cmp(y)),
         (Lit::Dur(_), _) | (_, Lit::Dur(_)) => duration(a)?.partial_cmp(&duration(b)?),
         (Lit::Num(x), Lit::Str(y)) => x.partial_cmp(&y.trim().parse().ok()?),
@@ -705,16 +855,36 @@ fn iso_time(secs: i64) -> String {
     format!("{}:{}:{}", two(s / 3600), two(s / 60 % 60), two(s % 60))
 }
 
-/// A timestamp in ISO 8601: the stored time, marked UTC.
-fn iso_stamp(t: &calc::num::Num) -> String {
-    let secs = calc::num::floor_stored(t).unwrap_or(0).rem_euclid(86_400);
-    format!("{}T{}Z", iso_date(calc::value::ts_date(t)), iso_time(secs))
+/// The fraction of a second of a stored time, as ISO writes it: empty,
+/// `.25`; thousandths at most, cut.
+fn stored_frac(t: &Num) -> String {
+    let text = calc::num::plain(&t.visible());
+    let f = text.split_once('.').map_or("", |(_, f)| f);
+    let f = f.get(..3).unwrap_or(f).trim_end_matches('0');
+    if f.is_empty() || text.starts_with('-') {
+        String::new()
+    } else {
+        format!(".{f}")
+    }
 }
 
-/// A field's value as OData writes it: numbers as JSON numbers, dates,
+/// A stored time in ISO 8601.
+fn iso_clock(t: &Num) -> String {
+    let secs = calc::num::floor_stored(t).unwrap_or(0);
+    format!("{}{}", iso_time(secs), stored_frac(t))
+}
+
+/// A timestamp in ISO 8601: the stored time, marked UTC.
+fn iso_stamp(t: &Num) -> String {
+    let secs = calc::num::floor_stored(t).unwrap_or(0).rem_euclid(86_400);
+    let day = iso_date(calc::value::ts_date(t));
+    format!("{day}T{}{}Z", iso_time(secs), stored_frac(t))
+}
+
+/// Repetition `rep` of a field as OData writes it: numbers as JSON numbers, dates,
 /// times and timestamps in ISO 8601, containers as their file name, empty
 /// values as `null`; record id and modification count as numbers.
-fn prop(db: &Database, table: u32, r: usize, f: u32) -> Json {
+fn prop_rep(db: &Database, table: u32, r: usize, f: u32, rep: u32) -> Json {
     if f == ROWID || f == ROWMODID {
         let rec = db.table(table).and_then(|t| t.records.get(r));
         return rec.map_or(Json::Null, |x| {
@@ -722,14 +892,24 @@ fn prop(db: &Database, table: u32, r: usize, f: u32) -> Json {
         });
     }
     let dt = data_type(db, table, f);
-    match db.value_rep(table, r, f, 1) {
+    let v = match db.value_rep(table, r, f, rep) {
+        // In a file whose decimal separator is a comma, the engine gives a
+        // time with a fraction of a second as text: its US form, but for
+        // that comma.
+        Value::Text(t) if matches!(dt, DataType::Time | DataType::Timestamp) => {
+            engine::typed(&t.replace(db.locale.decimal, "."), dt)
+        }
+        v => v,
+    };
+    match v {
         Value::Container(c) if c.name.is_empty() && c.path.is_empty() && c.data.is_empty() => {
             Json::Null
         }
         Value::Container(c) => Json::String(c.name),
         Value::Date(d) => Json::String(iso_date(d)),
-        Value::Time(t) => Json::String(iso_time(calc::num::floor_stored(&t).unwrap_or(0))),
+        Value::Time(t) => Json::String(iso_clock(&t)),
         Value::Timestamp(t) => Json::String(iso_stamp(&t)),
+        Value::Number(n) if dt == DataType::Number => num_json(&n),
         v => {
             let t = v.to_text();
             if t.is_empty() {
@@ -746,6 +926,11 @@ fn prop(db: &Database, table: u32, r: usize, f: u32) -> Json {
     }
 }
 
+/// A field's value: its first repetition.
+fn prop(db: &Database, table: u32, r: usize, f: u32) -> Json {
+    prop_rep(db, table, r, f, 1)
+}
+
 // ---- $filter ----
 
 #[derive(Debug, Clone, PartialEq)]
@@ -758,6 +943,31 @@ enum Tok {
     /// `"Field name"`
     Name(String),
     Word(String),
+}
+
+/// The rest of a word that starts with `w`; a quoted name after a `/`
+/// belongs to it, quotes kept (`o/"Unit Cost"`).
+fn path(mut w: String, it: &mut std::iter::Peekable<std::str::Chars>) -> R<String> {
+    while let Some(&x) = it.peek() {
+        if x == '"' && w.ends_with('/') {
+            it.next();
+            w.push('"');
+            loop {
+                let c = it.next().ok_or(BAD_PARAMETER)?;
+                w.push(c);
+                if c == '"' {
+                    break;
+                }
+            }
+            continue;
+        }
+        if x.is_whitespace() || "(),'\"".contains(x) {
+            break;
+        }
+        w.push(x);
+        it.next();
+    }
+    Ok(w)
 }
 
 fn tokens(s: &str) -> R<Vec<Tok>> {
@@ -791,19 +1001,15 @@ fn tokens(s: &str) -> R<Vec<Tok>> {
                         None => return Err(BAD_PARAMETER),
                     }
                 }
-                out.push(if c == '\'' { Tok::Str(t) } else { Tok::Name(t) });
-            }
-            _ => {
-                let mut w = String::new();
-                while let Some(&x) = it.peek() {
-                    if x.is_whitespace() || "(),'\"".contains(x) {
-                        break;
-                    }
-                    w.push(x);
-                    it.next();
+                if c == '\'' {
+                    out.push(Tok::Str(t));
+                } else if it.peek() == Some(&'/') {
+                    out.push(Tok::Word(path(format!("\"{t}\""), &mut it)?));
+                } else {
+                    out.push(Tok::Name(t));
                 }
-                out.push(Tok::Word(w));
             }
+            _ => out.push(Tok::Word(path(String::new(), &mut it)?)),
         }
     }
     Ok(out)
@@ -835,6 +1041,9 @@ enum Expr {
     Not(Box<Expr>),
     Bin(Op, Box<Expr>, Box<Expr>),
     Call(String, Vec<Expr>),
+    /// A `$search` term, in lower case: one of the entity's fields
+    /// contains it.
+    Search(Vec<u32>, String),
     /// `nav/any(x: …)` (`all` false) or `nav/all(x: …)` over the related
     /// records of navigation property `to` of the scope's row `from`; the
     /// body sees them as the next scope. `nav/any()` without a body: any
@@ -880,8 +1089,12 @@ impl Row for Rec<'_> {
         let Some(t) = self.db.table_of(to).map(|t| t.id) else {
             return Vec::new();
         };
-        self.db
-            .related(self.to, self.r, to)
+        let set = Set {
+            to,
+            table: t,
+            name: String::new(),
+        };
+        related(self.db, self.to, self.r, &set)
             .into_iter()
             .map(|r| {
                 Box::new(Rec {
@@ -903,9 +1116,10 @@ type NameFn<'a> = &'a dyn Fn(u32, &str) -> R<u32>;
 /// each takes.
 fn arity(f: &str) -> Option<(usize, usize)> {
     Some(match f {
-        "now" => (0, 0),
+        "now" | "mindatetime" | "maxdatetime" => (0, 0),
         "tolower" | "toupper" | "trim" | "length" | "round" | "floor" | "ceiling" | "year"
-        | "month" | "day" | "hour" | "minute" | "second" | "date" | "time" => (1, 1),
+        | "month" | "day" | "hour" | "minute" | "second" | "date" | "time" | "totalseconds"
+        | "totaloffsetminutes" => (1, 1),
         "contains" | "startswith" | "endswith" | "concat" | "indexof" => (2, 2),
         "substring" => (2, 3),
         _ => return None,
@@ -921,21 +1135,23 @@ fn word_lit(w: &str) -> Option<Lit> {
         "false" => return Some(Lit::Bool(false)),
         _ => {}
     }
-    if let Ok(n) = w.parse::<f64>() {
-        return Some(Lit::Num(n));
-    }
     let first = w.chars().next()?;
+    // Not `inf` nor `nan`, which Rust reads as numbers.
+    if (first.is_ascii_digit() || "+-.".contains(first))
+        && w.contains(|c: char| c.is_ascii_digit())
+        && let Some(n) = Lit::number(w)
+    {
+        return Some(n);
+    }
     if first.is_ascii_digit() && w.contains(['-', ':']) {
-        let mut s = w.to_string();
-        // Timestamps are written in UTC with `Z`; an offset-free one is
-        // taken as written.
-        if s.contains('T')
-            && !s.ends_with('Z')
-            && !s.get(11..).is_some_and(|t| t.contains(['+', '-']))
-        {
-            s.push('Z');
-        }
-        return Some(Lit::Str(s));
+        // Written as fields give theirs, since they compare as text:
+        // timestamps in UTC (one without an offset is taken as written),
+        // no zeros at the end of a fraction.
+        return Some(Lit::Str(match instant(w) {
+            Some((t, true)) => iso_instant(t, true),
+            None if w.contains('.') => w.trim_end_matches('0').trim_end_matches('.').to_string(),
+            _ => w.to_string(),
+        }));
     }
     None
 }
@@ -1056,7 +1272,9 @@ impl Parser<'_> {
         if self.vars.is_empty() {
             return Ok((0, self.root, name));
         }
-        let (v, rest) = name.split_once('/').ok_or(BAD_PARAMETER)?;
+        let (v, rest) = find_top(name, '/')
+            .map(|i| (&name[..i], &name[i + 1..]))
+            .ok_or(BAD_PARAMETER)?;
         let i = self
             .vars
             .iter()
@@ -1134,6 +1352,18 @@ impl Parser<'_> {
                     return self.lambda(nav, op == "all");
                 }
                 let f = w.to_ascii_lowercase();
+                // `cast(x, Edm.String)`: a type, not a field.
+                if f == "cast" {
+                    self.at += 1;
+                    let x = self.or()?;
+                    return match (self.next(), self.next(), self.next()) {
+                        (Some(Tok::Comma), Some(Tok::Word(t)), Some(Tok::Close)) => {
+                            let t = Lit::Str(cast_type(&t)?.to_string());
+                            Ok(Expr::Call(f, vec![x, Expr::Lit(t)]))
+                        }
+                        _ => Err(BAD_PARAMETER),
+                    };
+                }
                 let (least, most) = arity(&f).ok_or(BAD_PARAMETER)?;
                 self.at += 1;
                 let mut args = Vec::new();
@@ -1219,16 +1449,7 @@ impl Parser<'_> {
             Tok::Name(phrase) | Tok::Str(phrase) => phrase,
             _ => return Err(BAD_PARAMETER),
         };
-        let term = Expr::Lit(Lit::Str(term.to_lowercase()));
-        let has = |f: u32| {
-            let lower = Expr::Call("tolower".into(), vec![Expr::Prop(0, f)]);
-            Expr::Call("contains".into(), vec![lower, term.clone()])
-        };
-        Ok(fields
-            .iter()
-            .map(|&f| has(f))
-            .reduce(|a, b| Expr::Bin(Op::Or, Box::new(a), Box::new(b)))
-            .unwrap_or(Expr::Lit(Lit::Bool(false))))
+        Ok(Expr::Search(fields.to_vec(), term.to_lowercase()))
     }
 }
 
@@ -1237,8 +1458,12 @@ fn no_name(_: u32, _: &str) -> R<u32> {
 }
 
 fn parser<'a>(s: &str, root: u32, field: NameFn<'a>, nav: NameFn<'a>) -> R<Parser<'a>> {
+    let toks = tokens(s)?;
+    if toks.len() > MAX_TOKENS {
+        return Err(BAD_PARAMETER);
+    }
     Ok(Parser {
-        toks: tokens(s)?,
+        toks,
         at: 0,
         depth: 0,
         field,
@@ -1307,6 +1532,12 @@ fn eval_in(e: &Expr, rows: &[&dyn Row]) -> Lit {
                 related.iter().any(|x| holds(x.as_ref()))
             })
         }
+        Expr::Search(fields, term) => Lit::Bool(rows.first().is_some_and(|row| {
+            fields.iter().any(|&f| {
+                let t = row.get(f).text();
+                t.is_some_and(|t| t.to_lowercase().contains(term))
+            })
+        })),
         Expr::Not(x) => Lit::Bool(!truth(x)),
         Expr::Bin(Op::And, a, b) => Lit::Bool(truth(a) && truth(b)),
         Expr::Bin(Op::Or, a, b) => Lit::Bool(truth(a) || truth(b)),
@@ -1337,6 +1568,7 @@ fn eval_in(e: &Expr, rows: &[&dyn Row]) -> Lit {
 fn num(l: &Lit) -> Option<f64> {
     match l {
         Lit::Num(n) => Some(*n),
+        Lit::Long(n) => Some(n.to_f64()),
         Lit::Str(s) => s.trim().parse().ok(),
         _ => None,
     }
@@ -1378,7 +1610,7 @@ fn temporal(op: Op, a: &Lit, b: &Lit) -> Option<Lit> {
         _ => None,
     };
     let dur = |l: &Lit| match l {
-        Lit::Num(_) => None,
+        Lit::Num(_) | Lit::Long(_) => None,
         l => duration(l),
     };
     Some(match (op, at(a), dur(a), at(b), dur(b)) {
@@ -1479,10 +1711,12 @@ fn instant(s: &str) -> Option<(f64, bool)> {
         return None;
     }
     let (y, m, dd) = ymd(d)?;
-    if !(1..=12).contains(&m) || !(1..=31).contains(&dd) {
+    let day = calc::value::day_number(y, m, dd);
+    // 30 February would be a day of March.
+    if calc::value::civil(day) != (y, m, dd) {
         return None;
     }
-    let day = calc::value::day_number(y, m, dd) as f64 * 86_400.0;
+    let day = day as f64 * 86_400.0;
     let Some(t) = t else {
         return Some((day, false));
     };
@@ -1501,6 +1735,10 @@ fn instant(s: &str) -> Option<(f64, bool)> {
     let h: f64 = p.next()?.parse().ok()?;
     let m: f64 = p.next()?.parse().ok()?;
     let sec: f64 = p.next().unwrap_or("0").parse().ok()?;
+    let within = |x: f64, most: f64| (0.0..most).contains(&x);
+    if !within(h, 24.0) || !within(m, 60.0) || !within(sec, 60.0) {
+        return None;
+    }
     Some((day + h * 3600.0 + m * 60.0 + sec - offset, true))
 }
 
@@ -1577,6 +1815,15 @@ fn call(f: &str, v: &[Lit]) -> Lit {
                     None => rest.collect(),
                 })
             }
+            "cast" => cast(v.first()?, &text(1)?)?,
+            "totalseconds" => Lit::Num(duration(v.first()?)?),
+            // Timestamps are in UTC here, literals' offsets applied.
+            "totaloffsetminutes" => {
+                instant(&text(0)?).filter(|(_, timed)| *timed)?;
+                Lit::Num(0.0)
+            }
+            "mindatetime" => Lit::Str("0001-01-01T00:00:00Z".into()),
+            "maxdatetime" => Lit::Str("9999-12-31T23:59:59.999Z".into()),
             "round" => Lit::Num(n(0)?.round()),
             "floor" => Lit::Num(n(0)?.floor()),
             "ceiling" => Lit::Num(n(0)?.ceil()),
@@ -1628,6 +1875,25 @@ struct Opts {
     skip: usize,
     count: bool,
     expand: Vec<(String, Opts)>,
+    apply: Option<String>,
+    compute: Option<String>,
+    /// The options as given, for `@odata.nextLink`.
+    given: Vec<(String, String)>,
+}
+
+/// Where `c` first is outside quotes.
+fn find_top(s: &str, c: char) -> Option<usize> {
+    let mut quote = None;
+    s.char_indices().find_map(|(i, x)| {
+        match (quote, x) {
+            (Some(q), x) if x == q => quote = None,
+            (Some(_), _) => {}
+            (None, x) if x == c => return Some(i),
+            (None, '\'' | '"') => quote = Some(x),
+            _ => {}
+        }
+        None
+    })
 }
 
 /// Splits on `sep` outside parentheses and quotes.
@@ -1653,6 +1919,21 @@ fn split_top(s: &str, sep: char) -> Vec<&str> {
     out
 }
 
+/// `Field desc,Other` as (field, descending).
+fn order_items(v: &str) -> Vec<(String, bool)> {
+    split_top(v, ',')
+        .into_iter()
+        .map(|item| {
+            let (f, desc) = match item.rsplit_once(' ') {
+                Some((f, d)) if d.eq_ignore_ascii_case("desc") => (f, true),
+                Some((f, d)) if d.eq_ignore_ascii_case("asc") => (f, false),
+                _ => (item, false),
+            };
+            (f.trim().to_string(), desc)
+        })
+        .collect()
+}
+
 impl Opts {
     fn parse(pairs: impl IntoIterator<Item = (String, String)>) -> R<Opts> {
         Opts::parse_at(pairs, 0)
@@ -1665,31 +1946,37 @@ impl Opts {
         let mut o = Opts::default();
         let num = |v: &str| v.trim().parse::<usize>().map_err(|_| BAD_PARAMETER);
         for (k, v) in pairs {
+            if k.starts_with('$') {
+                if o.given.iter().any(|(g, _)| *g == k) {
+                    return Err(BAD_PARAMETER);
+                }
+                o.given.push((k.clone(), v.clone()));
+            }
             match k.as_str() {
                 "$filter" => o.filter = Some(v),
                 "$search" => o.search = Some(v),
                 "$select" => {
                     o.select = Some(split_top(&v, ',').iter().map(|s| s.to_string()).collect())
                 }
-                "$orderby" => {
-                    for item in split_top(&v, ',') {
-                        let (f, dir) = match item.rsplit_once(' ') {
-                            Some((f, d)) if d.eq_ignore_ascii_case("desc") => (f, true),
-                            Some((f, d)) if d.eq_ignore_ascii_case("asc") => (f, false),
-                            _ => (item, false),
-                        };
-                        o.orderby.push((f.trim().to_string(), dir));
-                    }
-                }
+                "$orderby" => o.orderby = order_items(&v),
+                "$apply" => o.apply = Some(v),
+                "$compute" => o.compute = Some(v),
                 "$top" => o.top = Some(num(&v)?),
                 "$skip" => o.skip = num(&v)?,
-                "$count" => o.count = v.trim().eq_ignore_ascii_case("true"),
+                "$count" => {
+                    o.count = match v.trim().to_ascii_lowercase().as_str() {
+                        "true" => true,
+                        "false" => false,
+                        _ => return Err(BAD_PARAMETER),
+                    }
+                }
                 "$expand" => {
                     for item in split_top(&v, ',') {
-                        let (name, inner) = match item.split_once('(') {
-                            Some((n, rest)) => {
-                                (n.trim(), rest.strip_suffix(')').ok_or(BAD_PARAMETER)?)
-                            }
+                        let (name, inner) = match find_top(item, '(') {
+                            Some(i) => (
+                                &item[..i],
+                                item[i + 1..].strip_suffix(')').ok_or(BAD_PARAMETER)?,
+                            ),
                             None => (item, ""),
                         };
                         let sub = split_top(inner, ';')
@@ -1700,14 +1987,440 @@ impl Opts {
                             })
                             .collect::<Vec<_>>();
                         o.expand
-                            .push((name.to_string(), Opts::parse_at(sub, depth + 1)?));
+                            .push((unquote(name).to_string(), Opts::parse_at(sub, depth + 1)?));
                     }
                 }
+                "$format" if depth == 0 => {}
+                // An unknown or misspelled option would silently change
+                // what is returned; options without `$` are the client's
+                // own (OData v4).
+                k if k.starts_with('$') => return Err(BAD_PARAMETER),
                 _ => {}
             }
         }
+        // `$select=Orders/Item` selects in the expanded records.
+        let mut own = o.select.take();
+        for (nav, sub) in &mut o.expand {
+            let Some(own) = &mut own else { break };
+            own.retain(|s| match find_top(s, '/') {
+                Some(i) if unquote(&s[..i]).eq_ignore_ascii_case(nav) => {
+                    let rest = s[i + 1..].to_string();
+                    sub.select.get_or_insert_default().push(rest);
+                    false
+                }
+                _ => true,
+            });
+        }
+        o.select = own;
         Ok(o)
     }
+
+    /// Whether an option that chooses or orders records is given: they
+    /// mean nothing on a single record, and are refused rather than
+    /// ignored there.
+    fn chooses(&self) -> bool {
+        self.filter.is_some() || self.pages()
+    }
+
+    /// [`Opts::chooses`], `$filter` apart.
+    fn pages(&self) -> bool {
+        self.search.is_some()
+            || self.apply.is_some()
+            || self.top.is_some()
+            || self.skip != 0
+            || self.count
+            || !self.orderby.is_empty()
+    }
+
+    /// How many of `count` records `$skip` and `$top` leave.
+    fn wanted(&self, count: usize) -> usize {
+        count
+            .saturating_sub(self.skip)
+            .min(self.top.unwrap_or(usize::MAX))
+    }
+
+    /// The query of the page after `n` records of this one.
+    fn next(&self, n: usize) -> String {
+        let mut q: Vec<String> = self
+            .given
+            .iter()
+            .filter(|(k, _)| k != "$skip" && k != "$top")
+            .map(|(k, v)| format!("{k}={}", url_enc(v)))
+            .collect();
+        if let Some(t) = self.top {
+            q.push(format!("$top={}", t.saturating_sub(n)));
+        }
+        q.push(format!("$skip={}", self.skip + n));
+        q.join("&")
+    }
+}
+
+// ---- $apply, $compute ----
+
+/// Where the word `w` (spaces included) last is outside parentheses and
+/// quotes: `(before, after)`.
+fn split_word<'s>(s: &'s str, w: &str) -> R<(&'s str, &'s str)> {
+    let (mut depth, mut quote, mut at) = (0i32, None, None);
+    for (i, c) in s.char_indices() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '\'' | '"') => quote = Some(c),
+            (None, '(') => depth += 1,
+            (None, ')') => depth -= 1,
+            (None, ' ') if depth == 0 && s[i..].starts_with(w) => at = Some(i),
+            _ => {}
+        }
+    }
+    let i = at.ok_or(BAD_PARAMETER)?;
+    let (a, b) = (s[..i].trim(), s[i + w.len()..].trim());
+    if a.is_empty() || unquote(b).is_empty() {
+        return Err(BAD_PARAMETER);
+    }
+    Ok((a, b))
+}
+
+/// The aggregated records of `$apply`: named columns.
+struct Table {
+    cols: Vec<String>,
+    rows: Vec<Vec<Json>>,
+}
+
+/// A row of a [`Table`]: field n is column n.
+struct Cells<'a>(&'a [Json]);
+
+impl Row for Cells<'_> {
+    fn get(&self, f: u32) -> Lit {
+        self.0.get(f as usize).map_or(Lit::Null, Lit::of)
+    }
+    fn related(&self, _: u32) -> Vec<Box<dyn Row + '_>> {
+        Vec::new()
+    }
+}
+
+impl Table {
+    fn col(&self, name: &str) -> R<usize> {
+        let name = unquote(name);
+        self.cols
+            .iter()
+            .position(|c| c == name)
+            .ok_or(FIELD_MISSING)
+    }
+
+    fn parse(&self, f: &str) -> R<Expr> {
+        let col = |_: u32, n: &str| self.col(n).map(|c| c as u32);
+        parse_filter_nav(f, 0, &col, &no_name)
+    }
+
+    fn filter(&mut self, f: &str) -> R<()> {
+        let e = self.parse(f)?;
+        self.rows.retain(|r| eval(&e, &Cells(r)) == Lit::Bool(true));
+        Ok(())
+    }
+
+    /// Sorts by columns, empty values first.
+    fn sort(&mut self, keys: &[(String, bool)]) -> R<()> {
+        let keys: Vec<(usize, bool)> = keys
+            .iter()
+            .map(|(n, desc)| Ok((self.col(n)?, *desc)))
+            .collect::<R<_>>()?;
+        self.rows.sort_by(|a, b| {
+            keys.iter()
+                .map(|&(c, desc)| {
+                    let o = match (a[c].is_null(), b[c].is_null()) {
+                        (false, false) => {
+                            compare(&Lit::of(&a[c]), &Lit::of(&b[c])).unwrap_or(Ordering::Equal)
+                        }
+                        (x, y) => y.cmp(&x),
+                    };
+                    if desc { o.reverse() } else { o }
+                })
+                .find(|o| o.is_ne())
+                .unwrap_or(Ordering::Equal)
+        });
+        Ok(())
+    }
+
+    /// The rows as entities, with the columns of `$select`.
+    fn entities(self, select: Option<&[String]>) -> R<Vec<Json>> {
+        let cols: Vec<usize> = match select {
+            Some(names) if !names.iter().any(|n| n == "*") => {
+                names.iter().map(|n| self.col(n)).collect::<R<_>>()?
+            }
+            _ => (0..self.cols.len()).collect(),
+        };
+        let entity = |r: &Vec<Json>| {
+            let m = cols.iter().map(|&c| (self.cols[c].clone(), r[c].clone()));
+            Json::Object(m.collect())
+        };
+        Ok(self.rows.iter().map(entity).collect())
+    }
+}
+
+/// What a transformation of `$apply` takes and gives: records, or the
+/// result of an aggregation.
+enum Stage {
+    Records(Vec<usize>),
+    Table(Table),
+}
+
+impl Stage {
+    fn len(&self) -> usize {
+        match self {
+            Stage::Records(r) => r.len(),
+            Stage::Table(t) => t.rows.len(),
+        }
+    }
+
+    /// An expression's value on every row.
+    fn values(&self, db: &Database, set: &Set, e: &str) -> R<Vec<Lit>> {
+        Ok(match self {
+            Stage::Records(rows) => {
+                let e = parse_on(db, set, e)?;
+                rows.iter().map(|&r| eval(&e, &rec(db, set, r))).collect()
+            }
+            Stage::Table(t) => {
+                let e = t.parse(e)?;
+                t.rows.iter().map(|r| eval(&e, &Cells(r))).collect()
+            }
+        })
+    }
+
+    /// The name of a field or column as the reply writes it.
+    fn name(&self, db: &Database, set: &Set, name: &str) -> R<String> {
+        match self {
+            Stage::Records(_) => {
+                let f = field_id(db, set.table, name)?;
+                let field = db.table(set.table).and_then(|t| t.field(f));
+                Ok(field.map_or_else(|| unquote(name).to_string(), |f| f.name.clone()))
+            }
+            Stage::Table(t) => Ok(t.cols[t.col(name)?].clone()),
+        }
+    }
+
+    /// `aggregate` over the rows with the same `keys` (all of them
+    /// without keys): the keys, then the aggregates.
+    fn group(&self, db: &Database, set: &Set, keys: &[&str], aggregates: &str) -> R<Table> {
+        let mut cols = Vec::new();
+        let mut key_values = Vec::new();
+        for k in keys {
+            let name = self.name(db, set, k)?;
+            key_values.push(self.values(db, set, &format!("\"{name}\""))?);
+            cols.push(name);
+        }
+        // Rows of each group, in the order the groups first appear.
+        let mut groups: Vec<(Vec<Json>, Vec<usize>)> = Vec::new();
+        let mut index = std::collections::HashMap::new();
+        for r in 0..self.len() {
+            let key: Vec<Json> = key_values.iter().map(|v| v[r].json()).collect();
+            let i = *index.entry(json!(key).to_string()).or_insert(groups.len());
+            if i == groups.len() {
+                groups.push((key, Vec::new()));
+            }
+            groups[i].1.push(r);
+        }
+        if keys.is_empty() && groups.is_empty() {
+            groups.push(Default::default());
+        }
+        let members: Vec<Vec<usize>> = groups.iter().map(|g| g.1.clone()).collect();
+        let mut rows: Vec<Vec<Json>> = groups.into_iter().map(|g| g.0).collect();
+        for item in split_top(aggregates, ',') {
+            let (what, alias) = split_word(item, " as ")?;
+            let of = match what {
+                "$count" => None,
+                _ => {
+                    let (e, method) = split_word(what, " with ")?;
+                    Some((self.values(db, set, e)?, method))
+                }
+            };
+            for (row, m) in rows.iter_mut().zip(&members) {
+                row.push(match &of {
+                    None => json!(m.len()),
+                    Some((v, method)) => aggregate(method, m.iter().map(|&r| &v[r]))?,
+                });
+            }
+            cols.push(unquote(alias).to_string());
+        }
+        let distinct: HashSet<&String> = cols.iter().collect();
+        if cols.is_empty() || distinct.len() != cols.len() {
+            return Err(BAD_PARAMETER);
+        }
+        Ok(Table { cols, rows })
+    }
+}
+
+/// An aggregation method over the values that are not `null`.
+fn aggregate<'v>(method: &str, values: impl Iterator<Item = &'v Lit>) -> R<Json> {
+    let values = values.filter(|v| **v != Lit::Null);
+    if method == "countdistinct" {
+        return Ok(json!(
+            values.filter_map(Lit::text).collect::<HashSet<_>>().len()
+        ));
+    }
+    let best = |want: Ordering| {
+        move |a: &'v Lit, b: &'v Lit| if compare(b, a) == Some(want) { b } else { a }
+    };
+    let v = match method {
+        "min" => values.reduce(best(Ordering::Less)).cloned(),
+        "max" => values.reduce(best(Ordering::Greater)).cloned(),
+        "sum" | "average" => {
+            let numbers: Vec<Num> = values.filter_map(Lit::decimal).collect();
+            if numbers.is_empty() {
+                None
+            } else {
+                let sum = calc::num::sum(&numbers).ok();
+                let n = calc::num::int(numbers.len() as i64);
+                let whole = method == "sum";
+                sum.and_then(|s| match whole {
+                    true => Some(s),
+                    false => calc::num::div(&s, &n, &Default::default()).ok(),
+                })
+                .map(Lit::Long)
+            }
+        }
+        _ => return Err(BAD_PARAMETER),
+    };
+    Ok(v.map_or(Json::Null, |v| v.json()))
+}
+
+/// `$apply`: up to three transformations, `aggregate`, `groupby`,
+/// `filter`, `orderby` and `top`, in sequence (public Claris
+/// documentation).
+fn apply(db: &Database, set: &Set, rows: Vec<usize>, s: &str) -> R<Stage> {
+    let steps = split_top(s, '/');
+    if steps.is_empty() || steps.len() > 3 {
+        return Err(BAD_PARAMETER);
+    }
+    let mut stage = Stage::Records(rows);
+    for step in steps {
+        let i = find_top(step, '(').ok_or(BAD_PARAMETER)?;
+        let inner = step[i + 1..].strip_suffix(')').ok_or(BAD_PARAMETER)?;
+        stage = match (step[..i].trim(), stage) {
+            ("filter", Stage::Records(mut r)) => {
+                filter(db, set, &mut r, inner)?;
+                Stage::Records(r)
+            }
+            ("filter", Stage::Table(mut t)) => {
+                t.filter(inner)?;
+                Stage::Table(t)
+            }
+            ("orderby", Stage::Records(mut r)) => {
+                sort(db, set, &mut r, &order_items(inner))?;
+                Stage::Records(r)
+            }
+            ("orderby", Stage::Table(mut t)) => {
+                t.sort(&order_items(inner))?;
+                Stage::Table(t)
+            }
+            ("top", stage) => {
+                let n = inner.trim().parse().map_err(|_| BAD_PARAMETER)?;
+                match stage {
+                    Stage::Records(mut r) => {
+                        r.truncate(n);
+                        Stage::Records(r)
+                    }
+                    Stage::Table(mut t) => {
+                        t.rows.truncate(n);
+                        Stage::Table(t)
+                    }
+                }
+            }
+            ("aggregate", stage) => Stage::Table(stage.group(db, set, &[], inner)?),
+            ("groupby", stage) => {
+                let parts = split_top(inner, ',');
+                let within = |s: &'_ str, open: &str| -> Option<(usize, usize)> {
+                    let rest = s.strip_prefix(open)?.strip_suffix(')')?;
+                    Some((open.len(), open.len() + rest.len()))
+                };
+                let (keys, aggregates) = match parts.as_slice() {
+                    [k] => (*k, ""),
+                    [k, a] => {
+                        let (x, y) = within(a, "aggregate(").ok_or(BAD_PARAMETER)?;
+                        (*k, &a[x..y])
+                    }
+                    _ => return Err(BAD_PARAMETER),
+                };
+                let (x, y) = within(keys, "(").ok_or(BAD_PARAMETER)?;
+                let keys = split_top(&keys[x..y], ',');
+                if keys.is_empty() {
+                    return Err(BAD_PARAMETER);
+                }
+                Stage::Table(stage.group(db, set, &keys, aggregates)?)
+            }
+            _ => return Err(BAD_PARAMETER),
+        };
+    }
+    Ok(stage)
+}
+
+/// The type of a `cast` that is known, without `Edm.`.
+fn cast_type(name: &str) -> R<&str> {
+    name.strip_prefix("Edm.")
+        .filter(|t| {
+            matches!(
+                *t,
+                "String"
+                    | "Decimal"
+                    | "Double"
+                    | "Single"
+                    | "Boolean"
+                    | "Date"
+                    | "TimeOfDay"
+                    | "DateTimeOffset"
+                    | "Duration"
+                    | "Byte"
+                    | "SByte"
+                    | "Int16"
+                    | "Int32"
+                    | "Int64"
+            )
+        })
+        .ok_or(BAD_PARAMETER)
+}
+
+/// `v` as type `ty` ([`cast_type`]); `None` when it has no such value. A
+/// number cast to a boolean or a timestamp stays as it is (public Claris
+/// documentation).
+fn cast(v: &Lit, ty: &str) -> Option<Lit> {
+    let number = matches!(v, Lit::Num(_) | Lit::Long(_));
+    Some(match (ty, v) {
+        (_, Lit::Null) => Lit::Null,
+        ("String", v) => Lit::Str(v.text()?),
+        ("Decimal" | "Double" | "Single", v) => {
+            Lit::number(&calc::num::plain(&v.decimal()?.visible()))?
+        }
+        ("Boolean" | "DateTimeOffset", v) if number => v.clone(),
+        ("Boolean", Lit::Bool(b)) => Lit::Bool(*b),
+        ("Boolean", Lit::Str(s)) => Lit::Bool(s.trim().parse().ok()?),
+        ("Duration", v) => Lit::Dur(duration(v)?),
+        ("DateTimeOffset", Lit::Str(s)) => Lit::Str(iso_instant(instant(s)?.0, true)),
+        ("Date", Lit::Str(s)) => {
+            let day = (instant(s)?.0 / 86_400.0).floor();
+            Lit::Str(iso_instant(day * 86_400.0, false))
+        }
+        ("TimeOfDay", Lit::Str(s)) => {
+            hms(s)?;
+            let clock = s.split_once('T').map_or(s.as_str(), |(_, t)| t);
+            Lit::Str(clock.trim_end_matches('Z').to_string())
+        }
+        ("Byte" | "SByte" | "Int16" | "Int32" | "Int64", v) => {
+            let text = calc::num::plain(&v.decimal()?.visible());
+            let whole = text.split('.').next().unwrap_or("0");
+            let n: i64 = whole.parse().ok()?;
+            let (least, most) = match ty {
+                "Byte" => (0, 255),
+                "SByte" => (-128, 127),
+                "Int16" => (i16::MIN.into(), i16::MAX.into()),
+                "Int32" => (i32::MIN.into(), i32::MAX.into()),
+                _ => (i64::MIN, i64::MAX),
+            };
+            if !(least..=most).contains(&n) {
+                return None;
+            }
+            Lit::number(&n.to_string())?
+        }
+        _ => return None,
+    })
 }
 
 // ---- entity paths ----
@@ -1737,17 +2450,41 @@ fn parse_key(db: &Database, set: &Set, key: &str) -> R<(u32, Lit)> {
 }
 
 fn find_key(db: &Database, set: &Set, key: &str) -> R<usize> {
-    let (f, want) = parse_key(db, set, key)?;
     let n = db.table(set.table).map_or(0, |t| t.records.len());
-    (0..n)
-        .find(|&r| compare(&Lit::of(&prop(db, set.table, r, f)), &want) == Some(Ordering::Equal))
-        .ok_or(RECORD_MISSING)
+    find_among(db, set, key, 0..n)
 }
 
-/// A record's key as its URL writes it.
+/// The record of `rows` with key `key` that the account may view. One it
+/// may not is refused (200) when `key` names it by the key or the record
+/// id, and missing when it is looked up by another field, whose values
+/// that would tell.
+fn find_among(
+    db: &Database,
+    set: &Set,
+    key: &str,
+    rows: impl IntoIterator<Item = usize>,
+) -> R<usize> {
+    let (f, want) = parse_key(db, set, key)?;
+    let mut hidden = false;
+    for r in rows {
+        if compare(&Lit::of(&prop(db, set.table, r, f)), &want) == Some(Ordering::Equal) {
+            if seen(db, set.table, r) {
+                return Ok(r);
+            }
+            hidden = true;
+        }
+    }
+    if hidden && (f == ROWID || f == key_field(db, set.table)) {
+        Err(RECORD_DENIED)
+    } else {
+        Err(RECORD_MISSING)
+    }
+}
+
+/// A record's key as a URL writes it, percent-encoded.
 fn key_text(db: &Database, set: &Set, r: usize) -> String {
     match prop(db, set.table, r, key_field(db, set.table)) {
-        Json::String(s) => format!("'{}'", s.replace('\'', "''")),
+        Json::String(s) => url_enc(&format!("'{}'", s.replace('\'', "''"))),
         j => j.to_string(),
     }
 }
@@ -1764,11 +2501,10 @@ fn from_iso(v: &Json, dt: DataType) -> Json {
     };
     let out = match dt {
         DataType::Date => date(s),
-        DataType::Timestamp => s.split_once('T').and_then(|(d, t)| {
-            // ponytail: offsets are dropped; the time is stored as written.
-            let t = t.trim_end_matches('Z');
-            let t = t.split(['+', '-']).next().unwrap_or(t);
-            let t = t.split('.').next().unwrap_or(t);
+        // In UTC, as timestamps are read (offsets applied).
+        DataType::Timestamp => instant(s).and_then(|(t, _)| {
+            let t = iso_instant(t, true);
+            let (d, t) = t.trim_end_matches('Z').split_once('T')?;
             Some(format!("{} {t}", date(d)?))
         }),
         _ => None,
@@ -1812,6 +2548,45 @@ fn file_name(field: &str, content_type: Option<&str>, data: &[u8]) -> String {
     format!("{}.{ext}", dataapi::safe_name(field))
 }
 
+/// Refuses what a request cannot change: a global field (read-only with
+/// OData, public Claris documentation), a calculation, a summary.
+fn writable(db: &Database, table: u32, f: u32) -> R<()> {
+    let ok = db
+        .table(table)
+        .and_then(|t| t.field(f))
+        .is_some_and(|f| f.kind == fmp12::schema::FieldKind::Normal && !f.def.global());
+    if ok { Ok(()) } else { Err(FIELD_DENIED) }
+}
+
+/// Refuses a value (US form) that is not one of the field's type: it
+/// would be stored as text, against the type `$metadata` declares. 502
+/// for numbers is in the public Claris documentation.
+fn fits(text: &str, dt: DataType) -> R<()> {
+    let t = text.trim();
+    let bad = !t.is_empty()
+        && match dt {
+            DataType::Number => calc::num::parse(t).is_none(),
+            DataType::Date | DataType::Time | DataType::Timestamp => {
+                matches!(engine::typed(t, dt), Value::Text(_))
+            }
+            _ => false,
+        };
+    match dt {
+        _ if !bad => Ok(()),
+        DataType::Number => Err(502),
+        DataType::Time => Err(501),
+        _ => Err(500),
+    }
+}
+
+/// `Name[2]`: the name and the repetition, if given.
+fn split_rep(name: &str) -> R<(&str, Option<u32>)> {
+    match name.strip_suffix(']').and_then(|x| x.rsplit_once('[')) {
+        Some((n, i)) => Ok((n, Some(i.trim().parse().map_err(|_| BAD_PARAMETER)?))),
+        None => Ok((name, None)),
+    }
+}
+
 /// Writes a request body's properties into record `r`, then validates it.
 /// A container takes base64 data, with `{field}@com.filemaker.odata.Filename`
 /// and `…ContentType` (public Claris documentation), or `null` to empty it.
@@ -1823,16 +2598,15 @@ fn write(db: &mut Database, set: &Set, r: usize, body: &Json) -> R<()> {
     let mut values = Vec::new();
     let mut files = Vec::new();
     for (k, v) in m.iter().filter(|(k, _)| !k.contains('@')) {
-        let (name, rep) = match k.strip_suffix(']').and_then(|x| x.rsplit_once('[')) {
-            Some((n, i)) => (n, i.trim().parse::<u32>().map_err(|_| BAD_PARAMETER)?),
-            None => (k.as_str(), 1),
-        };
+        let (name, rep) = split_rep(k)?;
+        let rep = rep.unwrap_or(1);
         let f = field_id(db, set.table, name)?;
         let dt = data_type(db, set.table, f);
         // The record id is not written.
         if f == ROWID || f == ROWMODID || rep == 0 {
             return Err(BAD_PARAMETER);
         }
+        writable(db, set.table, f)?;
         if dt == DataType::Container {
             if rep != 1 {
                 return Err(BAD_PARAMETER);
@@ -1852,7 +2626,9 @@ fn write(db: &mut Database, set: &Set, r: usize, body: &Json) -> R<()> {
             }
             continue;
         }
-        let s = dataapi::stored(db, set.table, f, &from_iso(v, dt), 0);
+        let v = from_iso(v, dt);
+        fits(&dataapi::text(&v), dt)?;
+        let s = dataapi::stored(db, set.table, f, &v, 0);
         values.push((engine::rep_key(f, rep), s));
     }
     db.set_values(set.table, r, &values);
@@ -1877,19 +2653,74 @@ struct Call<'a> {
     opts: &'a Opts,
     /// The file's external container folder.
     dir: Option<std::path::PathBuf>,
+    /// Entities the reply may still hold.
+    left: std::cell::Cell<usize>,
 }
 
-impl Call<'_> {
-    /// One record as an entity: the selected properties (all fields by
-    /// default), container links and the expanded navigation properties.
+impl<'a> Call<'a> {
+    fn new(
+        root: &'a str,
+        req: &'a Req<'a>,
+        opts: &'a Opts,
+        dir: Option<std::path::PathBuf>,
+    ) -> Self {
+        Call {
+            root,
+            req,
+            opts,
+            dir,
+            left: std::cell::Cell::new(MAX_ENTITIES),
+        }
+    }
+
+    /// A record's URL.
+    fn url(&self, db: &Database, set: &Set, r: usize) -> String {
+        format!(
+            "{}/{}({})",
+            self.root,
+            url_enc(&set.name),
+            key_text(db, set, r)
+        )
+    }
+
+    /// One record as an entity: the selected properties, container links
+    /// and the expanded navigation properties. By default every field but
+    /// containers and summaries (public Claris documentation).
     fn entity(&self, db: &Database, set: &Set, r: usize, o: &Opts) -> R<Map<String, Json>> {
+        self.left
+            .set(self.left.get().checked_sub(1).ok_or(BAD_PARAMETER)?);
         let t = db.table(set.table).ok_or(TABLE_MISSING)?;
+        let mut computed = Vec::new();
+        for item in split_top(o.compute.as_deref().unwrap_or(""), ',') {
+            let (e, alias) = split_word(item, " as ")?;
+            let alias = unquote(alias);
+            let taken = |(a, _): &(&str, Json)| *a == alias;
+            if t.field_by_name(alias).is_some() || computed.iter().any(taken) {
+                return Err(BAD_PARAMETER);
+            }
+            computed.push((alias, eval(&parse_on(db, set, e)?, &rec(db, set, r)).json()));
+        }
+        let is_computed = |n: &str| computed.iter().any(|(a, _)| *a == unquote(n));
         let fields: Vec<u32> = match &o.select {
             Some(names) if !names.iter().any(|n| n == "*") => names
                 .iter()
+                .filter(|n| !is_computed(n))
                 .map(|n| field_id(db, set.table, n))
                 .collect::<R<_>>()?,
-            _ => t.fields.iter().map(|f| f.id).collect(),
+            Some(_) => open_fields(db, set.table).map(|f| f.id).collect(),
+            None => {
+                let mut plain: Vec<u32> = open_fields(db, set.table)
+                    .filter(|f| {
+                        f.kind != fmp12::schema::FieldKind::Summary
+                            && f.data_type != DataType::Container
+                    })
+                    .map(|f| f.id)
+                    .collect();
+                if preference(self.req, "fmodata.include-specialcolumns").is_some() {
+                    plain.extend([ROWID, ROWMODID]);
+                }
+                plain
+            }
         };
         let mut m = Map::new();
         m.insert("@odata.etag".into(), json!(etag(db, set, r)));
@@ -1901,84 +2732,184 @@ impl Call<'_> {
             };
             let v = prop(db, set.table, r, f);
             if data_type(db, set.table, f) == DataType::Container && !v.is_null() {
-                m.insert(
-                    format!("{name}@odata.mediaReadLink"),
-                    json!(format!(
-                        "{}/{}({})/{}/$value",
-                        self.root,
-                        set.name,
-                        key_text(db, set, r),
-                        name
-                    )),
-                );
+                let link = format!("{}/{}/$value", self.url(db, set, r), url_enc(&name));
+                m.insert(format!("{name}@odata.mediaReadLink"), json!(link));
                 continue;
             }
             m.insert(name, v);
         }
+        for (alias, v) in &computed {
+            let named = |n: &String| n == "*" || unquote(n) == *alias;
+            if o.select.as_ref().is_none_or(|s| s.iter().any(named)) {
+                m.insert(alias.to_string(), v.clone());
+            }
+        }
         for (nav, sub) in &o.expand {
-            let other = navigation(db, set.to)
-                .into_iter()
-                .find(|s| s.name.eq_ignore_ascii_case(nav))
-                .ok_or(BAD_PARAMETER)?;
-            let rows = db.related(set.to, r, other.to);
-            let (list, _) = self.collection(db, &other, rows, sub)?;
-            m.insert(other.name.clone(), Json::Array(list));
+            let other = pick(navigation(db, set.to), nav).ok_or(BAD_PARAMETER)?;
+            let rows = related(db, set.to, r, &other);
+            let (list, count, next) = self.collection(db, &other, rows, sub, PAGE)?;
+            let n = &other.name;
+            if sub.count {
+                m.insert(format!("{n}@odata.count"), json!(count));
+            }
+            if let Some(q) = next {
+                let link = format!("{}/{}?{q}", self.url(db, set, r), url_enc(n));
+                m.insert(format!("{n}@odata.nextLink"), json!(link));
+            }
+            m.insert(n.clone(), Json::Array(list));
         }
         Ok(m)
     }
 
-    /// Filters, counts, sorts and pages `rows`; the entities and the count
-    /// before paging.
+    /// `$filter` and `$search`, for an account that may view the table.
+    fn chosen(&self, db: &Database, set: &Set, rows: &mut Vec<usize>, o: &Opts) -> R<()> {
+        if !viewable(db, set.table) {
+            return Err(RECORD_DENIED);
+        }
+        if let Some(f) = &o.filter {
+            filter(db, set, rows, f)?;
+        }
+        if let Some(s) = &o.search {
+            search(db, set, rows, s)?;
+        }
+        Ok(())
+    }
+
+    /// Filters, counts, sorts and pages `rows`, at most `page` of them:
+    /// the entities, the count before paging and the query of the next
+    /// page, if there is one.
     fn collection(
         &self,
         db: &Database,
         set: &Set,
         mut rows: Vec<usize>,
         o: &Opts,
-    ) -> R<(Vec<Json>, usize)> {
-        if let Some(f) = &o.filter {
-            filter(db, set, &mut rows, f)?;
+        page: usize,
+    ) -> R<(Vec<Json>, usize, Option<String>)> {
+        if let Some(a) = &o.apply {
+            if !viewable(db, set.table) {
+                return Err(RECORD_DENIED);
+            }
+            match apply(db, set, rows, a)? {
+                Stage::Records(r) => rows = r,
+                // `$filter` and the others see the result (public Claris
+                // documentation); there are no records left to search,
+                // expand or compute on.
+                Stage::Table(mut t) => {
+                    if o.search.is_some() || o.compute.is_some() || !o.expand.is_empty() {
+                        return Err(BAD_PARAMETER);
+                    }
+                    if let Some(f) = &o.filter {
+                        t.filter(f)?;
+                    }
+                    t.sort(&o.orderby)?;
+                    let count = t.rows.len();
+                    let wanted = o.wanted(count);
+                    t.rows = t
+                        .rows
+                        .into_iter()
+                        .skip(o.skip)
+                        .take(wanted.min(page))
+                        .collect();
+                    let next = (wanted > page).then(|| o.next(page));
+                    return Ok((t.entities(o.select.as_deref())?, count, next));
+                }
+            }
         }
-        if let Some(s) = &o.search {
-            search(db, set, &mut rows, s)?;
-        }
+        self.chosen(db, set, &mut rows, o)?;
         let count = rows.len();
         sort(db, set, &mut rows, &o.orderby)?;
+        let wanted = o.wanted(count);
         let list = rows
             .into_iter()
             .skip(o.skip)
-            .take(o.top.unwrap_or(usize::MAX))
+            .take(wanted.min(page))
             .map(|r| self.entity(db, set, r, o).map(Json::Object))
             .collect::<R<_>>()?;
-        Ok((list, count))
+        Ok((list, count, (wanted > page).then(|| o.next(page))))
     }
 
-    fn collection_reply(&self, db: &Database, set: &Set, rows: Vec<usize>, ctx: &str) -> R<Reply> {
-        let (list, count) = self.collection(db, set, rows, self.opts)?;
+    /// The records `rows` at `url` (from the service root).
+    fn collection_reply(&self, db: &Database, set: &Set, rows: Vec<usize>, url: &str) -> R<Reply> {
+        let asked = preference(self.req, "maxpagesize")
+            .and_then(|n| n.parse::<usize>().ok())
+            .filter(|n| *n > 0);
+        let page = asked.unwrap_or(PAGE).min(PAGE);
+        let (list, count, next) = self.collection(db, set, rows, self.opts, page)?;
         let mut out = Map::new();
-        out.insert(
-            "@odata.context".into(),
-            json!(format!("{}/$metadata#{ctx}", self.root)),
-        );
+        let mut ctx = format!("{}/$metadata#{}", self.root, url_enc(&set.name));
+        if let (Some(_), Some(Json::Object(m))) = (&self.opts.apply, list.first()) {
+            // The properties an aggregation gives.
+            let cols: Vec<String> = m
+                .keys()
+                .filter(|k| !k.starts_with('@'))
+                .map(|k| url_enc(k))
+                .collect();
+            ctx.push_str(&format!("({})", cols.join(",")));
+        }
+        out.insert("@odata.context".into(), json!(ctx));
         if self.opts.count {
             out.insert("@odata.count".into(), json!(count));
         }
         out.insert("value".into(), Json::Array(list));
-        Ok(ok_json(200, Json::Object(out)))
+        if let Some(q) = next {
+            let link = format!("{}/{url}?{q}", self.root);
+            out.insert("@odata.nextLink".into(), json!(link));
+        }
+        let mut reply = ok_json(200, Json::Object(out));
+        if asked.is_some() {
+            reply
+                .headers
+                .push(("Preference-Applied", format!("odata.maxpagesize={page}")));
+        }
+        Ok(reply)
+    }
+
+    /// The number of records after `$filter` and `$search`, as text.
+    fn count_reply(&self, db: &Database, set: &Set, mut rows: Vec<usize>) -> R<Reply> {
+        if self.opts.apply.is_some() {
+            return Err(BAD_PARAMETER);
+        }
+        self.chosen(db, set, &mut rows, self.opts)?;
+        Ok(body(
+            200,
+            "text/plain; charset=utf-8",
+            rows.len().to_string().into_bytes(),
+        ))
     }
 
     fn entity_reply(&self, status: u16, db: &Database, set: &Set, r: usize) -> R<Reply> {
         let mut m = Map::new();
-        m.insert(
-            "@odata.context".into(),
-            json!(format!("{}/$metadata#{}/$entity", self.root, set.name)),
-        );
+        let ctx = format!("{}/$metadata#{}/$entity", self.root, url_enc(&set.name));
+        m.insert("@odata.context".into(), json!(ctx));
         m.extend(self.entity(db, set, r, self.opts)?);
         let mut reply = ok_json(status, Json::Object(m));
         reply.headers.push(("ETag", etag(db, set, r)));
+        Ok(reply)
+    }
+
+    /// The answer to a record written: the record with status `status`,
+    /// or 204 with `Prefer: return=minimal` or when the account may write
+    /// it but not view it.
+    fn written(&self, status: u16, db: &Database, set: &Set, r: usize) -> R<Reply> {
+        let pref = preference(self.req, "return");
+        let hidden = !seen(db, set.table, r);
+        let mut reply = if hidden || pref.as_deref() == Some("minimal") {
+            Self::no_content()
+        } else {
+            self.entity_reply(status, db, set, r)?
+        };
+        if let Some(p) = pref.filter(|p| !hidden && ["minimal", "representation"].contains(&&**p)) {
+            reply
+                .headers
+                .push(("Preference-Applied", format!("return={p}")));
+        }
         if status == 201 {
-            let loc = format!("{}/{}({})", self.root, set.name, key_text(db, set, r));
-            reply.headers.push(("Location", loc));
+            let url = self.url(db, set, r);
+            if reply.status == 204 {
+                reply.headers.push(("OData-EntityId", url.clone()));
+            }
+            reply.headers.push(("Location", url));
         }
         Ok(reply)
     }
@@ -2010,18 +2941,21 @@ impl Call<'_> {
     fn entity_path(&self, db: &mut Database, seg: &str, more: &[&str]) -> R<Reply> {
         let (name, key) = split_key(seg)?;
         let set = set_named(db, name)?;
-        let all = || (0..db.table(set.table).map_or(0, |t| t.records.len())).collect::<Vec<_>>();
+        let all = || {
+            let n = db.table(set.table).map_or(0, |t| t.records.len());
+            (0..n)
+                .filter(|&r| seen(db, set.table, r))
+                .collect::<Vec<_>>()
+        };
+        let o = self.opts;
         let Some(key) = key else {
             return match (self.req.method, more) {
-                ("GET", []) => self.collection_reply(db, &set, all(), &set.name),
-                ("GET", ["$count"]) => {
-                    let (_, n) = self.collection(db, &set, all(), self.opts)?;
-                    Ok(body(
-                        200,
-                        "text/plain; charset=utf-8",
-                        n.to_string().into_bytes(),
-                    ))
-                }
+                ("GET", []) => self.collection_reply(db, &set, all(), &url_enc(&set.name)),
+                ("GET", ["$count"]) => self.count_reply(db, &set, all()),
+                // Options that would not be obeyed are refused: a mistake
+                // must not change more records than meant.
+                ("POST", []) if o.chooses() => Err(BAD_PARAMETER),
+                ("PATCH" | "DELETE", []) if o.pages() || !o.expand.is_empty() => Err(BAD_PARAMETER),
                 ("POST", []) => {
                     let b = self.request_body()?;
                     let r = db.new_record(set.table);
@@ -2032,7 +2966,7 @@ impl Call<'_> {
                     write(db, &set, r, &b)?;
                     db.commit_record(set.table, r);
                     self.externals(db)?;
-                    self.entity_reply(201, db, &set, r)
+                    self.written(201, db, &set, r)
                 }
                 // Updates and deletions by `$filter` (public Claris
                 // documentation); without one, 400.
@@ -2079,7 +3013,58 @@ impl Call<'_> {
             };
         };
         let r = find_key(db, &set, key)?;
-        let tag = etag(db, &set, r);
+        self.record_path(db, set, r, more)
+    }
+
+    /// Record `r` of `set` and what follows its key.
+    fn record_path(
+        &self,
+        db: &mut Database,
+        mut set: Set,
+        mut r: usize,
+        mut more: &[&str],
+    ) -> R<Reply> {
+        // `/{nav}`, `/{nav}(key)/…`: through related records, one
+        // relationship at a time.
+        while let [first, rest @ ..] = more {
+            let (name, key) = split_key(first)?;
+            let Some(other) = pick(navigation(db, set.to), name) else {
+                break;
+            };
+            if !viewable(db, other.table) {
+                return Err(RECORD_DENIED);
+            }
+            let rows = related(db, set.to, r, &other);
+            let Some(key) = key else {
+                let url = format!(
+                    "{}({})/{}",
+                    url_enc(&set.name),
+                    key_text(db, &set, r),
+                    url_enc(&other.name)
+                );
+                return match (self.req.method, rest) {
+                    ("GET", []) => self.collection_reply(db, &other, rows, &url),
+                    ("GET", ["$count"]) => self.count_reply(db, &other, rows),
+                    ("POST" | "PATCH" | "PUT", ["$ref"]) => {
+                        let b = self.request_body()?;
+                        let id = b["@odata.id"].as_str().ok_or(BAD_PARAMETER)?;
+                        let x = self.entity_at(db, &other, id)?;
+                        self.relate(db, (&set, r), (&other, x), true)
+                    }
+                    _ => Err(UNSUPPORTED),
+                };
+            };
+            let x = find_among(db, &other, key, rows)?;
+            if let ("DELETE", ["$ref"]) = (self.req.method, rest) {
+                return self.relate(db, (&set, r), (&other, x), false);
+            }
+            (set, r, more) = (other, x, rest);
+        }
+        let set = &set;
+        if more.is_empty() && self.opts.chooses() {
+            return Err(BAD_PARAMETER);
+        }
+        let tag = etag(db, set, r);
         let matches = |h: &str| self.req.header(h).map(|v| etag_matches(v, &tag));
         if matches("If-None-Match") == Some(true) {
             if self.req.method != "GET" {
@@ -2092,32 +3077,37 @@ impl Call<'_> {
         if self.req.method != "GET" && matches("If-Match") == Some(false) {
             return Err(MOD_ID);
         }
-        let one = format!("{}({key})", set.name);
-        match (self.req.method, more) {
-            ("GET", []) => self.entity_reply(200, db, &set, r),
+        // `Name[2]`, `Name/2`: a repetition.
+        let (more, rep): (Vec<&str>, _) = match more {
+            [f, n, rest @ ..] if n.bytes().all(|b| b.is_ascii_digit()) => {
+                let n = n.parse().map_err(|_| BAD_PARAMETER)?;
+                (std::iter::once(f).chain(rest).copied().collect(), Some(n))
+            }
+            [f, rest @ ..] => {
+                let (name, rep) = split_rep(f)?;
+                (std::iter::once(&name).chain(rest).copied().collect(), rep)
+            }
+            [] => (Vec::new(), None),
+        };
+        match (self.req.method, more.as_slice()) {
+            ("GET", []) => self.entity_reply(200, db, set, r),
             ("PATCH", []) => {
                 let b = self.request_body()?;
-                write(db, &set, r, &b)?;
+                write(db, set, r, &b)?;
                 db.commit_record(set.table, r);
                 self.externals(db)?;
-                let wants = self
-                    .req
-                    .header("Prefer")
-                    .is_some_and(|p| p.contains("return=representation"));
-                if wants {
-                    self.entity_reply(200, db, &set, r)
-                } else {
-                    Ok(Self::no_content())
-                }
+                self.written(200, db, set, r)
             }
             // A container's file as the body (public Claris
             // documentation): its type in `Content-Type`, its name in
             // `Content-Disposition`.
             ("PATCH" | "PUT", [field] | [field, "$value"]) => {
                 let f = field_id(db, set.table, field)?;
-                if data_type(db, set.table, f) != DataType::Container {
+                let first = rep.is_none_or(|n| n == 1);
+                if data_type(db, set.table, f) != DataType::Container || !first {
                     return Err(BAD_PARAMETER);
                 }
+                writable(db, set.table, f)?;
                 let given = self.req.header("Content-Disposition").and_then(|d| {
                     let n = d
                         .split(';')
@@ -2145,37 +3135,136 @@ impl Call<'_> {
                 }
                 Ok(Self::no_content())
             }
-            ("GET", [nav])
-                if navigation(db, set.to)
-                    .iter()
-                    .any(|s| s.name.eq_ignore_ascii_case(nav)) =>
-            {
-                let other = set_named(db, nav)?;
-                let rows = db.related(set.to, r, other.to);
-                self.collection_reply(db, &other, rows, &other.name)
-            }
-            ("GET", [field]) => {
+            ("GET", [field, ty]) if ty.starts_with("Edm.") => {
                 let f = field_id(db, set.table, field)?;
-                let ctx = format!("{}/$metadata#{one}/{field}", self.root);
-                Ok(ok_json(
-                    200,
-                    json!({"@odata.context": ctx, "value": prop(db, set.table, r, f)}),
-                ))
+                let v = Lit::of(&prop_rep(db, set.table, r, f, rep.unwrap_or(1)));
+                // 502 is in the public Claris documentation.
+                let v = cast(&v, cast_type(ty)?).ok_or(502u32)?;
+                Ok(ok_json(200, json!({"value": v.json()})))
             }
-            ("GET", [field, "$value"]) => {
+            ("GET", [field] | [field, "$value"]) => {
                 let f = field_id(db, set.table, field)?;
-                if data_type(db, set.table, f) == DataType::Container {
-                    return container(self.dir.as_deref(), db, &set, r, f);
+                let file = data_type(db, set.table, f) == DataType::Container;
+                let reps = db
+                    .table(set.table)
+                    .and_then(|t| t.field(f))
+                    .map_or(1, engine::repetitions);
+                if rep.is_some_and(|n| n == 0 || n > reps) {
+                    return Err(FIELD_MISSING);
                 }
-                let v = match prop(db, set.table, r, f) {
-                    Json::Null => String::new(),
-                    Json::String(s) => s,
-                    j => j.to_string(),
+                if more.len() == 2 {
+                    let rep = rep.unwrap_or(1);
+                    if file {
+                        return container(self.dir.as_deref(), db, set, r, f, rep);
+                    }
+                    let v = match prop_rep(db, set.table, r, f, rep) {
+                        Json::Null => String::new(),
+                        Json::String(s) => s,
+                        j => j.to_string(),
+                    };
+                    return Ok(body(200, "text/plain; charset=utf-8", v.into_bytes()));
+                }
+                // Every repetition when none is named, but for containers
+                // (public Claris documentation).
+                let v = match rep {
+                    None if reps > 1 && !file => (1..=reps)
+                        .map(|n| prop_rep(db, set.table, r, f, n))
+                        .collect(),
+                    n => prop_rep(db, set.table, r, f, n.unwrap_or(1)),
                 };
-                Ok(body(200, "text/plain; charset=utf-8", v.into_bytes()))
+                let ctx = format!(
+                    "{}/$metadata#{}({})/{}",
+                    self.root,
+                    url_enc(&set.name),
+                    key_text(db, set, r),
+                    url_enc(field)
+                );
+                Ok(ok_json(200, json!({"@odata.context": ctx, "value": v})))
             }
             _ => Err(UNSUPPORTED),
         }
+    }
+
+    /// The record of `set`'s table that an `@odata.id` names: a full URL,
+    /// a path or `Set(key)`.
+    fn entity_at(&self, db: &Database, set: &Set, id: &str) -> R<usize> {
+        let last = id.trim_end_matches('/').rsplit('/').next().unwrap_or(id);
+        let last = dataapi::percent_decode(last, false).ok_or(BAD_PARAMETER)?;
+        let (name, key) = split_key(&last)?;
+        let named = set_named(db, name)?;
+        if named.table != set.table {
+            return Err(BAD_PARAMETER);
+        }
+        find_key(db, &named, key.ok_or(BAD_PARAMETER)?)
+    }
+
+    /// Relates a record to a related one, or undoes it (`on` false): the
+    /// match fields of one side take the other's values, or are emptied.
+    /// The related record's side is written, unless its match fields
+    /// identify it (a unique field, a serial number) or cannot be written.
+    fn relate(
+        &self,
+        db: &mut Database,
+        (set, r): (&Set, usize),
+        (other, x): (&Set, usize),
+        on: bool,
+    ) -> R<Reply> {
+        use fmp12::graph::{JoinOp, Predicate};
+        let ends = [(set.to, other.to), (other.to, set.to)];
+        let link = db
+            .relationships
+            .iter()
+            .find(|l| ends.contains(&(l.left, l.right)))
+            .filter(|l| l.predicates.iter().all(|p| p.op == JoinOp::Equal))
+            .ok_or(BAD_PARAMETER)?;
+        let ours = link.left == set.to;
+        // Match fields: (this record's, the related record's).
+        let pairs: Vec<(u32, u32)> = link
+            .predicates
+            .iter()
+            .map(|p: &Predicate| match ours {
+                true => (p.left_field, p.right_field),
+                false => (p.right_field, p.left_field),
+            })
+            .collect();
+        let free = |table: u32, f: u32| {
+            writable(db, table, f).is_ok()
+                && db
+                    .table(table)
+                    .and_then(|t| t.field(f))
+                    .is_some_and(|f| !f.def.validation().unique && !f.def.auto_serial())
+        };
+        let theirs = pairs.iter().all(|p| free(other.table, p.1));
+        if pairs.is_empty() || !(theirs || pairs.iter().all(|p| free(set.table, p.0))) {
+            return Err(BAD_PARAMETER);
+        }
+        let (to, y, from, z) = match theirs {
+            true => (other.table, x, set.table, r),
+            false => (set.table, r, other.table, x),
+        };
+        let mut values = Vec::new();
+        for (a, b) in pairs {
+            let (f, g) = if theirs { (b, a) } else { (a, b) };
+            if on && db.field_access(from, g) == fmp12::security::NO_ACCESS {
+                return Err(FIELD_DENIED);
+            }
+            let text = if on {
+                let v = db.value_rep(from, z, g, 1);
+                db.store_value(to, f, &v)
+            } else {
+                String::new()
+            };
+            values.push((engine::rep_key(f, 1), text));
+        }
+        db.set_values(to, y, &values);
+        if let Some(c) = db.last_denied() {
+            return Err(c);
+        }
+        if let Some(bad) = db.validate(to, y).first() {
+            return Err(bad.rule.code());
+        }
+        db.commit_record(to, y);
+        Ok(Self::no_content())
     }
 }
 
@@ -2194,46 +3283,64 @@ fn etag_matches(header: &str, tag: &str) -> bool {
         .any(|t| t.trim() == "*" || weak(t) == weak(tag))
 }
 
+/// Record `r` as expressions read it.
+fn rec<'a>(db: &'a Database, set: &Set, r: usize) -> Rec<'a> {
+    Rec {
+        db,
+        table: set.table,
+        to: set.to,
+        r,
+    }
+}
+
 /// Keeps the rows of `set` for which `$filter` expression `f` is true.
 fn filter(db: &Database, set: &Set, rows: &mut Vec<usize>, f: &str) -> R<()> {
+    let e = parse_on(db, set, f)?;
+    keep(db, set, rows, &e);
+    Ok(())
+}
+
+/// An expression on the records of `set`.
+fn parse_on(db: &Database, set: &Set, f: &str) -> R<Expr> {
     let nav = |from: u32, name: &str| -> R<u32> {
-        navigation(db, from)
-            .into_iter()
-            .find(|s| s.name.eq_ignore_ascii_case(name))
-            .map(|s| s.to)
-            .ok_or(BAD_PARAMETER)
+        let to = pick(navigation(db, from), name).ok_or(BAD_PARAMETER)?;
+        if viewable(db, to.table) {
+            Ok(to.to)
+        } else {
+            Err(RECORD_DENIED)
+        }
     };
     let field = |to: u32, name: &str| -> R<u32> {
         let table = db.table_of(to).map(|t| t.id).ok_or(TABLE_MISSING)?;
+        // `Purchase/ID`: the field after its own table's name (public
+        // Claris documentation).
+        let own = |n: &str| {
+            let o = db.occurrences.iter().find(|o| o.id == to);
+            o.is_some_and(|o| o.name.eq_ignore_ascii_case(unquote(n)))
+        };
+        let name = match find_top(name, '/') {
+            Some(i) if own(&name[..i]) => &name[i + 1..],
+            _ => name,
+        };
         field_id(db, table, name)
     };
-    let e = parse_filter_nav(f, set.to, &field, &nav)?;
-    keep(db, set, rows, &e);
-    Ok(())
+    parse_filter_nav(f, set.to, &field, &nav)
 }
 
 /// `$search`: keeps the rows of `set` that match `s` in one of their
 /// fields (OData v4 leaves the matching to the service).
 fn search(db: &Database, set: &Set, rows: &mut Vec<usize>, s: &str) -> R<()> {
-    let fields: Vec<u32> = db
-        .table(set.table)
-        .map(|t| t.fields.iter().map(|f| f.id).collect())
-        .unwrap_or_default();
+    let fields: Vec<u32> = open_fields(db, set.table)
+        .filter(|f| f.kind != fmp12::schema::FieldKind::Summary)
+        .map(|f| f.id)
+        .collect();
     let e = parse_search(s, &fields)?;
     keep(db, set, rows, &e);
     Ok(())
 }
 
 fn keep(db: &Database, set: &Set, rows: &mut Vec<usize>, e: &Expr) {
-    rows.retain(|&r| {
-        let row = Rec {
-            db,
-            table: set.table,
-            to: set.to,
-            r,
-        };
-        eval(e, &row) == Lit::Bool(true)
-    });
+    rows.retain(|&r| eval(e, &rec(db, set, r)) == Lit::Bool(true));
 }
 
 /// `$orderby`: FileMaker's sort for fields; the record id alone sorts by
@@ -2274,11 +3381,12 @@ fn container(
     set: &Set,
     r: usize,
     f: u32,
+    rep: u32,
 ) -> R<Reply> {
     if let Some(dir) = dir {
         db.read_external_containers(dir);
     }
-    let v = db.value_rep(set.table, r, f, 1);
+    let v = db.value_rep(set.table, r, f, rep);
     // The shared database keeps no file contents.
     for c in db.tables.iter_mut().flat_map(|t| t.containers.values_mut()) {
         c.external_data = None;
@@ -2312,7 +3420,19 @@ fn run_script(cfg: &Config, s: &Session, name: &str, req_body: &[u8]) -> R<Reply
     };
     dataapi::run(cfg, s, |db, file| {
         let mut eng = scripts::engine(file)?;
-        let id = eng.script_named(name).ok_or(SCRIPT_MISSING)?;
+        // By name or by the id `$metadata` gives (`FMSID:7`).
+        let by_id = || {
+            let id = name.strip_prefix("FMSID:")?.parse::<u32>().ok()?;
+            let mut s = eng.scripts.iter();
+            s.any(|s| s.id == id && !s.is_folder()).then_some(id)
+        };
+        let id = eng
+            .script_named(name)
+            .or_else(by_id)
+            .ok_or(SCRIPT_MISSING)?;
+        if db.script_access(id) == fmp12::security::NO_ACCESS {
+            return Err(NO_PRIVILEGE);
+        }
         // The script starts on the file's first layout, with every record.
         let l = db
             .layouts
@@ -2401,21 +3521,23 @@ fn field_spec(j: &Json) -> R<FieldSpec> {
     Ok(spec)
 }
 
-/// A table of the file by name or by id.
+/// A table of the file by name or by id (`130`, `FMTID:130`).
 fn table_named(ed: &Editor, name: &str) -> R<u32> {
     ed.table_id(name)
         .or_else(|| {
-            let id = name.trim().parse::<u32>().ok()?;
+            let name = name.trim().trim_start_matches("FMTID:");
+            let id = name.parse::<u32>().ok()?;
             ed.names().tables.iter().any(|t| t.id == id).then_some(id)
         })
         .ok_or(TABLE_MISSING)
 }
 
-/// A field of table `t` by name or by id.
+/// A field of table `t` by name or by id (`3`, `FMFID:3`).
 fn field_named(ed: &Editor, t: u32, name: &str) -> R<u32> {
     ed.field_id(t, name)
         .or_else(|| {
-            let id = name.trim().parse::<u32>().ok()?;
+            let name = name.trim().trim_start_matches("FMFID:");
+            let id = name.parse::<u32>().ok()?;
             ed.field_spec(t, id).is_ok().then_some(id)
         })
         .ok_or(FIELD_MISSING)
@@ -2679,8 +3801,11 @@ fn parse_part<'b>(
     let (mime, _, msg) = split_head(part);
     let id = get(&mime, "Content-ID").map(str::to_string);
     let (headers, lines, body) = split_head(msg);
-    let mut words = lines.first().map(|l| l.split(' ')).into_iter().flatten();
-    let (Some(method), Some(url)) = (words.next(), words.next()) else {
+    // The URL is all that is between the method and the version: cut at a
+    // raw space, a `$filter` would keep other records than meant.
+    let line = lines.first().map_or("", |l| l.as_str());
+    let line = line.rsplit_once(" HTTP/").map_or(line, |(l, _)| l);
+    let Some((method, url)) = line.split_once(' ') else {
         return Err((id, error(BAD_PARAMETER)));
     };
     // Relative to the service root, an absolute path or a full URL.
@@ -2698,7 +3823,7 @@ fn parse_part<'b>(
         return Err((id, error(BAD_PARAMETER)));
     }
     let mut hs = headers.clone();
-    for k in ["Authorization", "Host"] {
+    for k in ["Authorization", "Host", "Prefer"] {
         if let (None, Some(v)) = (get(&hs, k), outer.header(k)) {
             hs.push((k.to_string(), v.to_string()));
         }
@@ -2727,17 +3852,26 @@ fn sub_request(cfg: &Config, outer: &Req, service: &str, part: &[u8]) -> (Option
 /// or nothing (OData v4 §11.7.4). Each must change entities of the same
 /// file (`POST`, `PATCH`, `PUT`, `DELETE`). On success the answers come
 /// as a change set; on a failure, nothing is saved and the failing
-/// request's answer stands for the whole change set.
-fn changeset(cfg: &Config, outer: &Req, service: &str, raw: &[&[u8]], out: &mut Vec<u8>) {
+/// request's answer stands for the whole change set. Whether it
+/// succeeded.
+fn changeset(cfg: &Config, outer: &Req, service: &str, raw: &[&[u8]], out: &mut Vec<u8>) -> bool {
     let mut parts = Vec::new();
     for p in raw {
         match parse_part(outer, service, p) {
             Ok(p) => parts.push(p),
-            Err((id, r)) => return http_part(out, BATCH, id, &r),
+            Err((id, r)) => {
+                http_part(out, BATCH, id, &r);
+                return false;
+            }
         }
     }
-    let Some(first) = parts.first() else { return };
-    let fail = |out: &mut Vec<u8>, id: Option<String>, c: u32| http_part(out, BATCH, id, &error(c));
+    let Some(first) = parts.first() else {
+        return true;
+    };
+    let fail = |out: &mut Vec<u8>, id: Option<String>, c: u32| {
+        http_part(out, BATCH, id, &error(c));
+        false
+    };
     // Every request: (entity set segment, what follows, query).
     let mut targets = Vec::new();
     let mut file: Option<String> = None;
@@ -2759,9 +3893,14 @@ fn changeset(cfg: &Config, outer: &Req, service: &str, raw: &[&[u8]], out: &mut 
             return fail(out, p.id.clone(), BAD_PARAMETER);
         }
         file = Some(seg[3].clone());
-        targets.push((seg[4..].to_vec(), query_pairs(query)));
+        match query_pairs(query) {
+            Ok(q) => targets.push((seg[4..].to_vec(), q)),
+            Err(c) => return fail(out, p.id.clone(), c),
+        }
     }
-    let Some(db_name) = file else { return };
+    let Some(db_name) = file else {
+        return true;
+    };
     let s = match auth(cfg, &first.req(outer.tls), &db_name) {
         Ok(s) => s,
         Err(c) => return fail(out, first.id.clone(), c),
@@ -2769,7 +3908,7 @@ fn changeset(cfg: &Config, outer: &Req, service: &str, raw: &[&[u8]], out: &mut 
     let root = format!(
         "{}/fmi/odata/v4/{}",
         dataapi::base_url(outer),
-        db_name.replace(' ', "%20")
+        url_enc(&db_name)
     );
     let dir = cfg.host.by_name(&s.file).and_then(|f| {
         f.lock_store()
@@ -2783,12 +3922,7 @@ fn changeset(cfg: &Config, outer: &Req, service: &str, raw: &[&[u8]], out: &mut 
             let opts = Opts::parse(pairs.clone());
             let req = p.req(outer.tls);
             let r = opts.and_then(|opts| {
-                let x = Call {
-                    root: &root,
-                    req: &req,
-                    opts: &opts,
-                    dir: dir.clone(),
-                };
+                let x = Call::new(&root, &req, &opts, dir.clone());
                 let more: Vec<&str> = seg[1..].iter().map(String::as_str).collect();
                 x.entity_path(db, &seg[0], &more)
             });
@@ -2816,8 +3950,12 @@ fn changeset(cfg: &Config, outer: &Req, service: &str, raw: &[&[u8]], out: &mut 
                 http_part(out, CHANGESET, id, &r);
             }
             out.extend_from_slice(format!("--{CHANGESET}--\r\n").as_bytes());
+            true
         }
-        (Err(_), Some((id, r))) => http_part(out, BATCH, id, &r),
+        (Err(_), Some((id, r))) => {
+            http_part(out, BATCH, id, &r);
+            false
+        }
         (Err(c), None) => fail(out, first.id.clone(), c),
     }
 }
@@ -2847,21 +3985,30 @@ fn http_part(out: &mut Vec<u8>, b: &str, id: Option<String>, r: &Reply) {
 
 /// `POST /{db}/$batch` (multipart/mixed): each request answered in turn
 /// with the batch's credentials; change sets are atomic ([`changeset`]).
+/// The first error ends the batch, unless `Prefer` asks to go on
+/// (`odata.continue-on-error`).
 fn batch(cfg: &Config, req: &Req, path: &str) -> Reply {
     let Some(b) = req.header("Content-Type").and_then(boundary) else {
         return error(BAD_PARAMETER);
     };
     let service = path.trim_end_matches("/$batch");
     let mut out = Vec::new();
+    let go_on = preference(req, "continue-on-error").is_some_and(|v| v != "false");
     for part in parts(req.body, &b) {
         let (mime, _, content) = split_head(part);
         let ct = get(&mime, "Content-Type").unwrap_or_default();
-        if ct.to_ascii_lowercase().starts_with("multipart/mixed") {
-            let Some(cb) = boundary(ct) else { continue };
-            changeset(cfg, req, service, &parts(content, &cb), &mut out);
-        } else {
+        let done = if !ct.to_ascii_lowercase().starts_with("multipart/mixed") {
             let (id, r) = sub_request(cfg, req, service, part);
             http_part(&mut out, BATCH, id, &r);
+            r.status < 400
+        } else if let Some(cb) = boundary(ct) {
+            changeset(cfg, req, service, &parts(content, &cb), &mut out)
+        } else {
+            http_part(&mut out, BATCH, None, &error(BAD_PARAMETER));
+            false
+        };
+        if !done && !go_on {
+            break;
         }
     }
     out.extend_from_slice(format!("--{BATCH}--\r\n").as_bytes());
